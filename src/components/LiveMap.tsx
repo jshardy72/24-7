@@ -1,0 +1,355 @@
+import React, { useMemo } from 'react';
+import { Car, ExternalLink, MapPin, Navigation } from 'lucide-react';
+import type { DriverProfile, NavAppPreference, RideRecord } from '../shared/types';
+import { DOWNTOWN_MANSFIELD, SERVICE_RADIUS_MILES, estimateLegMetrics } from '../shared/pricing';
+import {
+  buildGoogleMapsAppUrls,
+  buildGoogleMapsAreaUrls,
+  buildNavigationUrl,
+  getNavAppLabel,
+  getOsDefaultNavApp,
+  resolveOsFreeMapLinks,
+} from '../utils/alarmAudio';
+
+interface LiveMapProps {
+  drivers: DriverProfile[];
+  activeRides?: RideRecord[];
+  pickupPoint?: { lat: number; lng: number; address: string } | null;
+  dropoffPoint?: { lat: number; lng: number; address: string } | null;
+  originPoint?: { lat: number; lng: number } | null;
+  selectedDriverId?: string | null;
+  onSelectDriver?: (driverId: string) => void;
+  navApp?: NavAppPreference;
+  heightClass?: string;
+  showAllRides?: boolean;
+}
+
+/**
+ * 100% Free Interactive Mansfield, OH 30-Mile Radius Live GPS Dispatch Map.
+ * Uses ZERO billable Google Maps Platform APIs ($0.00 cost) and launches directly
+ * into the driver's or rider's installed Google Maps app via official free rideshare deep links:
+ * - iOS: comgooglemaps-x-callback:// (with traffic & Return-to-24/7-Rides button)
+ * - Android: google.navigation:q=...&mode=d & geo:lat,lng
+ * - Cross-platform: https://www.google.com/maps/dir/?api=1&...
+ */
+export const LiveMap: React.FC<LiveMapProps> = ({
+  drivers,
+  activeRides = [],
+  pickupPoint,
+  dropoffPoint,
+  originPoint,
+  selectedDriverId,
+  onSelectDriver,
+  navApp,
+  heightClass = 'h-[360px]',
+  showAllRides = false,
+}) => {
+  const effectiveNavApp: NavAppPreference = navApp || getOsDefaultNavApp();
+  const visibleDrivers = useMemo(
+    () =>
+      drivers.filter(
+        (d) =>
+          d.locationVisible !== false &&
+          d.isApproved &&
+          (d.status === 'available' || d.status === 'on_ride' || showAllRides)
+      ),
+    [drivers, showAllRides]
+  );
+
+  // Compute bounding projection for zero-cost live GPS dispatch map
+  const projection = useMemo(() => {
+    const lats = [DOWNTOWN_MANSFIELD.lat];
+    const lngs = [DOWNTOWN_MANSFIELD.lng];
+    visibleDrivers.forEach((d) => {
+      lats.push(d.lat);
+      lngs.push(d.lng);
+    });
+    if (pickupPoint) {
+      lats.push(pickupPoint.lat);
+      lngs.push(pickupPoint.lng);
+    }
+    if (dropoffPoint) {
+      lats.push(dropoffPoint.lat);
+      lngs.push(dropoffPoint.lng);
+    }
+    if (originPoint) {
+      lats.push(originPoint.lat);
+      lngs.push(originPoint.lng);
+    }
+    if (showAllRides) {
+      activeRides.forEach((r) => {
+        lats.push(r.pickupLat, r.dropoffLat);
+        lngs.push(r.pickupLng, r.dropoffLng);
+      });
+    }
+
+    const minLat = Math.min(...lats) - 0.06;
+    const maxLat = Math.max(...lats) + 0.06;
+    const minLng = Math.min(...lngs) - 0.09;
+    const maxLng = Math.max(...lngs) + 0.09;
+
+    const toXY = (lat: number, lng: number) => {
+      const x = ((lng - minLng) / Math.max(0.01, maxLng - minLng)) * 100;
+      const y = ((maxLat - lat) / Math.max(0.01, maxLat - minLat)) * 100;
+      return {
+        x: Math.min(94, Math.max(6, x)),
+        y: Math.min(86, Math.max(12, y)),
+      };
+    };
+
+    return { toXY, minLat, maxLat, minLng, maxLng };
+  }, [visibleDrivers, pickupPoint, dropoffPoint, originPoint, activeRides, showAllRides]);
+
+  const mansfieldXY = projection.toXY(DOWNTOWN_MANSFIELD.lat, DOWNTOWN_MANSFIELD.lng);
+  const pickupXY = pickupPoint ? projection.toXY(pickupPoint.lat, pickupPoint.lng) : null;
+  const dropoffXY = dropoffPoint ? projection.toXY(dropoffPoint.lat, dropoffPoint.lng) : null;
+
+  // Compute free installed Google Maps app launch URLs (no API key, $0 charges)
+  const navTarget = dropoffPoint || pickupPoint || null;
+  const focusLat = originPoint?.lat ?? navTarget?.lat ?? DOWNTOWN_MANSFIELD.lat;
+  const focusLng = originPoint?.lng ?? navTarget?.lng ?? DOWNTOWN_MANSFIELD.lng;
+
+  const freeAreaUrls = useMemo(
+    () => buildGoogleMapsAreaUrls(focusLat, focusLng, '24/7 Rides Mansfield Live GPS Area'),
+    [focusLat, focusLng]
+  );
+
+  const freeNavUrls = useMemo(() => {
+    if (!navTarget) return null;
+    return buildGoogleMapsAppUrls({
+      destinationAddress: navTarget.address,
+      lat: navTarget.lat,
+      lng: navTarget.lng,
+      originLat: originPoint?.lat,
+      originLng: originPoint?.lng,
+    });
+  }, [navTarget, originPoint]);
+
+  return (
+    <div
+      className={`relative w-full ${heightClass} overflow-hidden rounded-xl border border-slate-200 bg-slate-100 select-none`}
+    >
+      {/* Clean topographic & road grid SVG ($0 local GPS projection) */}
+      <svg
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        className="absolute inset-0 h-full w-full"
+      >
+        <defs>
+          <pattern id="mansfield-grid" width="8" height="8" patternUnits="userSpaceOnUse">
+            <path
+              d="M 8 0 L 0 0 0 8"
+              fill="none"
+              stroke="#e2e8f0"
+              strokeWidth="0.3"
+            />
+          </pattern>
+        </defs>
+        <rect width="100" height="100" fill="#f8fafc" />
+        <rect width="100" height="100" fill="url(#mansfield-grid)" />
+
+        {/* Major Ohio Highway Corridors (I-71, US-30, US-42) */}
+        <path
+          d="M 10 92 Q 48 56 88 12"
+          fill="none"
+          stroke="#cbd5e1"
+          strokeWidth="1.2"
+          strokeLinecap="round"
+        />
+        <path
+          d="M 4 50 Q 50 48 96 52"
+          fill="none"
+          stroke="#cbd5e1"
+          strokeWidth="1.0"
+          strokeLinecap="round"
+        />
+        <path
+          d="M 42 5 L 54 95"
+          fill="none"
+          stroke="#e2e8f0"
+          strokeWidth="0.8"
+        />
+
+        {/* 30-Mile Service Geofence Ring around Downtown Mansfield */}
+        <circle
+          cx={mansfieldXY.x}
+          cy={mansfieldXY.y}
+          r="34"
+          fill="rgba(29, 78, 216, 0.05)"
+          stroke="#1d4ed8"
+          strokeWidth="0.55"
+          strokeDasharray="2 1.5"
+        />
+
+        {/* Active route line between Pickup & Dropoff */}
+        {pickupXY && dropoffXY && (
+          <line
+            x1={pickupXY.x}
+            y1={pickupXY.y}
+            x2={dropoffXY.x}
+            y2={dropoffXY.y}
+            stroke="#1d4ed8"
+            strokeWidth="0.9"
+            strokeDasharray="2 1"
+          />
+        )}
+
+        {/* Active Rides lines in Admin View */}
+        {showAllRides &&
+          activeRides.map((r) => {
+            const p = projection.toXY(r.pickupLat, r.pickupLng);
+            const d = projection.toXY(r.dropoffLat, r.dropoffLng);
+            return (
+              <line
+                key={r.id}
+                x1={p.x}
+                y1={p.y}
+                x2={d.x}
+                y2={d.y}
+                stroke="#0284c7"
+                strokeWidth="0.6"
+                strokeOpacity="0.65"
+              />
+            );
+          })}
+      </svg>
+
+      {/* Downtown Mansfield Center Marker */}
+      <div
+        style={{ left: `${mansfieldXY.x}%`, top: `${mansfieldXY.y}%` }}
+        className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none"
+      >
+        <div className="flex flex-col items-center">
+          <div className="h-2.5 w-2.5 rounded-full bg-blue-700 ring-4 ring-blue-700/20" />
+          <span className="mt-1 rounded bg-white/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 shadow-xs border border-slate-200 whitespace-nowrap">
+            Downtown Mansfield, OH · 30-Mi Radius
+          </span>
+        </div>
+      </div>
+
+      {/* Pickup Marker */}
+      {pickupXY && pickupPoint && (
+        <div
+          style={{ left: `${pickupXY.x}%`, top: `${pickupXY.y}%` }}
+          className="absolute -translate-x-1/2 -translate-y-full z-20"
+        >
+          <div className="flex items-center gap-1 rounded-lg bg-blue-700 px-2 py-1 text-[11px] font-bold text-white shadow-md whitespace-nowrap">
+            <MapPin className="h-3 w-3" />
+            Pickup
+          </div>
+        </div>
+      )}
+
+      {/* Dropoff Marker */}
+      {dropoffXY && dropoffPoint && (
+        <div
+          style={{ left: `${dropoffXY.x}%`, top: `${dropoffXY.y}%` }}
+          className="absolute -translate-x-1/2 -translate-y-full z-20"
+        >
+          <div className="flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[11px] font-bold text-white shadow-md whitespace-nowrap">
+            <MapPin className="h-3 w-3" />
+            Dropoff
+          </div>
+        </div>
+      )}
+
+      {/* Active Ride Rider Pins (Admin View) */}
+      {showAllRides &&
+        activeRides.map((r) => {
+          const p = projection.toXY(r.pickupLat, r.pickupLng);
+          return (
+            <div
+              key={r.id}
+              style={{ left: `${p.x}%`, top: `${p.y}%` }}
+              className="absolute -translate-x-1/2 -translate-y-1/2 z-10"
+            >
+              <div className="rounded-md bg-sky-700 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow whitespace-nowrap">
+                Rider: {r.riderName.split(' ')[0]}
+              </div>
+            </div>
+          );
+        })}
+
+      {/* Live Driver Pins */}
+      {visibleDrivers.map((d) => {
+        const pos = projection.toXY(d.lat, d.lng);
+        const eta = pickupPoint
+          ? estimateLegMetrics(d.lat, d.lng, pickupPoint.lat, pickupPoint.lng).minutes +
+            (d.status === 'on_ride' ? 10 : 0)
+          : null;
+        const isSelected = selectedDriverId === d.userId;
+
+        return (
+          <button
+            key={d.userId}
+            type="button"
+            onClick={() => onSelectDriver?.(d.userId)}
+            style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
+            className={`absolute -translate-x-1/2 -translate-y-1/2 z-30 flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold shadow-md border transition-transform hover:scale-105 cursor-pointer whitespace-nowrap ${
+              isSelected
+                ? 'bg-blue-700 text-white border-blue-900 ring-2 ring-blue-300'
+                : d.status === 'available'
+                  ? 'bg-emerald-600 text-white border-emerald-800'
+                  : d.status === 'on_ride'
+                    ? 'bg-amber-600 text-white border-amber-800'
+                    : d.status === 'locked_cash_owed'
+                      ? 'bg-red-700 text-white border-red-900'
+                      : 'bg-slate-600 text-white border-slate-800'
+            }`}
+          >
+            <Car className="h-3.5 w-3.5 shrink-0" />
+            <span>{d.name.split(' ')[0]}</span>
+            {d.queuePosition < 90 && (
+              <span className="font-mono text-[10px] opacity-90">#{d.queuePosition}</span>
+            )}
+            {eta !== null && (
+              <span className="font-mono text-[10px] opacity-95">· {eta}m</span>
+            )}
+          </button>
+        );
+      })}
+
+      {/* Map Corner Legend */}
+      <div className="absolute top-3 left-3 flex flex-wrap items-center gap-2.5 rounded-lg bg-white/95 px-3 py-1.5 text-[11px] font-medium text-slate-700 shadow-xs border border-slate-200">
+        <span>Mansfield, OH ({SERVICE_RADIUS_MILES}mi)</span>
+        <span className="text-slate-300">·</span>
+        <span className="text-emerald-700 font-semibold">Available</span>
+        <span className="text-amber-700 font-semibold">In Ride</span>
+        {showAllRides && <span className="text-red-700 font-semibold">Locked</span>}
+      </div>
+
+      {/* Free OS-Matched Apple Maps & Google Maps Launcher Bar ($0 — Zero API Charges) */}
+      {(() => {
+        const googleHref = freeNavUrls ? freeNavUrls.universalUrl : freeAreaUrls.universalUrl;
+        const appleHref = freeNavUrls ? freeNavUrls.appleMapsUrl : freeAreaUrls.appleMapsUrl;
+        const mapChoice = resolveOsFreeMapLinks(googleHref, appleHref, effectiveNavApp);
+        return (
+          <div className="absolute bottom-2.5 left-2.5 right-2.5 z-30 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/95 px-2.5 py-2 shadow-md border border-blue-200">
+            <a
+              href={mapChoice.primaryUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-blue-800"
+            >
+              <Navigation className="h-3.5 w-3.5" />
+              Open in {mapChoice.primaryAppName} (Free)
+              <ExternalLink className="h-3 w-3 opacity-80" />
+            </a>
+
+            <div className="flex items-center gap-1.5 text-[11px] font-bold">
+              <a
+                href={mapChoice.secondaryUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-white hover:bg-slate-800"
+              >
+                {mapChoice.secondaryAppName} (Free)
+                <ExternalLink className="h-3 w-3 opacity-80" />
+              </a>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+};

@@ -1,0 +1,386 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // GLOBAL SAFETY NET (Default Deny Catch-All)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PHASE 3: HARDENED GLOBAL PRIMITIVES
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Bootstrapped admin check (zero DB reads; safe in list queries)
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'jshardy72@outlook.com';
+    }
+
+    // Full admin check using trusted /admins collection (never custom claims)
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function userProfileExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (Verbatim synced with firebase-blueprint.json)
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'workspaceRole', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'workspaceRole', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 100 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.workspaceRole is string &&
+        data.workspaceRole.size() <= 16 &&
+        data.workspaceRole in ['rider', 'driver'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'phone', 'homeAddress', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32 && data.phone.matches('^[0-9+()\\-\\s]*$'))) &&
+        (!('homeAddress' in data) || (data.homeAddress is string && data.homeAddress.size() <= 240)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedPlace(data, userId) {
+      return data.keys().hasAll(['ownerId', 'label', 'address', 'category', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'label', 'address', 'category', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 60 &&
+        data.address is string &&
+        data.address.size() >= 3 &&
+        data.address.size() <= 240 &&
+        data.category is string &&
+        data.category.size() <= 16 &&
+        data.category in ['home', 'work', 'medical', 'other'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRideReceipt(data, rideId) {
+      return data.keys().hasAll([
+          'rideRefId',
+          'riderUid',
+          'pickupLabel',
+          'dropoffLabel',
+          'status',
+          'paymentMethod',
+          'estimatedTotal',
+          'distanceMiles',
+          'isVip',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'rideRefId',
+          'riderUid',
+          'driverUid',
+          'pickupLabel',
+          'dropoffLabel',
+          'status',
+          'paymentMethod',
+          'estimatedTotal',
+          'distanceMiles',
+          'isVip',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.rideRefId) &&
+        data.rideRefId == rideId &&
+        isValidId(data.riderUid) &&
+        (!('driverUid' in data) || (data.driverUid is string && data.driverUid.size() <= 128 && data.driverUid.matches('^[a-zA-Z0-9_\\-]*$'))) &&
+        data.pickupLabel is string &&
+        data.pickupLabel.size() >= 1 &&
+        data.pickupLabel.size() <= 240 &&
+        data.dropoffLabel is string &&
+        data.dropoffLabel.size() >= 1 &&
+        data.dropoffLabel.size() <= 240 &&
+        data.status is string &&
+        data.status.size() <= 24 &&
+        data.status in ['requested', 'accepted', 'arrived', 'in_progress', 'completed', 'cancelled'] &&
+        data.paymentMethod is string &&
+        data.paymentMethod.size() <= 16 &&
+        data.paymentMethod in ['card', 'cash'] &&
+        data.estimatedTotal is number &&
+        data.estimatedTotal >= 0 &&
+        data.estimatedTotal <= 10000 &&
+        data.distanceMiles is number &&
+        data.distanceMiles >= 0 &&
+        data.distanceMiles <= 2000 &&
+        data.isVip is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAccount(data, adminId) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == adminId &&
+        isValidId(data.grantedBy) &&
+        data.grantedBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // COLLECTION: /users/{userId} (Public-safe profile; PII isolated in /private)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        isOwner(userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Owner updates profile preferences
+          (isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'workspaceRole', 'updatedAt'])) ||
+          // Action 2: Admin override
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'workspaceRole', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // =======================================================================
+      // SUBCOLLECTION: /users/{userId}/private/{infoId} (PII Isolation + Master Gate)
+      // =======================================================================
+      match /private/{infoId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(infoId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userProfileExists(userId);
+
+        allow list: if false;
+
+        allow create: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(infoId) &&
+          infoId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          isOwner(userId) &&
+          incoming().uid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId);
+
+        allow update: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(infoId) &&
+          infoId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            // Action 1: Owner updates private PII contact info
+            (isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'homeAddress', 'updatedAt'])) ||
+            // Action 2: Admin updates private PII contact info
+            (isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'homeAddress', 'updatedAt']))
+          ) &&
+          userProfileExists(userId);
+
+        allow delete: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(infoId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userProfileExists(userId);
+      }
+
+      // =======================================================================
+      // SUBCOLLECTION: /users/{userId}/savedPlaces/{placeId} (Master Gate)
+      // =======================================================================
+      match /savedPlaces/{placeId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(placeId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userProfileExists(userId);
+
+        // Secure list query: strictly bound to resource.data.ownerId (zero DB lookups)
+        allow list: if isSignedIn() && (
+          resource.data.ownerId == request.auth.uid || isBootstrappedAdmin()
+        );
+
+        allow create: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(placeId) &&
+          isValidSavedPlace(incoming(), userId) &&
+          isOwner(userId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId);
+
+        allow update: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(placeId) &&
+          isValidSavedPlace(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            // Action 1: Owner edits saved place
+            (isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['label', 'address', 'category', 'updatedAt'])) ||
+            // Action 2: Admin edits saved place
+            (isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['label', 'address', 'category', 'updatedAt']))
+          ) &&
+          userProfileExists(userId);
+
+        allow delete: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(placeId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userProfileExists(userId);
+      }
+    }
+
+    function isValidRideStatusTransition(oldStatus, newStatus) {
+      return newStatus == oldStatus ||
+        (oldStatus == 'requested' && newStatus in ['accepted', 'cancelled']) ||
+        (oldStatus == 'accepted' && newStatus in ['arrived', 'in_progress', 'cancelled']) ||
+        (oldStatus == 'arrived' && newStatus in ['in_progress', 'completed', 'cancelled']) ||
+        (oldStatus == 'in_progress' && newStatus in ['completed', 'cancelled']);
+    }
+
+    // =========================================================================
+    // COLLECTION: /rides/{rideId} (Cloud Ride Receipts & Status Sync)
+    // =========================================================================
+    match /rides/{rideId} {
+      allow get: if isSignedIn() &&
+        isValidId(rideId) && (
+          resource == null ||
+          existing().riderUid == request.auth.uid ||
+          ('driverUid' in existing() && existing().driverUid == request.auth.uid) ||
+          isAdmin()
+        );
+
+      // Secure list query: strictly checks resource.data (zero DB lookups)
+      allow list: if isSignedIn() && (
+        resource.data.riderUid == request.auth.uid ||
+        ('driverUid' in resource.data && resource.data.driverUid == request.auth.uid) ||
+        isBootstrappedAdmin()
+      );
+
+      allow create: if isVerified() &&
+        isValidId(rideId) &&
+        isValidRideReceipt(incoming(), rideId) &&
+        incoming().riderUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        userProfileExists(request.auth.uid);
+
+      allow update: if isVerified() &&
+        isValidId(rideId) &&
+        isValidRideReceipt(incoming(), rideId) &&
+        incoming().rideRefId == existing().rideRefId &&
+        incoming().riderUid == existing().riderUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Rider cancels an active (non-terminal) ride
+          (existing().riderUid == request.auth.uid &&
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          // Action 2: Rider syncs non-terminal ride progress / fare along valid transitions
+          (existing().riderUid == request.auth.uid &&
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' &&
+            isValidRideStatusTransition(existing().status, incoming().status) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'driverUid', 'estimatedTotal', 'distanceMiles', 'updatedAt'])) ||
+          // Action 3: Assigned driver advances non-terminal ride status along valid transitions
+          ('driverUid' in existing() &&
+            existing().driverUid == request.auth.uid &&
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' &&
+            isValidRideStatusTransition(existing().status, incoming().status) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          // Action 4: Admin override (can correct terminal states if required)
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'driverUid', 'estimatedTotal', 'distanceMiles', 'isVip', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() && isValidId(rideId) && isAdmin();
+    }
+
+    // =========================================================================
+    // COLLECTION: /admins/{adminId} (Trusted Admin Allowlist)
+    // =========================================================================
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(adminId) &&
+        isValidAdminAccount(incoming(), adminId) &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update: if false;
+
+      allow delete: if isVerified() && isValidId(adminId) && isAdmin();
+    }
+  }
+}

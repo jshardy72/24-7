@@ -1,0 +1,10 @@
+{
+  "name": "247Rides",
+  "description": "Local 24/7 rideshare dispatch, live GPS tracking, CarPlay driver companion, and Co-Admin operations platform serving Mansfield, Ohio and a 30-mile radius.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

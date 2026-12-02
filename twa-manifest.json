@@ -1,0 +1,51 @@
+{
+  "packageId": "com.rides247.mansfield",
+  "host": "247ridesmansfield.web.app",
+  "name": "24/7 Rides",
+  "launcherName": "24/7 Rides",
+  "display": "standalone",
+  "themeColor": "#1D4ED8",
+  "themeColorDark": "#1E3A8A",
+  "navigationColor": "#FFFFFF",
+  "navigationColorDark": "#0F172A",
+  "navigationDividerColor": "#E2E8F0",
+  "navigationDividerColorDark": "#1E293B",
+  "backgroundColor": "#FFFFFF",
+  "enableNotifications": true,
+  "startUrl": "/?app=rider",
+  "iconUrl": "https://247ridesmansfield.web.app/google-play-icon-512x512.png",
+  "maskableIconUrl": "https://247ridesmansfield.web.app/pwa-maskable-512x512.png",
+  "monochromeIconUrl": "https://247ridesmansfield.web.app/pwa-maskable-512x512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "rides247"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "24/7 Rides Rider App",
+      "shortName": "Rider",
+      "url": "https://247ridesmansfield.web.app/?app=rider",
+      "chosenIconUrl": "https://247ridesmansfield.web.app/pwa-192x192.png"
+    },
+    {
+      "name": "24/7 Rides Driver App",
+      "shortName": "Driver",
+      "url": "https://247ridesmansfield.web.app/?app=driver",
+      "chosenIconUrl": "https://247ridesmansfield.web.app/pwa-192x192.png"
+    }
+  ],
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": true
+    },
+    "playBilling": {
+      "enabled": false
+    }
+  },
+  "isChromeOSOnly": false,
+  "orientation": "portrait"
+}

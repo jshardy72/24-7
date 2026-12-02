@@ -1,0 +1,262 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public-safe user profile for a 24/7 Rides user authenticated via Firebase Auth. PII such as email and phone is strictly isolated in the private subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "User display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional profile avatar URL."
+        },
+        "workspaceRole": {
+          "type": "string",
+          "enum": ["rider", "driver"],
+          "description": "Self-selectable app workspace preference (non-privileged)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "workspaceRole", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII subcollection document restricted strictly to the owning user or verified admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "User email address."
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[0-9+()\\-\\s]*$",
+          "description": "Optional contact phone number."
+        },
+        "homeAddress": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Optional saved home pickup address."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "SavedPlace": {
+      "title": "SavedPlace",
+      "description": "Cloud-synced favorite pickup or dropoff location belonging to a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Short label such as Home, Work, or Clinic."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 240,
+          "description": "Full street address in Mansfield or surrounding area."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["home", "work", "medical", "other"],
+          "description": "Place category."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": ["ownerId", "label", "address", "category", "createdAt", "updatedAt"]
+    },
+    "RideReceipt": {
+      "title": "RideReceipt",
+      "description": "Cloud-persisted ride summary and status record owned by the rider and optionally assigned to a driver.",
+      "type": "object",
+      "properties": {
+        "rideRefId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Reference ID matching the ride ID."
+        },
+        "riderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the rider who owns the receipt."
+        },
+        "driverUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Optional Firebase Auth UID of the assigned driver."
+        },
+        "pickupLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Pickup location summary."
+        },
+        "dropoffLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Dropoff location summary."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["requested", "accepted", "arrived", "in_progress", "completed", "cancelled"],
+          "description": "Ride lifecycle status."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["card", "cash"],
+          "description": "Selected payment method."
+        },
+        "estimatedTotal": {
+          "type": "number",
+          "description": "Non-negative ride fare total in USD."
+        },
+        "distanceMiles": {
+          "type": "number",
+          "description": "Estimated road distance in miles."
+        },
+        "isVip": {
+          "type": "boolean",
+          "description": "Whether VIP / Senior / Veteran pricing applied."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "rideRefId",
+        "riderUid",
+        "pickupLabel",
+        "dropoffLabel",
+        "status",
+        "paymentMethod",
+        "estimatedTotal",
+        "distanceMiles",
+        "isVip",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Trusted admin authorization record managed exclusively by verified admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin Firebase Auth UID."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who granted access."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when granted."
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public-safe user profile documents keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{infoId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII subcollection storing email, phone, and home address strictly for the owner or verified admins."
+    },
+    "/users/{userId}/savedPlaces/{placeId}": {
+      "schema": { "$ref": "#/entities/SavedPlace" },
+      "description": "Cloud-synced favorite pickup and dropoff addresses for a user."
+    },
+    "/rides/{rideId}": {
+      "schema": { "$ref": "#/entities/RideReceipt" },
+      "description": "Cloud-synced ride records and receipts restricted to the owning rider, assigned driver, or verified admin."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Trusted admin allowlist documents writable only by existing verified admins."
+    }
+  }
+}

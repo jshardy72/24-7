@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+  }
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes child-seat-flash {
+  0%, 100% {
+    background-color: #dc2626;
+    color: #ffffff;
+    border-color: #991b1b;
+  }
+  50% {
+    background-color: #fef2f2;
+    color: #b91c1c;
+    border-color: #dc2626;
+  }
+}
+
+.animate-child-seat-flash {
+  animation: child-seat-flash 0.9s ease-in-out infinite;
+}
+
+@keyframes fullscreen-alert-flash-driver {
+  0%, 100% {
+    background-color: rgba(29, 78, 216, 0.96);
+  }
+  50% {
+    background-color: rgba(220, 38, 38, 0.96);
+  }
+}
+
+.animate-fullscreen-flash-driver {
+  animation: fullscreen-alert-flash-driver 0.65s ease-in-out infinite;
+}
+
+@keyframes fullscreen-alert-flash-rider {
+  0%, 100% {
+    background-color: rgba(220, 38, 38, 0.96);
+  }
+  50% {
+    background-color: rgba(245, 158, 11, 0.96);
+  }
+}
+
+.animate-fullscreen-flash-rider {
+  animation: fullscreen-alert-flash-rider 0.65s ease-in-out infinite;
+}
+
+@keyframes admin-chat-popup-flash {
+  0%, 100% {
+    border-color: #dc2626;
+    box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.35), 0 20px 40px rgba(15, 23, 42, 0.3);
+  }
+  50% {
+    border-color: #f59e0b;
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0.45), 0 20px 40px rgba(15, 23, 42, 0.3);
+  }
+}
+
+.animate-admin-chat-flash {
+  animation: admin-chat-popup-flash 0.75s ease-in-out infinite;
+}
+
+@keyframes admin-chat-header-flash {
+  0%, 100% {
+    background-color: #dc2626;
+    color: #ffffff;
+  }
+  50% {
+    background-color: #d97706;
+    color: #ffffff;
+  }
+}
+
+.animate-admin-chat-header-flash {
+  animation: admin-chat-header-flash 0.75s ease-in-out infinite;
+}
+
+@keyframes warning-red-flash {
+  0%, 100% {
+    background-color: #dc2626;
+    color: #ffffff;
+    border-color: #ffffff;
+    box-shadow: 0 0 0 6px rgba(220, 38, 38, 0.7), 0 25px 50px -12px rgba(153, 27, 27, 0.75);
+  }
+  50% {
+    background-color: #991b1b;
+    color: #ffffff;
+    border-color: #fecaca;
+    box-shadow: 0 0 0 10px rgba(239, 68, 68, 0.9), 0 25px 60px -12px rgba(220, 38, 38, 0.85);
+  }
+}
+
+.animate-warning-flash {
+  animation: warning-red-flash 0.55s ease-in-out infinite;
+}
+
