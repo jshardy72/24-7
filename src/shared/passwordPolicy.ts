@@ -67,6 +67,22 @@ export function normalizePhoneDigits(value: string): string {
 }
 
 /**
+ * Matches a stored phone number against a search query regardless of dashes, spaces, or parentheses.
+ */
+export function matchesPhoneSearch(storedPhone: string | null | undefined, query: string): boolean {
+  const rawPhone = String(storedPhone || '');
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (rawPhone.toLowerCase().includes(q)) return true;
+  const qDigits = q.replace(/\D/g, '');
+  if (qDigits.length >= 3) {
+    const pDigits = rawPhone.replace(/\D/g, '');
+    if (pDigits.includes(qDigits)) return true;
+  }
+  return false;
+}
+
+/**
  * Generates a secure temporary default password meeting all complexity requirements
  * (uppercase, lowercase, numbers, special character, 12 chars) for Admin onboarding/resets.
  */

@@ -263,10 +263,11 @@ export function FirebaseCloudModal({
                     </label>
                     <input
                       type="tel"
+                      inputMode="tel"
                       value={phone}
                       maxLength={BLUEPRINT_LIMITS.phoneMaxLength}
                       onChange={(e) => setPhone(e.target.value)}
-                      placeholder="(419) 555-0199"
+                      placeholder="4195550199 (no dashes needed)"
                       className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                   </div>

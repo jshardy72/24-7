@@ -107,7 +107,7 @@ export const JackPostLoginModeModal: React.FC<JackPostLoginModeModalProps> = ({
               </div>
               <p className="mt-1 text-xs text-slate-600 leading-relaxed">
                 Go online to receive and answer Rider &amp; Driver Supervisor Chat requests while
-                working in the Admin Portal or driving.
+                working in the Admin App or driving.
               </p>
             </div>
           </label>
@@ -168,7 +168,7 @@ export const JackPostLoginModeModal: React.FC<JackPostLoginModeModalProps> = ({
                   ? 'Start Supervisor Chat Only'
                   : selectDriver
                     ? 'Start Driver Mode Only'
-                    : 'Enter Admin Portal Only (Both OFF)'}
+                    : 'Enter Admin App Only (Both OFF)'}
           </button>
         </div>
       </form>

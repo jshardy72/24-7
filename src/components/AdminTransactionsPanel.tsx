@@ -21,6 +21,7 @@ import type {
 interface AdminTransactionsPanelProps {
   authToken: string;
   isMainAdmin: boolean;
+  maxRefundAmount?: number | null;
   range: AdminTransactionRange;
   onChangeRange: (nextRange: AdminTransactionRange) => void;
   onRefundIssued: () => Promise<void>;
@@ -60,6 +61,7 @@ function formatTypeLabel(type: AdminTransactionType): string {
 export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
   authToken,
   isMainAdmin,
+  maxRefundAmount = null,
   range,
   onChangeRange,
   onRefundIssued,
@@ -144,7 +146,11 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
     }
     setExpandedTxnId(txn.id);
     const defaultRefund = txn.remainingRefundable > 0 ? txn.remainingRefundable : txn.amount;
-    setRefundAmount(defaultRefund.toFixed(2));
+    const remainingAllowedByCap =
+      maxRefundAmount !== null ? Math.max(0, maxRefundAmount - txn.refundedAmount) : defaultRefund;
+    const cappedDefault =
+      maxRefundAmount !== null ? Math.min(defaultRefund, remainingAllowedByCap) : defaultRefund;
+    setRefundAmount(cappedDefault.toFixed(2));
     setRefundReason('');
     setNotice(null);
     setErrorMsg(null);
@@ -155,6 +161,15 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
     const amt = Number(refundAmount);
     if (!Number.isFinite(amt) || amt <= 0) {
       setErrorMsg('Enter a valid refund amount greater than $0.00.');
+      return;
+    }
+    if (
+      maxRefundAmount !== null &&
+      (amt > maxRefundAmount || txn.refundedAmount + amt > maxRefundAmount + 0.001)
+    ) {
+      setErrorMsg(
+        `Limited Refund Authorization: Maximum refund allowed is $${maxRefundAmount.toFixed(2)} total per ride. Contact Mandi or Jack for refunds over $${maxRefundAmount.toFixed(2)}.`
+      );
       return;
     }
     setRefundBusy(true);
@@ -255,6 +270,13 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {maxRefundAmount !== null && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-bold text-amber-950 flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+          Limited Refund Authorization: You may approve refunds of ${maxRefundAmount.toFixed(2)} and under only. Contact Mandi or Jack for refunds over ${maxRefundAmount.toFixed(2)}.
+        </div>
+      )}
 
       {/* Feedback Banners */}
       {errorMsg && (
@@ -562,12 +584,13 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
                               <div className="flex flex-wrap items-end gap-2">
                                 <div>
                                   <label className="block text-[11px] font-bold text-slate-600">
-                                    Refund Amount ($)
+                                    Refund Amount ($){maxRefundAmount !== null ? ` (Max $${maxRefundAmount.toFixed(2)})` : ''}
                                   </label>
                                   <input
                                     type="number"
                                     step="0.01"
                                     min="0.01"
+                                    max={maxRefundAmount ?? undefined}
                                     value={refundAmount}
                                     onChange={(e) => setRefundAmount(e.target.value)}
                                     className="mt-1 w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 tabular-nums"

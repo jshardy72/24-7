@@ -62,6 +62,7 @@ export const DailySafetyChecklistModal: React.FC<DailySafetyChecklistModalProps>
     try {
       const resp = await fetch(`/api/drivers/${encodeURIComponent(driver.userId)}/safety-checklist`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -116,10 +117,10 @@ export const DailySafetyChecklistModal: React.FC<DailySafetyChecklistModalProps>
                 id="daily-safety-checklist-title"
                 className="text-base font-extrabold tracking-tight"
               >
-                Daily 5-Point Vehicle Safety &amp; Cleanliness Checklist
+                Daily 5-Point Vehicle Inspection (Once Per Business Day)
               </h2>
               <p className={`mt-0.5 text-xs ${darkTheme ? 'text-slate-400' : 'text-slate-600'}`}>
-                Required once per business day ({businessDate}) before going Available ·{' '}
+                Required only once each business day ({businessDate}, Eastern Time) ·{' '}
                 <span className="font-semibold">
                   {driver.vehicleColor} {driver.vehicleYear} {driver.vehicleMake}{' '}
                   {driver.vehicleModel} ({driver.licensePlate})
@@ -141,10 +142,48 @@ export const DailySafetyChecklistModal: React.FC<DailySafetyChecklistModalProps>
           </button>
         </div>
 
+        {driver.dailySafetyChecklistCompletedToday ? (
+          <div className="p-5 space-y-4">
+            <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-xs text-emerald-950 space-y-1.5">
+              <div className="flex items-center gap-2 font-extrabold text-emerald-900">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                5-Point Inspection Already Completed for Today ({businessDate})
+              </div>
+              <p>
+                The 5-point vehicle inspection is only required <strong>once each business day</strong>.
+                {driver.dailySafetyChecklistCompletedAt && (
+                  <>
+                    {' '}
+                    Completed at{' '}
+                    <span className="font-mono font-bold">
+                      {new Date(driver.dailySafetyChecklistCompletedAt).toLocaleString([], {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: 'numeric',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    . Valid through 11:59 PM Eastern Time today — no additional inspection is needed
+                    when logging back on today.
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-[42px] rounded-xl bg-emerald-600 px-5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className={darkTheme ? 'text-slate-300' : 'text-slate-700'}>
-              Inspect your vehicle and confirm all 5 items below:
+              Inspect your vehicle and confirm all 5 items below (valid all day for {businessDate}):
             </span>
             <span
               className={`font-mono font-extrabold ${
@@ -266,13 +305,14 @@ export const DailySafetyChecklistModal: React.FC<DailySafetyChecklistModalProps>
             >
               <CheckCircle2 className="h-4 w-4" />
               {submitting
-                ? 'Saving Audit Record...'
+                ? 'Saving Inspection...'
                 : goAvailableOnSubmit
-                  ? 'Submit Checklist & Go Available'
-                  : 'Submit Daily Safety Checklist'}
+                  ? 'Submit 5-Point Inspection & Go Online'
+                  : 'Submit 5-Point Inspection (Valid All Business Day)'}
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

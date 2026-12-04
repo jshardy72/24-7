@@ -234,7 +234,7 @@ export const DuplicateSetupWarningBox: React.FC<DuplicateSetupWarningBoxProps> =
                       ? `Connected with ${assignedAdminName}`
                       : chatStatus === 'queued'
                         ? 'In Support Queue — Mandi or Jack will respond shortly'
-                        : 'Alerting Mandi & Jack in Admin Portal now...'}
+                        : 'Alerting Mandi & Jack in Admin App now...'}
                   </div>
                 </div>
               </div>

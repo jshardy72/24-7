@@ -108,6 +108,7 @@ export const DriverAuthGate: React.FC<DriverAuthGateProps> = ({
     try {
       const res = await fetch('/api/auth/driver-login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: phone.trim(), identifier: phone.trim(), password }),
       });
@@ -616,11 +617,12 @@ export const DriverAuthGate: React.FC<DriverAuthGateProps> = ({
                   <Phone className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     autoComplete="tel"
                     value={setupPhone}
                     onChange={(e) => setSetupPhone(e.target.value)}
-                    placeholder="e.g. 419-555-0141"
+                    placeholder="e.g. 4195550141 (no dashes needed)"
                     className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
                   />
                 </div>
@@ -795,11 +797,12 @@ export const DriverAuthGate: React.FC<DriverAuthGateProps> = ({
                 <Phone className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="tel"
+                  inputMode="tel"
                   required
                   autoComplete="username"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  placeholder="e.g. 419-555-0141"
+                  placeholder="e.g. 4195550141 (no dashes needed)"
                   className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
                 />
               </div>
@@ -859,10 +862,11 @@ export const DriverAuthGate: React.FC<DriverAuthGateProps> = ({
               </p>
               <input
                 type="tel"
+                inputMode="tel"
                 required
                 value={resetPhone}
                 onChange={(e) => setResetPhone(e.target.value)}
-                placeholder="Your driver telephone number on file"
+                placeholder="e.g. 4195550141 (no dashes needed)"
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
               <input

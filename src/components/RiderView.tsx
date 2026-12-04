@@ -21,6 +21,7 @@ import {
   Radio,
   Search,
   ShieldAlert,
+  Smartphone,
   Star,
   Trash2,
   Users,
@@ -31,11 +32,19 @@ import type {
   PaymentMethod,
   ReceiptPreference,
   RideRecord,
-  StripePublicConfig,
+  SquarePublicConfig,
   UserAccount,
 } from '../shared/types';
 import { RideProgressIndicator } from './RideProgressIndicator';
-import { StripeCardForm, type StripeCardFormHandle } from './StripeCardForm';
+import { SquareCardForm, type SquareCardFormHandle } from './SquareCardForm';
+import {
+  CARD_PRIVACY_REMINDER,
+  detectCardBrand,
+  formatCardExpiryInput,
+  formatCardNumberVisible,
+  formatMaskedCardLabel,
+  validateCardEntry,
+} from '../shared/cardUtils';
 import {
   AIRPORT_FEE_MAX_DRIVE_MINUTES,
   AIRPORT_PRESETS,
@@ -74,14 +83,18 @@ import {
 import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
 import { RIDER_PRIVACY_DISCLAIMER } from './RiderAuthGate';
+import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
 
-function isSafeStripeReceiptUrl(url?: string | null): boolean {
+function isSafeSquareReceiptUrl(url?: string | null): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
     return (
       parsed.protocol === 'https:' &&
-      (parsed.hostname.endsWith('.stripe.com') || parsed.hostname === 'stripe.com')
+      (parsed.hostname === 'squareup.com' ||
+        parsed.hostname.endsWith('.squareup.com') ||
+        parsed.hostname === 'squareupsandbox.com' ||
+        parsed.hostname.endsWith('.squareupsandbox.com'))
     );
   } catch {
     return false;
@@ -122,6 +135,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
   onRefresh,
   onOpenQR,
 }) => {
+  const phone = usePhoneOrientation();
   const [nowMs, setNowMs] = useState(Date.now());
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -182,26 +196,79 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const [showLiveChat, setShowLiveChat] = useState(false);
   const [activeGuestThreadKey, setActiveGuestThreadKey] = useState<string | null>(null);
 
-  // Stripe Connect configuration & card input refs
-  const [stripeConfig, setStripeConfig] = useState<StripePublicConfig>({
+  // Square Up Web Payments configuration & card input refs
+  const [squareConfig, setSquareConfig] = useState<SquarePublicConfig>({
     configured: false,
-    publishableKey: null,
-    mode: 'unconfigured',
-    connectEnabled: false,
+    applicationId: null,
+    locationId: null,
+    environment: 'unconfigured',
+    locationName: null,
   });
-  const bookingStripeCardRef = useRef<StripeCardFormHandle | null>(null);
-  const balanceStripeCardRef = useRef<StripeCardFormHandle | null>(null);
-  const postTipStripeCardRef = useRef<StripeCardFormHandle | null>(null);
+  const bookingSquareCardRef = useRef<SquareCardFormHandle | null>(null);
+  const balanceSquareCardRef = useRef<SquareCardFormHandle | null>(null);
+  const postTipSquareCardRef = useRef<SquareCardFormHandle | null>(null);
   const [payingBalanceBusy, setPayingBalanceBusy] = useState(false);
   const [payingBalanceError, setPayingBalanceError] = useState<string | null>(null);
 
+  // Saved Debit/Credit Card reuse, replace vs 1-time use, and visible-entry state (masked to last 4 after first use)
+  const [cardUseChoice, setCardUseChoice] = useState<'ask' | 'use_saved' | 'new_card'>('ask');
+  const [replaceSavedChoice, setReplaceSavedChoice] = useState<'ask' | 'replace' | 'one_time'>('ask');
+  const [saveFirstCard, setSaveFirstCard] = useState(true);
+  const [cardNumberInput, setCardNumberInput] = useState('');
+  const [cardExpiryInput, setCardExpiryInput] = useState('');
+  const [cardCvvInput, setCardCvvInput] = useState('');
+  const [cardBillingInput, setCardBillingInput] = useState(
+    currentRider?.cardBillingAddress || currentRider?.billingAddress || currentRider?.homeAddress || ''
+  );
+  const [removingSavedCard, setRemovingSavedCard] = useState(false);
+
+  const hasSavedCard =
+    !isGuestMode && Boolean(currentRider?.cardAuthorized && currentRider?.cardLast4);
+
+  useEffect(() => {
+    if (!cardBillingInput && currentRider) {
+      setCardBillingInput(
+        currentRider.cardBillingAddress || currentRider.billingAddress || currentRider.homeAddress || ''
+      );
+    }
+  }, [currentRider, cardBillingInput]);
+
+  useEffect(() => {
+    if (!hasSavedCard) {
+      setCardUseChoice('new_card');
+      setReplaceSavedChoice('ask');
+    } else {
+      setCardUseChoice('ask');
+      setReplaceSavedChoice('ask');
+    }
+  }, [hasSavedCard, currentRider?.cardLast4]);
+
+  const handleRemoveSavedCard = async () => {
+    if (!riderAuthToken) return;
+    setRemovingSavedCard(true);
+    setBookingError(null);
+    try {
+      const res = await fetch('/api/riders/me/saved-card', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${riderAuthToken}` },
+      });
+      if (res.ok) {
+        setCardUseChoice('new_card');
+        setReplaceSavedChoice('ask');
+        await onRefresh();
+      }
+    } finally {
+      setRemovingSavedCard(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
-    fetch('/api/payments/stripe/config')
+    fetch('/api/payments/square/config')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: StripePublicConfig | null) => {
+      .then((data: SquarePublicConfig | null) => {
         if (active && data) {
-          setStripeConfig(data);
+          setSquareConfig(data);
         }
       })
       .catch(() => {
@@ -565,6 +632,193 @@ export const RiderView: React.FC<RiderViewProps> = ({
     [myRides]
   );
 
+  // Live Rider Route / Destination / Mid-Trip Stop Editor (available at all times during an active ride)
+  const [editingRouteRideId, setEditingRouteRideId] = useState<string | null>(null);
+  const [routeEditDropoff, setRouteEditDropoff] = useState('');
+  const [routeEditDropoffCoords, setRouteEditDropoffCoords] = useState<{
+    lat: number;
+    lng: number;
+  } | null>(null);
+  const [routeEditStops, setRouteEditStops] = useState<
+    Array<{ id?: string; address: string; lat?: number; lng?: number; locked: boolean }>
+  >([]);
+  const [routeEditSaving, setRouteEditSaving] = useState(false);
+  const [routeEditLocating, setRouteEditLocating] = useState<string | null>(null);
+  const [routeEditError, setRouteEditError] = useState<string | null>(null);
+  const [routeEditNotice, setRouteEditNotice] = useState<string | null>(null);
+
+  const openRouteEditor = (ride: RideRecord) => {
+    setEditingRouteRideId(ride.id);
+    setRouteEditDropoff(ride.dropoffAddress);
+    setRouteEditDropoffCoords({ lat: ride.dropoffLat, lng: ride.dropoffLng });
+    setRouteEditStops(
+      ride.stops.map((s, idx) => ({
+        id: s.id,
+        address: s.address,
+        lat: s.lat,
+        lng: s.lng,
+        locked: idx <= ride.currentStopIndex,
+      }))
+    );
+    setRouteEditError(null);
+    setRouteEditNotice(null);
+  };
+
+  const handleLocateRouteEditDropoff = async () => {
+    const clean = routeEditDropoff.trim();
+    if (!clean) return;
+    setRouteEditLocating('dropoff');
+    setRouteEditError(null);
+    try {
+      const geo = await geocodeStreetAndZip(clean, extractZipCode(clean) || undefined);
+      setRouteEditDropoff(geo.formattedAddress || clean);
+      setRouteEditDropoffCoords({ lat: geo.lat, lng: geo.lng });
+    } catch {
+      const fallback = resolveAddressCoordinates(clean);
+      setRouteEditDropoffCoords({ lat: fallback.lat, lng: fallback.lng });
+    } finally {
+      setRouteEditLocating(null);
+    }
+  };
+
+  const handleLocateRouteEditStop = async (idx: number) => {
+    const item = routeEditStops[idx];
+    if (!item || !item.address.trim()) return;
+    setRouteEditLocating(`stop-${idx}`);
+    setRouteEditError(null);
+    try {
+      const geo = await geocodeStreetAndZip(
+        item.address.trim(),
+        extractZipCode(item.address) || undefined
+      );
+      setRouteEditStops((prev) =>
+        prev.map((s, i) =>
+          i === idx
+            ? { ...s, address: geo.formattedAddress || item.address.trim(), lat: geo.lat, lng: geo.lng }
+            : s
+        )
+      );
+    } catch {
+      const fallback = resolveAddressCoordinates(item.address.trim());
+      setRouteEditStops((prev) =>
+        prev.map((s, i) => (i === idx ? { ...s, lat: fallback.lat, lng: fallback.lng } : s))
+      );
+    } finally {
+      setRouteEditLocating(null);
+    }
+  };
+
+  const routeEditPreviewQuote = useMemo(() => {
+    if (!activeRide || editingRouteRideId !== activeRide.id) return null;
+    const cleanDropoff = routeEditDropoff.trim() || activeRide.dropoffAddress;
+    const resolvedDrop =
+      routeEditDropoffCoords || resolveAddressCoordinates(cleanDropoff);
+    const previewStops = routeEditStops
+      .filter((s) => s.address.trim().length > 0)
+      .map((s) => {
+        const coords =
+          typeof s.lat === 'number' && typeof s.lng === 'number'
+            ? { lat: s.lat, lng: s.lng }
+            : resolveAddressCoordinates(s.address.trim());
+        return { lat: coords.lat, lng: coords.lng };
+      });
+    const q = calculateRideQuote({
+      pickupLat: activeRide.pickupLat,
+      pickupLng: activeRide.pickupLng,
+      dropoffLat: resolvedDrop.lat,
+      dropoffLng: resolvedDrop.lng,
+      stops: previewStops,
+      driverPickupMinutes: activeRide.driverPickupMinutes || 0,
+      driverPickupMiles: activeRide.driverPickupMiles || 0,
+      paymentMethod: activeRide.paymentMethod,
+      tipPercent: activeRide.tipPercent ?? null,
+      customTipAmount: activeRide.tipPercent === null ? activeRide.tipAmount : 0,
+      seniorDiscount: activeRide.discountType === 'senior',
+      militaryDiscount: activeRide.discountType === 'military',
+      isVip: Boolean(activeRide.isVipRide || activeRide.discountType === 'vip'),
+      waitMinutes: activeRide.waitMinutes || 0,
+    });
+    const extraStopWaitFee = activeRide.stops.reduce((acc, s) => acc + (s.waitFee || 0), 0);
+    return {
+      ...q,
+      totalFare: Number((q.totalFare + extraStopWaitFee).toFixed(2)),
+    };
+  }, [activeRide, editingRouteRideId, routeEditDropoff, routeEditDropoffCoords, routeEditStops]);
+
+  const handleSaveRouteUpdate = async () => {
+    if (!activeRide) return;
+    const cleanDropoff = routeEditDropoff.trim();
+    if (!cleanDropoff) {
+      setRouteEditError('Please enter a destination address.');
+      return;
+    }
+    setRouteEditSaving(true);
+    setRouteEditError(null);
+    try {
+      let dropCoords = routeEditDropoffCoords;
+      if (!dropCoords) {
+        try {
+          const geo = await geocodeStreetAndZip(cleanDropoff, extractZipCode(cleanDropoff) || undefined);
+          dropCoords = { lat: geo.lat, lng: geo.lng };
+        } catch {
+          const fb = resolveAddressCoordinates(cleanDropoff);
+          dropCoords = { lat: fb.lat, lng: fb.lng };
+        }
+      }
+
+      const resolvedStops: Array<{ id?: string; address: string; lat: number; lng: number }> = [];
+      for (const st of routeEditStops) {
+        const addr = st.address.trim();
+        if (!addr) continue;
+        if (typeof st.lat === 'number' && typeof st.lng === 'number') {
+          resolvedStops.push({ id: st.id, address: addr, lat: st.lat, lng: st.lng });
+        } else {
+          try {
+            const geo = await geocodeStreetAndZip(addr, extractZipCode(addr) || undefined);
+            resolvedStops.push({
+              id: st.id,
+              address: geo.formattedAddress || addr,
+              lat: geo.lat,
+              lng: geo.lng,
+            });
+          } catch {
+            const fb = resolveAddressCoordinates(addr);
+            resolvedStops.push({ id: st.id, address: addr, lat: fb.lat, lng: fb.lng });
+          }
+        }
+      }
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (riderAuthToken) {
+        headers.Authorization = `Bearer ${riderAuthToken}`;
+      }
+      const resp = await fetch(`/api/rides/${encodeURIComponent(activeRide.id)}/route`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({
+          dropoffAddress: cleanDropoff,
+          dropoffLat: dropCoords.lat,
+          dropoffLng: dropCoords.lng,
+          stops: resolvedStops,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setRouteEditError(data.error || 'Could not update route right now.');
+        return;
+      }
+      setEditingRouteRideId(null);
+      setRouteEditNotice(
+        `Route updated! New fare: $${Number(data.newTotalFare ?? activeRide.totalFare).toFixed(2)} — Driver GPS rerouted automatically.`
+      );
+      await onRefresh();
+    } catch {
+      setRouteEditError('Network error while updating your route.');
+    } finally {
+      setRouteEditSaving(false);
+    }
+  };
+
   const unratedCompletedRide = useMemo(
     () => myRides.find((r) => r.status === 'completed' && r.rating === null) || null,
     [myRides]
@@ -586,7 +840,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
     return null;
   }, [activeRide, nowMs]);
 
-  const submitRideRequest = async () => {
+  const submitRideRequest = async (overrideSquareSourceId?: string) => {
     setBookingError(null);
     setBookingSuccess(null);
 
@@ -649,42 +903,129 @@ export const RiderView: React.FC<RiderViewProps> = ({
         tipMode === '15' ? 15 : tipMode === '20' ? 20 : tipMode === '25' ? 25 : null;
       const customTipVal = tipMode === 'custom' ? Number(customTip || 0) : 0;
 
-      let stripePaymentIntentId: string | null = null;
-      if (paymentMethod === 'card' && stripeConfig.configured && stripeConfig.publishableKey) {
-        if (!bookingStripeCardRef.current?.isComplete()) {
-          setBookingError(
-            'Please enter your complete card number, expiration date, CVC, and ZIP code via Stripe Connect before booking.'
-          );
-          return;
+      let squareSourceId: string | null = null;
+      let cardRequestBody: Record<string, unknown> = {};
+
+      if (paymentMethod === 'card') {
+        const squareLive =
+          squareConfig.configured &&
+          squareConfig.applicationId &&
+          squareConfig.locationId &&
+          squareConfig.environment !== 'unconfigured';
+
+        if (overrideSquareSourceId) {
+          squareSourceId = overrideSquareSourceId;
+          cardRequestBody = {
+            useSavedCard: false,
+            cardAction: 'one_time',
+            cardBillingAddress: cardBillingInput.trim(),
+          };
+        } else if (hasSavedCard) {
+          if (cardUseChoice === 'ask') {
+            setBookingError(
+              `Please click YES to use your saved card ending in ${currentRider?.cardLast4}, or click NO to enter a different debit/credit card.`
+            );
+            return;
+          }
+          if (cardUseChoice === 'use_saved') {
+            cardRequestBody = {
+              useSavedCard: true,
+              cardAction: 'use_saved',
+            };
+          } else {
+            if (replaceSavedChoice === 'ask') {
+              setBookingError(
+                `Please choose whether to overwrite your saved card (•••• ${currentRider?.cardLast4}) with this new card, or keep your saved card and use this new card 1-time only.`
+              );
+              return;
+            }
+            const cardAction = replaceSavedChoice === 'replace' ? 'replace_saved' : 'one_time';
+            if (squareLive) {
+              if (!bookingSquareCardRef.current?.isReady()) {
+                setBookingError(
+                  'Square secure card entry is still loading. Please wait a moment and enter your card details.'
+                );
+                return;
+              }
+              const tokenized = await bookingSquareCardRef.current.tokenize();
+              if (tokenized.error || !tokenized.token) {
+                setBookingError(
+                  tokenized.error || 'Please enter valid card details via Square before booking.'
+                );
+                return;
+              }
+              squareSourceId = tokenized.token;
+              cardRequestBody = {
+                useSavedCard: false,
+                cardAction,
+                cardBillingAddress: cardBillingInput.trim(),
+              };
+            } else {
+              const check = validateCardEntry({
+                cardNumber: cardNumberInput,
+                expiry: cardExpiryInput,
+                cvv: cardCvvInput,
+                billingAddress: cardBillingInput,
+              });
+              if (!check.valid) {
+                setBookingError(check.error || 'Please enter valid debit or credit card details.');
+                return;
+              }
+              cardRequestBody = {
+                useSavedCard: false,
+                cardAction,
+                cardLast4: check.last4,
+                cardBrand: check.brand,
+                cardExpMonth: check.expMonth,
+                cardExpYear: check.expYear,
+                cardBillingAddress: check.billingAddress,
+              };
+            }
+          }
+        } else {
+          const cardAction = !isGuestMode && saveFirstCard ? 'save_new' : 'one_time';
+          if (squareLive) {
+            if (!bookingSquareCardRef.current?.isReady()) {
+              setBookingError(
+                'Square secure card entry is still loading. Please wait a moment and enter your card details.'
+              );
+              return;
+            }
+            const tokenized = await bookingSquareCardRef.current.tokenize();
+            if (tokenized.error || !tokenized.token) {
+              setBookingError(
+                tokenized.error || 'Please enter valid card details via Square before booking.'
+              );
+              return;
+            }
+            squareSourceId = tokenized.token;
+            cardRequestBody = {
+              useSavedCard: false,
+              cardAction,
+              cardBillingAddress: cardBillingInput.trim(),
+            };
+          } else {
+            const check = validateCardEntry({
+              cardNumber: cardNumberInput,
+              expiry: cardExpiryInput,
+              cvv: cardCvvInput,
+              billingAddress: cardBillingInput,
+            });
+            if (!check.valid) {
+              setBookingError(check.error || 'Please enter valid debit or credit card details.');
+              return;
+            }
+            cardRequestBody = {
+              useSavedCard: false,
+              cardAction,
+              cardLast4: check.last4,
+              cardBrand: check.brand,
+              cardExpMonth: check.expMonth,
+              cardExpYear: check.expYear,
+              cardBillingAddress: check.billingAddress,
+            };
+          }
         }
-        const intentRes = await fetch('/api/payments/stripe/create-ride-intent', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            isGuest: isGuestMode,
-            pickupAddress: effectivePickupAddress,
-            pickupLat: pickupCoords.lat,
-            pickupLng: pickupCoords.lng,
-            dropoffAddress: dropoffAddress.trim(),
-            dropoffLat: dropoffCoords.lat,
-            dropoffLng: dropoffCoords.lng,
-            stops: serializedStops,
-            requestedDriverId: selectedDriverId || null,
-            tipPercent: tipPercentVal,
-            customTipAmount: customTipVal,
-          }),
-        });
-        const intentData = await intentRes.json().catch(() => ({}));
-        if (!intentRes.ok || !intentData.clientSecret) {
-          setBookingError(intentData.error || 'Unable to start Stripe card checkout.');
-          return;
-        }
-        const confirmed = await bookingStripeCardRef.current.confirmCardPayment(
-          intentData.clientSecret,
-          isGuestMode ? guestName.trim() : currentRider?.name,
-          !isGuestMode ? currentRider?.email : undefined
-        );
-        stripePaymentIntentId = confirmed.paymentIntentId;
       }
 
       const res = await fetch('/api/rides', {
@@ -710,13 +1051,20 @@ export const RiderView: React.FC<RiderViewProps> = ({
           tipPercent: tipPercentVal,
           customTipAmount: customTipVal,
           childSeatAcknowledged: childSeatAck,
-          ...(stripePaymentIntentId ? { stripePaymentIntentId } : {}),
+          ...cardRequestBody,
+          ...(squareSourceId ? { squareSourceId } : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         setBookingError(data.error || 'Unable to place ride request.');
       } else {
+        // Immediately wipe raw card entry inputs from memory so full card number is never visible again after use
+        setCardNumberInput('');
+        setCardExpiryInput('');
+        setCardCvvInput('');
+        setReplaceSavedChoice('ask');
+        setCardUseChoice('ask');
         const openAtLabel =
           data.dispatchOpensAt && !data.readyForDispatchNow
             ? new Date(data.dispatchOpensAt).toLocaleString([], {
@@ -765,39 +1113,41 @@ export const RiderView: React.FC<RiderViewProps> = ({
     await submitRideRequest();
   };
 
-  const handlePayUnpaidBalanceWithStripe = async () => {
+  const handlePayUnpaidBalanceWithSquare = async (overrideSquareSourceId?: string) => {
     if (!currentRider || currentRider.unpaidBalance <= 0) return;
     setPayingBalanceError(null);
-    if (!stripeConfig.configured || !stripeConfig.publishableKey) {
-      setPayingBalanceError('Stripe Connect is not configured yet.');
+    if (
+      !squareConfig.configured ||
+      !squareConfig.applicationId ||
+      !squareConfig.locationId ||
+      squareConfig.environment === 'unconfigured'
+    ) {
+      setPayingBalanceError('Square Up credit card processing is not configured yet.');
       return;
     }
-    if (!balanceStripeCardRef.current?.isComplete()) {
-      setPayingBalanceError('Enter your complete card number, expiration, CVC, and ZIP code.');
+    if (!overrideSquareSourceId && !balanceSquareCardRef.current?.isReady()) {
+      setPayingBalanceError('Square card entry is still loading. Please wait a moment.');
       return;
     }
     setPayingBalanceBusy(true);
     try {
+      let tokenToCharge = overrideSquareSourceId || '';
+      if (!tokenToCharge) {
+        const tokenized = await balanceSquareCardRef.current!.tokenize();
+        if (tokenized.error || !tokenized.token) {
+          setPayingBalanceError(
+            tokenized.error || 'Enter your complete card number, expiration, CVV, and ZIP code.'
+          );
+          return;
+        }
+        tokenToCharge = tokenized.token;
+      }
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (riderAuthToken) headers.Authorization = `Bearer ${riderAuthToken}`;
-      const intentRes = await fetch('/api/payments/stripe/create-balance-intent', {
-        method: 'POST',
-        headers,
-      });
-      const intentData = await intentRes.json().catch(() => ({}));
-      if (!intentRes.ok || !intentData.clientSecret) {
-        setPayingBalanceError(intentData.error || 'Unable to start balance payment.');
-        return;
-      }
-      const confirmed = await balanceStripeCardRef.current.confirmCardPayment(
-        intentData.clientSecret,
-        currentRider.name,
-        currentRider.email
-      );
       const payRes = await fetch(`/api/riders/${currentRider.id}/pay-balance`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ stripePaymentIntentId: confirmed.paymentIntentId }),
+        body: JSON.stringify({ squareSourceId: tokenToCharge }),
       });
       const payData = await payRes.json().catch(() => ({}));
       if (!payRes.ok) {
@@ -805,19 +1155,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
         return;
       }
       setBookingSuccess(
-        `Paid $${Number(payData.paidAmount || currentRider.unpaidBalance).toFixed(2)} via Stripe Connect — your account and pickup address are now unlocked!`
+        `Paid $${Number(payData.paidAmount || currentRider.unpaidBalance).toFixed(2)} via Square — your account and pickup address are now unlocked!`
       );
       await onRefresh();
     } catch (err) {
       setPayingBalanceError(
-        err instanceof Error ? err.message : 'Unable to process Stripe card payment.'
+        err instanceof Error ? err.message : 'Unable to process Square card payment.'
       );
     } finally {
       setPayingBalanceBusy(false);
     }
   };
 
-  const handleApplyPostRideTip = async (ride: RideRecord) => {
+  const handleApplyPostRideTip = async (ride: RideRecord, overrideSquareSourceId?: string) => {
     setPostTipErr(null);
     setPostTipMsg(null);
     setPostTipBusy(true);
@@ -839,38 +1189,29 @@ export const RiderView: React.FC<RiderViewProps> = ({
             : 0;
       const tipDelta = Math.round((desiredTip - ride.tipAmount) * 100) / 100;
 
-      let stripePaymentIntentId: string | null = null;
+      let squareSourceId: string | null = overrideSquareSourceId || null;
       if (
+        !squareSourceId &&
         ride.paymentMethod === 'card' &&
         tipDelta > 0 &&
-        stripeConfig.configured &&
-        stripeConfig.publishableKey &&
-        ride.stripePaymentIntentId
+        squareConfig.configured &&
+        squareConfig.applicationId &&
+        squareConfig.locationId &&
+        squareConfig.environment !== 'unconfigured' &&
+        ride.squarePaymentId
       ) {
-        if (!postTipStripeCardRef.current?.isComplete()) {
-          setPostTipErr('Enter your card details below to pay the added driver tip via Stripe.');
+        if (!postTipSquareCardRef.current?.isReady()) {
+          setPostTipErr('Enter your card details below to pay the added driver tip via Square.');
           return;
         }
-        const intentRes = await fetch('/api/payments/stripe/create-tip-intent', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            rideId: ride.id,
-            tipMode: postTipMode,
-            customTipAmount: postTipMode === 'custom' ? Number(postCustomTip || 0) : 0,
-          }),
-        });
-        const intentData = await intentRes.json().catch(() => ({}));
-        if (!intentRes.ok || !intentData.clientSecret) {
-          setPostTipErr(intentData.error || 'Unable to authorize tip payment.');
+        const tokenized = await postTipSquareCardRef.current.tokenize();
+        if (tokenized.error || !tokenized.token) {
+          setPostTipErr(
+            tokenized.error || 'Please verify your card details to charge the added tip.'
+          );
           return;
         }
-        const confirmed = await postTipStripeCardRef.current.confirmCardPayment(
-          intentData.clientSecret,
-          isGuestMode ? ride.riderName : currentRider?.name,
-          !isGuestMode ? currentRider?.email : undefined
-        );
-        stripePaymentIntentId = confirmed.paymentIntentId;
+        squareSourceId = tokenized.token;
       }
 
       const res = await fetch(`/api/rides/${ride.id}/tip`, {
@@ -879,7 +1220,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
         body: JSON.stringify({
           tipMode: postTipMode,
           customTipAmount: postTipMode === 'custom' ? Number(postCustomTip || 0) : 0,
-          ...(stripePaymentIntentId ? { stripePaymentIntentId } : {}),
+          ...(squareSourceId ? { squareSourceId } : {}),
         }),
       });
       const data = await res.json();
@@ -936,11 +1277,31 @@ export const RiderView: React.FC<RiderViewProps> = ({
     Boolean(currentRider && (currentRider.isBlocked || currentRider.unpaidBalance > 0 || currentRider.isBanned));
 
   return (
-    <div className="space-y-6">
+    <div className={phone.isPhone ? (phone.isLandscape ? 'space-y-3' : 'space-y-4') : 'space-y-6'}>
       {/* Rider Header Strip — Authenticated Rider or One-Time Guest Checkout */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white px-5 py-4">
+      <div
+        className={`flex flex-wrap items-center justify-between rounded-2xl border border-slate-200 bg-white ${
+          phone.isPhone
+            ? phone.isLandscape
+              ? 'gap-3 px-3 py-2.5'
+              : 'gap-3 px-3.5 py-3'
+            : 'gap-4 px-5 py-4'
+        }`}
+      >
         <div>
-          <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
+          {phone.isPhone && (
+            <div className="mb-1.5 inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-900">
+              <Smartphone className="h-3.5 w-3.5 text-blue-700 shrink-0" />
+              <span>
+                {phone.platformLabel} View · {phone.isLandscape ? 'Landscape' : 'Portrait'}
+              </span>
+            </div>
+          )}
+          <h1
+            className={`${
+              phone.isPhone ? 'text-lg' : 'text-xl'
+            } font-extrabold tracking-tight text-slate-900`}
+          >
             {isGuestMode ? 'One-Time Guest Checkout (Admin Live Chat Approval)' : `Welcome, ${currentRider?.name}`}
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
@@ -965,7 +1326,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div
+          className={`flex flex-wrap items-center gap-2 ${
+            phone.isPhone && phone.isPortrait ? 'w-full' : ''
+          }`}
+        >
           {isGuestMode ? (
             onExitGuestMode && (
               <button
@@ -1074,13 +1439,48 @@ export const RiderView: React.FC<RiderViewProps> = ({
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
               <div className="font-semibold text-slate-500">Billing Address</div>
               <div className="mt-0.5 font-bold text-slate-900">
-                {currentRider.billingAddress || currentRider.homeAddress || '—'}
+                {currentRider.cardBillingAddress ||
+                  currentRider.billingAddress ||
+                  currentRider.homeAddress ||
+                  '—'}
               </div>
+            </div>
+            <div className="md:col-span-2 rounded-xl border border-emerald-200 bg-emerald-50/50 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-slate-600 flex items-center gap-1.5">
+                  <CreditCard className="h-3.5 w-3.5 text-emerald-700" />
+                  Saved Payment Method (Masked — Last 4 Only)
+                </div>
+                {currentRider.cardAuthorized && currentRider.cardLast4 ? (
+                  <div className="mt-0.5 font-mono font-extrabold text-slate-900">
+                    {formatMaskedCardLabel(currentRider.cardLast4, currentRider.cardBrand)}
+                    {currentRider.cardExpMonth && currentRider.cardExpYear
+                      ? ` · Exp ${currentRider.cardExpMonth}/${currentRider.cardExpYear.slice(-2)}`
+                      : ''}
+                  </div>
+                ) : (
+                  <div className="mt-0.5 font-medium text-slate-600">
+                    No saved card on file (you can save one during your next card ride)
+                  </div>
+                )}
+              </div>
+              {currentRider.cardAuthorized && currentRider.cardLast4 && (
+                <button
+                  type="button"
+                  disabled={removingSavedCard}
+                  onClick={() => void handleRemoveSavedCard()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-red-700 hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  {removingSavedCard ? 'Removing...' : 'Remove Saved Card'}
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3 text-[11px] font-bold text-slate-800 leading-relaxed">
-            {RIDER_PRIVACY_DISCLAIMER}
+          <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3 text-[11px] font-bold text-slate-800 leading-relaxed space-y-1">
+            <div>{RIDER_PRIVACY_DISCLAIMER}</div>
+            <div className="text-emerald-900">{CARD_PRIVACY_REMINDER}</div>
           </div>
         </div>
       )}
@@ -1132,30 +1532,38 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   Contact Supervisor Chat
                 </button>
               </div>
-              {stripeConfig.configured && stripeConfig.publishableKey && (
-                <div className="border-t border-slate-200 pt-3 space-y-2.5">
-                  <StripeCardForm
-                    ref={balanceStripeCardRef}
-                    publishableKey={stripeConfig.publishableKey}
-                    label={`Pay $${currentRider.unpaidBalance.toFixed(2)} Balance & Unlock Account Immediately`}
-                    disabled={payingBalanceBusy}
-                  />
-                  {payingBalanceError && (
-                    <div className="text-xs font-bold text-red-700">{payingBalanceError}</div>
-                  )}
-                  <button
-                    type="button"
-                    disabled={payingBalanceBusy}
-                    onClick={handlePayUnpaidBalanceWithStripe}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-indigo-800 disabled:bg-slate-400 cursor-pointer"
-                  >
-                    <CreditCard className="h-3.5 w-3.5" />
-                    {payingBalanceBusy
-                      ? 'Processing Stripe Payment...'
-                      : `Pay $${currentRider.unpaidBalance.toFixed(2)} & Unlock Now`}
-                  </button>
-                </div>
-              )}
+              {squareConfig.configured &&
+                squareConfig.applicationId &&
+                squareConfig.locationId &&
+                squareConfig.environment !== 'unconfigured' && (
+                  <div className="border-t border-slate-200 pt-3 space-y-2.5">
+                    <SquareCardForm
+                      ref={balanceSquareCardRef}
+                      applicationId={squareConfig.applicationId}
+                      locationId={squareConfig.locationId}
+                      environment={squareConfig.environment}
+                      label={`Pay $${currentRider.unpaidBalance.toFixed(2)} Balance & Unlock Account Immediately`}
+                      disabled={payingBalanceBusy}
+                      applePayAmount={currentRider.unpaidBalance}
+                      applePayLabel="24/7 Rides Balance"
+                      onApplePayTokenized={(token) => handlePayUnpaidBalanceWithSquare(token)}
+                    />
+                    {payingBalanceError && (
+                      <div className="text-xs font-bold text-red-700">{payingBalanceError}</div>
+                    )}
+                    <button
+                      type="button"
+                      disabled={payingBalanceBusy}
+                      onClick={() => void handlePayUnpaidBalanceWithSquare()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:bg-slate-400 cursor-pointer"
+                    >
+                      <CreditCard className="h-3.5 w-3.5" />
+                      {payingBalanceBusy
+                        ? 'Processing Square Payment...'
+                        : `Pay $${currentRider.unpaidBalance.toFixed(2)} & Unlock Now`}
+                    </button>
+                  </div>
+                )}
             </div>
           )}
         </div>
@@ -1293,16 +1701,25 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 )}
 
                 {unratedCompletedRide.paymentMethod === 'card' &&
-                  stripeConfig.configured &&
-                  stripeConfig.publishableKey &&
-                  Boolean(unratedCompletedRide.stripePaymentIntentId) &&
+                  squareConfig.configured &&
+                  squareConfig.applicationId &&
+                  squareConfig.locationId &&
+                  squareConfig.environment !== 'unconfigured' &&
+                  Boolean(unratedCompletedRide.squarePaymentId) &&
                   selectedPostTip > unratedCompletedRide.tipAmount && (
                     <div className="border-t border-slate-200 pt-2.5">
-                      <StripeCardForm
-                        ref={postTipStripeCardRef}
-                        publishableKey={stripeConfig.publishableKey}
-                        label={`Charge Additional Tip ($${(selectedPostTip - unratedCompletedRide.tipAmount).toFixed(2)}) via Stripe`}
+                      <SquareCardForm
+                        ref={postTipSquareCardRef}
+                        applicationId={squareConfig.applicationId}
+                        locationId={squareConfig.locationId}
+                        environment={squareConfig.environment}
+                        label={`Charge Additional Tip ($${(selectedPostTip - unratedCompletedRide.tipAmount).toFixed(2)}) via Square`}
                         disabled={postTipBusy}
+                        applePayAmount={selectedPostTip - unratedCompletedRide.tipAmount}
+                        applePayLabel="24/7 Rides Driver Tip"
+                        onApplePayTokenized={(token) =>
+                          handleApplyPostRideTip(unratedCompletedRide, token)
+                        }
                       />
                     </div>
                   )}
@@ -1352,7 +1769,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 <span>Refund Approved &amp; Sent Right Away</span>
               </div>
               <span className="rounded-md bg-emerald-700 px-2 py-0.5 text-[10px] font-extrabold uppercase text-white">
-                Approved in Admin Portal · Sent Immediately
+                Approved in Admin App · Sent Immediately
               </span>
             </div>
             <div className="divide-y divide-emerald-200 rounded-xl border border-emerald-200 bg-white">
@@ -1397,12 +1814,28 @@ export const RiderView: React.FC<RiderViewProps> = ({
       })()}
 
       {/* Main 2-Column Workspace: Booking / Active Ride on Left, Live Map & Available Drivers on Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div
+        className={
+          phone.isPhone && phone.isLandscape
+            ? 'grid grid-cols-12 gap-3 items-start'
+            : 'grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start'
+        }
+      >
         {/* LEFT COLUMN (7 cols): Booking Form OR Active Ride Tracker */}
-        <div className="lg:col-span-7 space-y-6">
+        <div
+          className={
+            phone.isPhone && phone.isLandscape
+              ? 'col-span-7 space-y-3'
+              : 'lg:col-span-7 space-y-4 lg:space-y-6'
+          }
+        >
           {/* Active Ride Live Card */}
           {activeRide && (
-            <div className="rounded-2xl border-2 border-blue-700 bg-white p-5 space-y-4">
+            <div
+              className={`rounded-2xl border-2 border-blue-700 bg-white space-y-4 ${
+                phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-5'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="text-xs font-bold uppercase tracking-wider text-blue-700">
@@ -1450,8 +1883,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       ? activeRide.cashPaidUpfront
                         ? 'Cash Collected Confirmed'
                         : 'Cash Due Upfront at Pickup'
-                      : activeRide.stripePaymentIntentId
-                        ? `Paid via Stripe${activeRide.cardLast4 ? ` (${activeRide.cardBrand || 'Card'} •••• ${activeRide.cardLast4})` : ''}`
+                      : activeRide.squarePaymentId
+                        ? `Paid via Square${activeRide.cardLast4 ? ` (${activeRide.cardBrand || 'Card'} •••• ${activeRide.cardLast4})` : ''}`
                         : 'Card Ride'}
                   </div>
                   {activeRide.receiptNumber && (
@@ -1459,14 +1892,14 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       Receipt #{activeRide.receiptNumber}
                     </div>
                   )}
-                  {isSafeStripeReceiptUrl(activeRide.stripeReceiptUrl) && (
+                  {isSafeSquareReceiptUrl(activeRide.squareReceiptUrl) && (
                     <a
-                      href={activeRide.stripeReceiptUrl!}
+                      href={activeRide.squareReceiptUrl!}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:underline"
+                      className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:underline"
                     >
-                      Stripe Receipt <ExternalLink className="h-3 w-3" />
+                      Square Receipt <ExternalLink className="h-3 w-3" />
                     </a>
                   )}
                 </div>
@@ -1474,7 +1907,34 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
               <RideProgressIndicator ride={activeRide} perspective="rider" />
 
-              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm space-y-1.5">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-slate-200/80">
+                  <span className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                    Trip Route &amp; Mid-Trip Stops
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      editingRouteRideId === activeRide.id
+                        ? setEditingRouteRideId(null)
+                        : openRouteEditor(activeRide)
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1 text-[11px] font-extrabold text-blue-900 hover:bg-blue-100 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {editingRouteRideId === activeRide.id
+                      ? 'Close Route Editor'
+                      : 'Change Destination / Add Stop'}
+                  </button>
+                </div>
+
+                {routeEditNotice && editingRouteRideId !== activeRide.id && (
+                  <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                    {routeEditNotice}
+                  </div>
+                )}
+
                 <div>
                   <span className="text-xs font-semibold text-slate-500">Pickup: </span>
                   <span className="font-semibold text-slate-900">{activeRide.pickupAddress}</span>
@@ -1496,6 +1956,185 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   <span className="text-xs font-semibold text-slate-500">Dropoff: </span>
                   <span className="font-semibold text-slate-900">{activeRide.dropoffAddress}</span>
                 </div>
+
+                {/* Inline Live Destination / Mid-Trip Stop Editor (Available at All Times) */}
+                {editingRouteRideId === activeRide.id && (
+                  <div className="mt-2 rounded-xl border-2 border-blue-300 bg-white p-3.5 space-y-3 text-xs">
+                    <div className="font-extrabold text-blue-950">
+                      Update Destination or Add Mid-Trip Stops (Fare &amp; Driver GPS Update Immediately)
+                    </div>
+
+                    {/* Stops list */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-700">
+                          Mid-Trip Stops ({routeEditStops.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRouteEditStops((prev) => [
+                              ...prev,
+                              { address: '', locked: false },
+                            ])
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-extrabold text-amber-950 hover:bg-amber-100 cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add Mid-Trip Stop
+                        </button>
+                      </div>
+
+                      {routeEditStops.map((st, idx) => (
+                        <div key={st.id || `new-stop-${idx}`} className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-bold text-amber-800 w-14 shrink-0">
+                            Stop {idx + 1}:
+                          </span>
+                          {st.locked ? (
+                            <span className="flex-1 rounded-lg border border-slate-200 bg-slate-100 px-2.5 py-1.5 text-slate-600">
+                              {st.address} <span className="font-bold text-emerald-700">(Visited)</span>
+                            </span>
+                          ) : (
+                            <>
+                              <input
+                                type="text"
+                                value={st.address}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setRouteEditStops((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? { ...item, address: val, lat: undefined, lng: undefined }
+                                        : item
+                                    )
+                                  );
+                                }}
+                                placeholder="Enter stop address or business name"
+                                className="flex-1 min-w-[180px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+                              />
+                              <button
+                                type="button"
+                                disabled={routeEditLocating === `stop-${idx}`}
+                                onClick={() => void handleLocateRouteEditStop(idx)}
+                                className="rounded-lg border border-slate-300 bg-slate-50 px-2 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                              >
+                                {routeEditLocating === `stop-${idx}` ? '...' : 'Locate'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRouteEditStops((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="rounded-lg border border-red-200 bg-red-50 p-1.5 text-red-700 hover:bg-red-100 cursor-pointer"
+                                aria-label="Remove stop"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Destination input */}
+                    <div className="space-y-1.5">
+                      <label className="block font-bold text-slate-700">
+                        Final Destination Address
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={routeEditDropoff}
+                          onChange={(e) => {
+                            setRouteEditDropoff(e.target.value);
+                            setRouteEditDropoffCoords(null);
+                          }}
+                          placeholder="Enter new destination address or ZIP"
+                          className="flex-1 min-w-[200px] rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          disabled={routeEditLocating === 'dropoff'}
+                          onClick={() => void handleLocateRouteEditDropoff()}
+                          className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                        >
+                          {routeEditLocating === 'dropoff' ? 'Locating...' : 'Locate'}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {AIRPORT_PRESETS.map((ap) => (
+                          <button
+                            key={ap.code}
+                            type="button"
+                            onClick={() => {
+                              setRouteEditDropoff(ap.address);
+                              setRouteEditDropoffCoords({ lat: ap.lat, lng: ap.lng });
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/70 px-2 py-1 text-[11px] font-bold text-blue-900 hover:bg-blue-100 cursor-pointer"
+                          >
+                            <Plane className="h-3 w-3" />
+                            {ap.code}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Immediate Recalculated Fare Preview */}
+                    {routeEditPreviewQuote && (() => {
+                      const delta = Number(
+                        (routeEditPreviewQuote.totalFare - activeRide.totalFare).toFixed(2)
+                      );
+                      return (
+                        <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-blue-950 font-semibold">
+                            Recalculated Fare Preview ({routeEditPreviewQuote.distanceMiles.toFixed(1)} mi · ~{routeEditPreviewQuote.durationMinutes} min)
+                          </div>
+                          <div className="font-mono font-extrabold text-slate-900 tabular-nums">
+                            ${activeRide.totalFare.toFixed(2)} →{' '}
+                            <span className="text-blue-800">
+                              ${routeEditPreviewQuote.totalFare.toFixed(2)}
+                            </span>{' '}
+                            <span
+                              className={
+                                delta > 0
+                                  ? 'text-amber-800'
+                                  : delta < 0
+                                    ? 'text-emerald-700'
+                                    : 'text-slate-600'
+                              }
+                            >
+                              ({delta >= 0 ? `+$${delta.toFixed(2)}` : `-$${Math.abs(delta).toFixed(2)}`})
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {routeEditError && (
+                      <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 font-bold text-red-800">
+                        {routeEditError}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingRouteRideId(null)}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={routeEditSaving}
+                        onClick={() => void handleSaveRouteUpdate()}
+                        className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        {routeEditSaving ? 'Updating Route & GPS...' : 'Update Route, Fare & Driver GPS'}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {activeRide.isScheduled && activeRide.scheduledFor && (() => {
                   const openAt = getScheduledDispatchOpenAt(activeRide.scheduledFor);
                   const readyNow = isScheduledRideReadyForDispatch(activeRide, nowMs);
@@ -1767,17 +2406,25 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 </div>
               )}
 
-              {/* Rider Cancellation Controls (Req 1, 56) */}
-              {['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived'].includes(
-                activeRide.status
-              ) && (
+              {/* Rider Cancellation Controls — Available at ALL times including in-motion (alerts driver to pull over & let rider out) */}
+              {[
+                'pending_admin_approval',
+                'requested',
+                'accepted',
+                'queued',
+                'arrived',
+                'in_progress',
+                'at_stop',
+              ].includes(activeRide.status) && (
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
                   <span className="text-xs text-slate-600">
-                    {activeRide.status === 'arrived'
-                      ? `Cancel after arrival fee: 50% ($${(activeRide.totalFare * 0.5).toFixed(2)})`
-                      : ['pending_admin_approval', 'requested'].includes(activeRide.status)
-                        ? 'Free cancellation before a driver accepts'
-                        : 'Cancel fee: $7.50 (≤5 min) or $10.00 (>5 min after driver accepts)'}
+                    {activeRide.status === 'in_progress' || activeRide.status === 'at_stop'
+                      ? `Cancelling in motion immediately alerts your driver to pull over safely and let you out (50% fare fee: $${(activeRide.totalFare * 0.5).toFixed(2)}).`
+                      : activeRide.status === 'arrived'
+                        ? `Cancel after arrival fee: 50% ($${(activeRide.totalFare * 0.5).toFixed(2)})`
+                        : ['pending_admin_approval', 'requested'].includes(activeRide.status)
+                          ? 'Free cancellation before a driver accepts'
+                          : 'Cancel fee: $7.50 (≤5 min) or $10.00 (>5 min after driver accepts)'}
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -1786,7 +2433,9 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-100 cursor-pointer"
                     >
                       <XCircle className="h-4 w-4" />
-                      Cancel Ride
+                      {activeRide.status === 'in_progress' || activeRide.status === 'at_stop'
+                        ? 'Cancel Ride (Stop & Let Me Out)'
+                        : 'Cancel Ride'}
                     </button>
                   </div>
                 </div>
@@ -1847,10 +2496,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   />
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     value={guestPhone}
                     onChange={(e) => setGuestPhone(e.target.value)}
-                    placeholder="Callback Phone (e.g. 419-555-0199)"
+                    placeholder="Callback Phone (e.g. 4195550199)"
                     className="rounded-xl border border-amber-300 bg-white px-3 py-2 text-sm"
                   />
                 </div>
@@ -2494,31 +3144,254 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {stripeConfig.configured && stripeConfig.publishableKey ? (
-                      <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2">
-                        <div className="flex items-center justify-between gap-2 text-[11px] font-extrabold text-indigo-950">
-                          <span>Stripe Connect Checkout</span>
-                          {stripeConfig.mode === 'test' && (
-                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                              Test Mode
+                    {/* Privacy & Last-4 Masking Guarantee */}
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[11px] font-semibold text-emerald-950 flex items-start gap-2 leading-relaxed">
+                      <Lock className="h-3.5 w-3.5 text-emerald-700 shrink-0 mt-0.5" />
+                      <span>{CARD_PRIVACY_REMINDER}</span>
+                    </div>
+
+                    {/* CASE 1: Rider already has a saved card -> Ask YES / NO to use card ending in last 4 */}
+                    {hasSavedCard && currentRider?.cardLast4 && (
+                      <div className="rounded-xl border-2 border-blue-200 bg-blue-50/60 p-3 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-extrabold text-blue-950">
+                              Do you want to use the card ending in{' '}
+                              <span className="font-mono">{currentRider.cardLast4}</span> for this
+                              ride?
+                            </div>
+                            <div className="mt-0.5 text-xs font-mono font-bold text-slate-800">
+                              {formatMaskedCardLabel(currentRider.cardLast4, currentRider.cardBrand)}
+                              {currentRider.cardExpMonth && currentRider.cardExpYear
+                                ? ` · Exp ${currentRider.cardExpMonth}/${currentRider.cardExpYear.slice(-2)}`
+                                : ''}
+                            </div>
+                            {(currentRider.cardBillingAddress || currentRider.billingAddress) && (
+                              <div className="mt-0.5 text-[11px] text-slate-600">
+                                Billing:{' '}
+                                {currentRider.cardBillingAddress || currentRider.billingAddress}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCardUseChoice('use_saved');
+                              setReplaceSavedChoice('ask');
+                              setBookingError(null);
+                            }}
+                            className={`rounded-xl border-2 px-3 py-2 text-xs font-extrabold cursor-pointer transition-colors ${
+                              cardUseChoice === 'use_saved'
+                                ? 'border-emerald-700 bg-emerald-700 text-white'
+                                : 'border-emerald-300 bg-white text-emerald-900 hover:bg-emerald-50'
+                            }`}
+                          >
+                            YES — Use •••• {currentRider.cardLast4}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCardUseChoice('new_card');
+                              setReplaceSavedChoice('ask');
+                              setBookingError(null);
+                            }}
+                            className={`rounded-xl border-2 px-3 py-2 text-xs font-extrabold cursor-pointer transition-colors ${
+                              cardUseChoice === 'new_card'
+                                ? 'border-slate-900 bg-slate-900 text-white'
+                                : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                            }`}
+                          >
+                            NO — Use a New Card
+                          </button>
+                        </div>
+
+                        {cardUseChoice === 'use_saved' && (
+                          <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-2 text-[11px] font-bold text-emerald-900 flex items-center gap-1.5">
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
+                            Ready — full ride transaction will charge your saved card ending in{' '}
+                            {currentRider.cardLast4}.
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* CASE 2: First card ride OR rider clicked NO to enter a new card */}
+                    {(!hasSavedCard || cardUseChoice === 'new_card') && (
+                      <div className="rounded-xl border border-slate-300 bg-white p-3 space-y-3">
+                        <div className="text-[11px] font-extrabold text-slate-900 flex items-center justify-between gap-2">
+                          <span>
+                            {hasSavedCard
+                              ? 'Enter New Debit / Credit Card Details'
+                              : 'Enter Debit / Credit Card Details'}
+                          </span>
+                          {cardNumberInput.replace(/\D/g, '').length >= 4 && (
+                            <span className="text-blue-700 font-bold">
+                              {detectCardBrand(cardNumberInput)}
                             </span>
                           )}
                         </div>
-                        <StripeCardForm
-                          ref={bookingStripeCardRef}
-                          publishableKey={stripeConfig.publishableKey}
-                          disabled={submitting}
-                        />
-                      </div>
-                    ) : (
-                      <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 px-3 py-2.5 text-[11px] text-indigo-950">
-                        <div className="font-bold">Stripe Connect Ready</div>
-                        <div className="mt-0.5 text-slate-600">
-                          Card checkout activates automatically once{' '}
-                          <code className="font-mono">STRIPE_SECRET_KEY</code> and{' '}
-                          <code className="font-mono">STRIPE_PUBLISHABLE_KEY</code> are added in
-                          Settings → Secrets.
-                        </div>
+
+                        {squareConfig.configured &&
+                        squareConfig.applicationId &&
+                        squareConfig.locationId &&
+                        squareConfig.environment !== 'unconfigured' ? (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-950">
+                              <span>Square Up Checkout</span>
+                              {squareConfig.environment === 'sandbox' && (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                                  Sandbox
+                                </span>
+                              )}
+                            </div>
+                            <SquareCardForm
+                              ref={bookingSquareCardRef}
+                              applicationId={squareConfig.applicationId}
+                              locationId={squareConfig.locationId}
+                              environment={squareConfig.environment}
+                              disabled={submitting}
+                              applePayAmount={liveQuote?.totalFare ?? null}
+                              applePayLabel="24/7 Rides"
+                              onApplePayTokenized={(token) => submitRideRequest(token)}
+                            />
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                Billing Address *
+                              </label>
+                              <input
+                                type="text"
+                                value={cardBillingInput}
+                                onChange={(e) => setCardBillingInput(e.target.value)}
+                                placeholder="Billing street, City, State ZIP"
+                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-900"
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="sm:col-span-2">
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                Card Number * (Full number visible while entering; masked to last 4
+                                after use)
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                autoComplete="cc-number"
+                                value={cardNumberInput}
+                                onChange={(e) =>
+                                  setCardNumberInput(formatCardNumberVisible(e.target.value))
+                                }
+                                placeholder="0000 0000 0000 0000"
+                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono tracking-wider text-slate-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                Expiration (MM/YY) *
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                autoComplete="cc-exp"
+                                value={cardExpiryInput}
+                                onChange={(e) =>
+                                  setCardExpiryInput(formatCardExpiryInput(e.target.value))
+                                }
+                                placeholder="MM/YY"
+                                maxLength={5}
+                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono text-slate-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                CVV *
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                autoComplete="cc-csc"
+                                value={cardCvvInput}
+                                onChange={(e) =>
+                                  setCardCvvInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                                }
+                                placeholder="3 or 4 digits"
+                                maxLength={4}
+                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono text-slate-900"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                Billing Address *
+                              </label>
+                              <input
+                                type="text"
+                                value={cardBillingInput}
+                                onChange={(e) => setCardBillingInput(e.target.value)}
+                                placeholder="Billing street, City, State ZIP"
+                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-900"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* If rider already had a saved card and clicked NO -> Ask whether to Overwrite or 1-Time Use */}
+                        {hasSavedCard && currentRider?.cardLast4 ? (
+                          <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 space-y-2">
+                            <div className="text-[11px] font-extrabold text-amber-950">
+                              Replace your saved card (•••• {currentRider.cardLast4}) with this new
+                              card?
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReplaceSavedChoice('replace');
+                                  setBookingError(null);
+                                }}
+                                className={`rounded-lg border px-2.5 py-2 text-[11px] font-extrabold cursor-pointer transition-colors ${
+                                  replaceSavedChoice === 'replace'
+                                    ? 'border-blue-700 bg-blue-700 text-white'
+                                    : 'border-amber-300 bg-white text-slate-800 hover:bg-amber-100'
+                                }`}
+                              >
+                                YES — Overwrite &amp; Save New Card
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReplaceSavedChoice('one_time');
+                                  setBookingError(null);
+                                }}
+                                className={`rounded-lg border px-2.5 py-2 text-[11px] font-extrabold cursor-pointer transition-colors ${
+                                  replaceSavedChoice === 'one_time'
+                                    ? 'border-slate-900 bg-slate-900 text-white'
+                                    : 'border-amber-300 bg-white text-slate-800 hover:bg-amber-100'
+                                }`}
+                              >
+                                NO — Keep •••• {currentRider.cardLast4} (1-Time Use)
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          !isGuestMode && (
+                            <label className="flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50/50 p-2.5 text-[11px] font-bold text-slate-800 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={saveFirstCard}
+                                onChange={(e) => setSaveFirstCard(e.target.checked)}
+                                className="mt-0.5 h-4 w-4 accent-blue-700"
+                              />
+                              <span>
+                                Save this debit/credit card &amp; billing address on my account only
+                                for later use (masked to last 4 digits after first use).
+                              </span>
+                            </label>
+                          )
+                        )}
                       </div>
                     )}
 
@@ -2850,12 +3723,22 @@ export const RiderView: React.FC<RiderViewProps> = ({
         </div>
 
         {/* RIGHT COLUMN (5 cols): Live Map (Driver location shared ONLY once ride is accepted) + Online Drivers List */}
-        <div className="lg:col-span-5 space-y-6">
+        <div
+          className={
+            phone.isPhone && phone.isLandscape
+              ? 'col-span-5 space-y-3'
+              : 'lg:col-span-5 space-y-4 lg:space-y-6'
+          }
+        >
           {(() => {
             const visibleDriversForRider = state.drivers.filter((d) => d.locationVisible === true);
             const hasAcceptedDriverLocation = visibleDriversForRider.length > 0;
             return (
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+              <div
+                className={`rounded-2xl border border-slate-200 bg-white space-y-3 ${
+                  phone.isPhone && phone.isLandscape ? 'p-3' : 'p-4'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-extrabold text-slate-900">
                     {hasAcceptedDriverLocation
@@ -2882,7 +3765,9 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   selectedDriverId={selectedDriverId || selectedDriverObj?.userId || null}
                   onSelectDriver={(id) => setSelectedDriverId(id)}
                   navApp={riderOsNavApp}
-                  heightClass="h-[300px]"
+                  heightClass={
+                    phone.isPhone ? (phone.isLandscape ? 'h-[210px]' : 'h-[230px]') : 'h-[300px]'
+                  }
                 />
 
                 {/* Online Drivers Selectable Directory (Driver location hidden until ride is accepted) */}
@@ -2971,7 +3856,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
       <button
         type="button"
         onClick={() => setShowLiveChat(true)}
-        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2.5 rounded-full bg-blue-700 px-4 py-3 text-xs font-extrabold text-white shadow-lg shadow-blue-900/25 hover:bg-blue-800 active:scale-[0.98] transition-all cursor-pointer"
+        className="fixed safe-bottom-fab z-40 inline-flex items-center gap-2.5 rounded-full bg-blue-700 px-4 py-3 text-xs font-extrabold text-white shadow-lg shadow-blue-900/25 hover:bg-blue-800 active:scale-[0.98] transition-all cursor-pointer"
         aria-label="Supervisor Chat"
       >
         <MessageSquare className="h-4 w-4 shrink-0" />

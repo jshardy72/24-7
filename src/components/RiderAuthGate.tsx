@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  CreditCard,
   KeyRound,
   Lock,
   LogOut,
@@ -14,7 +15,15 @@ import {
   UserCheck,
   UserPlus,
 } from 'lucide-react';
-import type { EmployeeOption } from '../shared/types';
+import type { EmployeeOption, SquarePublicConfig } from '../shared/types';
+import { SquareCardForm, type SquareCardFormHandle } from './SquareCardForm';
+import {
+  CARD_PRIVACY_REMINDER,
+  detectCardBrand,
+  formatCardExpiryInput,
+  formatCardNumberVisible,
+  validateCardEntry,
+} from '../shared/cardUtils';
 
 export interface RiderAuthSession {
   token: string;
@@ -135,9 +144,44 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
   const [regFaceFileName, setRegFaceFileName] = useState<string | null>(null);
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [saveCardAtSignup, setSaveCardAtSignup] = useState(false);
+  const [regCardNumber, setRegCardNumber] = useState('');
+  const [regCardExpiry, setRegCardExpiry] = useState('');
+  const [regCardCvv, setRegCardCvv] = useState('');
+  const [regCardBillingSame, setRegCardBillingSame] = useState(true);
+  const [regCardBillingAddress, setRegCardBillingAddress] = useState('');
+  const [squareConfig, setSquareConfig] = useState<SquarePublicConfig>({
+    configured: false,
+    applicationId: null,
+    locationId: null,
+    environment: 'unconfigured',
+    locationName: null,
+  });
+  const signupSquareCardRef = useRef<SquareCardFormHandle | null>(null);
   const [disclaimerChecked, setDisclaimerChecked] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/payments/square/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: SquarePublicConfig | null) => {
+        if (active && data) setSquareConfig(data);
+      })
+      .catch(() => {
+        // ignore transient errors
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const squareLive =
+    squareConfig.configured &&
+    Boolean(squareConfig.applicationId) &&
+    Boolean(squareConfig.locationId) &&
+    squareConfig.environment !== 'unconfigured';
 
   const handleFacePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -338,6 +382,52 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
       return;
     }
 
+    let cardPayload: Record<string, unknown> = { saveCard: false };
+    if (saveCardAtSignup) {
+      const effectiveCardBilling = regCardBillingSame
+        ? effectiveBilling
+        : regCardBillingAddress.trim();
+      if (effectiveCardBilling.length < 5) {
+        setErrorMsg('Please enter the billing address associated with this card.');
+        return;
+      }
+      if (squareLive) {
+        if (!signupSquareCardRef.current?.isReady()) {
+          setErrorMsg('Square secure card entry is still loading. Please wait a moment and try again.');
+          return;
+        }
+        const tokenized = await signupSquareCardRef.current.tokenize();
+        if (tokenized.error || !tokenized.token) {
+          setErrorMsg(tokenized.error || 'Please enter valid debit/credit card details.');
+          return;
+        }
+        cardPayload = {
+          saveCard: true,
+          squareSourceId: tokenized.token,
+          cardBillingAddress: effectiveCardBilling,
+        };
+      } else {
+        const cardCheck = validateCardEntry({
+          cardNumber: regCardNumber,
+          expiry: regCardExpiry,
+          cvv: regCardCvv,
+          billingAddress: effectiveCardBilling,
+        });
+        if (!cardCheck.valid) {
+          setErrorMsg(cardCheck.error || 'Please check your debit/credit card information.');
+          return;
+        }
+        cardPayload = {
+          saveCard: true,
+          cardLast4: cardCheck.last4,
+          cardBrand: cardCheck.brand,
+          cardExpMonth: cardCheck.expMonth,
+          cardExpYear: cardCheck.expYear,
+          cardBillingAddress: cardCheck.billingAddress,
+        };
+      }
+    }
+
     setSubmitting(true);
     try {
       const res = await fetch('/api/users/register', {
@@ -353,6 +443,7 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
           facePhoto: regFacePhoto,
           password: regPassword,
           disclaimerAcknowledged: true,
+          ...cardPayload,
         }),
       });
       const data = await res.json();
@@ -363,6 +454,11 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
 
       setRegPassword('');
       setRegConfirmPassword('');
+      setRegCardNumber('');
+      setRegCardExpiry('');
+      setRegCardCvv('');
+      setRegCardBillingAddress('');
+      setSaveCardAtSignup(false);
 
       onAuthenticated({
         token: data.token,
@@ -571,11 +667,12 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
                   <Phone className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     autoComplete="username"
                     value={loginPhone}
                     onChange={(e) => setLoginPhone(e.target.value)}
-                    placeholder="e.g. 419-555-0112"
+                    placeholder="e.g. 4195550112 (no dashes needed)"
                     className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
                   />
                 </div>
@@ -808,10 +905,11 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
                 <label className="block font-bold text-slate-700 mb-1">Phone Number *</label>
                 <input
                   type="tel"
+                  inputMode="tel"
                   required
                   value={regPhone}
                   onChange={(e) => setRegPhone(e.target.value)}
-                  placeholder="419-555-0190"
+                  placeholder="e.g. 4195550190 (no dashes needed)"
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 />
               </div>
@@ -894,6 +992,137 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
                   placeholder="Re-enter password"
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 />
+              </div>
+            </div>
+
+            {/* OPTIONAL DEBIT / CREDIT CARD SAVE ON THIS ACCOUNT */}
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={saveCardAtSignup}
+                  onChange={(e) => setSaveCardAtSignup(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-blue-700"
+                />
+                <div className="space-y-0.5">
+                  <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <CreditCard className="h-4 w-4 text-blue-700 shrink-0" />
+                    Optional: Save a Debit / Credit Card &amp; Billing Address on This Account
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Save your card for faster checkout on this account only. You can view the full
+                    number while entering it now; after saving, it is permanently masked to the last
+                    4 digits.
+                  </p>
+                </div>
+              </label>
+
+              {saveCardAtSignup && (
+                <div className="space-y-3 rounded-xl border border-blue-200 bg-white p-3.5">
+                  {squareLive && squareConfig.applicationId && squareConfig.locationId && squareConfig.environment !== 'unconfigured' ? (
+                    <div className="space-y-3">
+                      <SquareCardForm
+                        ref={signupSquareCardRef}
+                        applicationId={squareConfig.applicationId}
+                        locationId={squareConfig.locationId}
+                        environment={squareConfig.environment}
+                        label="Debit / Credit Card (Full number visible while entering; masked to last 4 after saving)"
+                        disabled={submitting}
+                      />
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="sm:col-span-2">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="font-bold text-slate-700">
+                            Debit / Credit Card Number *
+                          </label>
+                          {regCardNumber.replace(/\D/g, '').length >= 4 && (
+                            <span className="text-[11px] font-extrabold text-blue-700">
+                              {detectCardBrand(regCardNumber)}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="cc-number"
+                          required={saveCardAtSignup}
+                          value={regCardNumber}
+                          onChange={(e) => setRegCardNumber(formatCardNumberVisible(e.target.value))}
+                          placeholder="Enter full card number (visible while typing)"
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono tracking-wider text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">
+                          Expiration (MM/YY) *
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="cc-exp"
+                          required={saveCardAtSignup}
+                          value={regCardExpiry}
+                          onChange={(e) => setRegCardExpiry(formatCardExpiryInput(e.target.value))}
+                          placeholder="MM/YY"
+                          maxLength={5}
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">CVV *</label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="cc-csc"
+                          required={saveCardAtSignup}
+                          value={regCardCvv}
+                          onChange={(e) =>
+                            setRegCardCvv(e.target.value.replace(/\D/g, '').slice(0, 4))
+                          }
+                          placeholder="3 or 4 digits"
+                          maxLength={4}
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-bold text-slate-700">Card Billing Address *</label>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={regCardBillingSame}
+                          onChange={(e) => setRegCardBillingSame(e.target.checked)}
+                        />
+                        Same as Account Billing Address
+                      </label>
+                    </div>
+                    <input
+                      type="text"
+                      required={saveCardAtSignup}
+                      disabled={regCardBillingSame}
+                      value={
+                        regCardBillingSame
+                          ? billingSameAsHome
+                            ? regHomeAddress
+                            : regBillingAddress
+                          : regCardBillingAddress
+                      }
+                      onChange={(e) => setRegCardBillingAddress(e.target.value)}
+                      placeholder="Billing street, City, State ZIP"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[11px] font-semibold text-emerald-950 flex items-start gap-2 leading-relaxed">
+                <Lock className="h-3.5 w-3.5 text-emerald-700 shrink-0 mt-0.5" />
+                <span>{CARD_PRIVACY_REMINDER}</span>
               </div>
             </div>
 

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Check,
@@ -6,16 +7,14 @@ import {
   Copy,
   Database,
   Download,
-  ExternalLink,
   Flame,
   Globe,
   KeyRound,
   Landmark,
   Lock,
   RefreshCw,
-  Rocket,
   ShieldCheck,
-  Unlock,
+  Upload,
 } from 'lucide-react';
 import type { LaunchReadinessSnapshot } from '../shared/types';
 
@@ -25,19 +24,6 @@ interface AdminLaunchReadinessPanelProps {
   onJumpToReconciliation: () => void;
   onJumpToOnboarding: () => void;
   onJumpToCompliance: () => void;
-}
-
-function isSafeStripeConnectUrl(url: string | null | undefined): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === 'https:' &&
-      (parsed.hostname.endsWith('.stripe.com') || parsed.hostname === 'stripe.com')
-    );
-  } catch {
-    return false;
-  }
 }
 
 export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps> = ({
@@ -50,11 +36,77 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
   const [readiness, setReadiness] = useState<LaunchReadinessSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [confirmLiveCheck, setConfirmLiveCheck] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [driverLinks, setDriverLinks] = useState<Record<string, string>>({});
+  const [domainInput, setDomainInput] = useState<string>('https://247rides.ai.studio');
+  const [editingDomain, setEditingDomain] = useState<boolean>(false);
+  const [qrPreviews, setQrPreviews] = useState<Record<string, string>>({});
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeLiveDomain = useMemo(() => {
+    const raw =
+      readiness?.appUrl.publicDomain ||
+      readiness?.appUrl.value ||
+      domainInput ||
+      'https://247rides.ai.studio';
+    return raw.trim().replace(/\/$/, '');
+  }, [readiness, domainInput]);
+
+  const regeneratedQrItems = useMemo(
+    () => [
+      {
+        key: 'qr_website',
+        title: 'Website QR',
+        filename: '247-rides-website-qr.png',
+        url: activeLiveDomain,
+      },
+      {
+        key: 'qr_rider',
+        title: 'Rider App QR',
+        filename: '247-rides-rider-app-qr.png',
+        url: `${activeLiveDomain}/get-app?app=rider`,
+      },
+      {
+        key: 'qr_driver',
+        title: 'Driver App QR',
+        filename: '247-rides-driver-app-qr.png',
+        url: `${activeLiveDomain}/get-app?app=driver`,
+      },
+      {
+        key: 'qr_admin',
+        title: 'Admin App QR',
+        filename: '247-rides-admin-app-qr.png',
+        url: `${activeLiveDomain}/?app=admin`,
+      },
+    ],
+    [activeLiveDomain]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all(
+      regeneratedQrItems.map(async (item) => {
+        try {
+          const dataUrl = await QRCode.toDataURL(item.url, {
+            width: 600,
+            margin: 2,
+            errorCorrectionLevel: 'H',
+            color: { dark: '#0f172a', light: '#ffffff' },
+          });
+          return [item.key, dataUrl] as const;
+        } catch {
+          return [item.key, ''] as const;
+        }
+      })
+    ).then((entries) => {
+      if (cancelled) return;
+      setQrPreviews(Object.fromEntries(entries));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [regeneratedQrItems]);
 
   const loadReadiness = useCallback(async () => {
     setLoading(true);
@@ -67,7 +119,9 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
         setErrorMsg(data.error || 'Unable to load launch readiness diagnostics.');
         return;
       }
-      setReadiness(data as LaunchReadinessSnapshot);
+      const snap = data as LaunchReadinessSnapshot;
+      setReadiness(snap);
+      setDomainInput(snap.appUrl.publicDomain || snap.appUrl.value || 'https://247rides.ai.studio');
     } catch {
       setErrorMsg('Network error loading launch readiness.');
     } finally {
@@ -79,6 +133,39 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
     void loadReadiness();
   }, [loadReadiness]);
 
+  const handleSavePublicDomain = async () => {
+    const trimmed = domainInput.trim();
+    if (!trimmed) {
+      setErrorMsg('Please enter a valid https:// domain URL.');
+      return;
+    }
+    setBusyAction('save_domain');
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await fetch('/api/admin/share-links', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ websiteUrl: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not update the live domain URL.');
+        return;
+      }
+      setEditingDomain(false);
+      setNoticeMsg(`Live QR & share-link domain updated to ${data.websiteUrl || trimmed}.`);
+      await loadReadiness();
+    } catch {
+      setErrorMsg('Network error saving live domain URL.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const copyText = async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -88,42 +175,6 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
       }, 2200);
     } catch {
       setErrorMsg('Clipboard copy blocked — please copy the value manually.');
-    }
-  };
-
-  const handleToggleSandboxMode = async (nextSandbox: boolean) => {
-    setBusyAction('sandbox_toggle');
-    setErrorMsg(null);
-    setNoticeMsg(null);
-    try {
-      const res = await fetch('/api/admin/settings/sandbox-mode', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          sandboxMode: nextSandbox,
-          confirmLive: !nextSandbox ? confirmLiveCheck : false,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Unable to update Sandbox/Live mode.');
-        return;
-      }
-      setConfirmLiveCheck(false);
-      setNoticeMsg(
-        nextSandbox
-          ? 'App returned to Sandbox Mode (auto sign-in enabled for testing).'
-          : 'Live Mode is now ACTIVE — all Rider, Driver, and Admin logins are strictly enforced.'
-      );
-      await onRefresh();
-      await loadReadiness();
-    } catch {
-      setErrorMsg('Network error updating app mode.');
-    } finally {
-      setBusyAction(null);
     }
   };
 
@@ -158,60 +209,41 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
     }
   };
 
-  const handleCreateDriverStripeLink = async (driverId: string, driverName: string) => {
-    setBusyAction(`onboard-${driverId}`);
-    setErrorMsg(null);
-    setNoticeMsg(null);
-    try {
-      const res = await fetch(`/api/drivers/${encodeURIComponent(driverId)}/stripe/connect-onboarding`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({}),
-      });
-      const data = await res.json();
-      if (!res.ok || !isSafeStripeConnectUrl(data.url)) {
-        setErrorMsg(data.error || `Unable to generate Stripe onboarding link for ${driverName}.`);
-        return;
-      }
-      setDriverLinks((prev) => ({ ...prev, [driverId]: data.url }));
-      setNoticeMsg(`Stripe Express onboarding link generated for ${driverName}.`);
-      await loadReadiness();
-    } catch {
-      setErrorMsg('Network error creating driver Stripe onboarding link.');
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
 
-  const handleSyncDriverStripe = async (driverId: string, driverName: string) => {
-    setBusyAction(`sync-${driverId}`);
+    setBusyAction('backup_restore');
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
-      const res = await fetch(`/api/drivers/${encodeURIComponent(driverId)}/stripe/sync-status`, {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText);
+      const res = await fetch('/api/admin/backup/restore', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
+        body: JSON.stringify(parsed),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setErrorMsg(data.error || `Unable to sync Stripe Connect status for ${driverName}.`);
+        setErrorMsg(data.error || 'Unable to restore backup file.');
         return;
       }
+      const restoredUsers = Number(data.restoredUsers || 0);
+      const restoredDrivers = Number(data.restoredDrivers || 0);
       setNoticeMsg(
-        data.payoutsEnabled
-          ? `${driverName} Stripe Connect payouts are active.`
-          : `${driverName} Stripe status synced (${data.status || 'pending'}).`
+        restoredUsers > 0 || restoredDrivers > 0
+          ? `Restored ${restoredUsers} missing account(s) and ${restoredDrivers} missing driver profile(s) from ${file.name}. Existing profiles were kept untouched.`
+          : `All profiles in ${file.name} are already present in the database. Nothing was overwritten.`
       );
       await onRefresh();
       await loadReadiness();
     } catch {
-      setErrorMsg('Network error syncing driver Stripe status.');
+      setErrorMsg('Invalid JSON backup file. Please select an exported 247rides-backup JSON file.');
     } finally {
       setBusyAction(null);
     }
@@ -235,9 +267,9 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
   }
 
   const approvedDrivers = readiness.drivers.filter((d) => d.isApproved);
-  const stripeReadyDriversCount = approvedDrivers.filter((d) => d.stripePayoutsEnabled).length;
   const passwordReadyDriversCount = approvedDrivers.filter((d) => d.hasPassword).length;
-  const stripeLive = readiness.stripe.configured && readiness.stripe.mode === 'live';
+  const squareProduction =
+    readiness.square.configured && readiness.square.environment === 'production';
 
   return (
     <div className="space-y-6">
@@ -254,150 +286,93 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
         </div>
       )}
 
-      {/* 1. SANDBOX MODE VS LIVE MODE SWITCH */}
-      <div
-        className={`rounded-2xl border-2 p-6 ${
-          readiness.sandboxMode
-            ? 'border-amber-400 bg-amber-50/70'
-            : 'border-emerald-500 bg-emerald-50/60'
-        }`}
-      >
+      {/* 1. LIVE PRODUCTION STATUS — SANDBOX & AUTO-CLEAN PERMANENTLY DEACTIVATED */}
+      <div className="rounded-2xl border-2 border-emerald-500 bg-emerald-50/60 p-6">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
-              <Rocket
-                className={`h-5 w-5 ${
-                  readiness.sandboxMode ? 'text-amber-700' : 'text-emerald-700'
-                }`}
-              />
+              <Lock className="h-5 w-5 text-emerald-700" />
               <h2 className="text-lg font-extrabold text-slate-900">
-                {readiness.sandboxMode
-                  ? 'Currently in Sandbox Mode (Auto Sign-In Active)'
-                  : 'LIVE MODE ACTIVE (Full Authentication Enforced)'}
+                LIVE PRODUCTION MODE — Sandbox &amp; Auto-Clean Permanently Deactivated
               </h2>
             </div>
-            <p className="text-xs text-slate-700 max-w-2xl leading-relaxed">
-              {readiness.sandboxMode
-                ? 'Sandbox Mode bypasses Rider, Driver, and Admin login screens so you can preview screens quickly. Before accepting real customers, switch to Live Mode so every Rider, Driver, and Admin must sign in with their own password.'
-                : 'Real-world authentication is enforced across Rider, Driver, and Admin portals. Sandbox auto-login links are locked out.'}
+            <p className="text-xs text-slate-700 max-w-3xl leading-relaxed">
+              Full password authentication is always enforced across Rider, Driver, and Admin portals.
+              Sandbox Mode and all bulk auto-clean routines are permanently disabled both on server
+              reboot and inside the Admin Portal. Saved Admin, Driver, and Rider profiles are never
+              automatically erased and can only be edited or deleted individually by a Full Admin.
             </p>
-            {readiness.sandboxMode && !stripeLive && (
-              <div className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-900">
-                <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
-                Stripe is currently{' '}
-                {readiness.stripe.mode === 'test' ? 'in Test Mode (sk_test_)' : 'not configured yet'}.
-                You can still enable Live Mode to test real login credentials anytime.
-              </div>
-            )}
           </div>
-
-          <div className="flex flex-col items-start lg:items-end gap-2.5 shrink-0">
-            {readiness.sandboxMode ? (
-              <>
-                <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={confirmLiveCheck}
-                    onChange={(e) => setConfirmLiveCheck(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-400 text-emerald-700"
-                  />
-                  Confirm switching to Live Mode (enforces all passwords)
-                </label>
-                <button
-                  type="button"
-                  disabled={!confirmLiveCheck || busyAction === 'sandbox_toggle'}
-                  onClick={() => void handleToggleSandboxMode(false)}
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
-                >
-                  <Lock className="h-4 w-4" />
-                  {busyAction === 'sandbox_toggle' ? 'Activating Live Mode...' : 'Activate Live Mode'}
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                disabled={busyAction === 'sandbox_toggle'}
-                onClick={() => void handleToggleSandboxMode(true)}
-                className="inline-flex items-center gap-2 rounded-xl border border-amber-400 bg-white px-4 py-2.5 text-xs font-extrabold text-amber-900 hover:bg-amber-50 disabled:opacity-50 cursor-pointer"
-              >
-                <Unlock className="h-4 w-4" />
-                {busyAction === 'sandbox_toggle' ? 'Switching...' : 'Return to Sandbox Mode'}
-              </button>
-            )}
+          <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-400 bg-white px-4 py-2.5 text-xs font-extrabold text-emerald-800 shrink-0">
+            <ShieldCheck className="h-4 w-4 text-emerald-600" />
+            Permanent Profile Protection Active
           </div>
         </div>
       </div>
 
       {/* 2. FOUR LAUNCH PILLARS */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* Stripe Connect */}
+        {/* Square Up Credit Card Processor */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
-              <Landmark className="h-4 w-4 text-indigo-600" />
-              Stripe Connect Payment Acceptor
+              <Landmark className="h-4 w-4 text-emerald-700" />
+              Square Up Credit Card Processor
             </div>
             <span
               className={`rounded-md px-2 py-0.5 text-[11px] font-bold uppercase ${
-                stripeLive
+                squareProduction
                   ? 'bg-emerald-100 text-emerald-800'
-                  : readiness.stripe.configured
+                  : readiness.square.configured
                     ? 'bg-amber-100 text-amber-900'
                     : 'bg-slate-100 text-slate-700'
               }`}
             >
-              {stripeLive
-                ? 'Live Keys Active'
-                : readiness.stripe.configured
-                  ? 'Test Mode Keys'
+              {squareProduction
+                ? 'Production Live'
+                : readiness.square.configured
+                  ? 'Test Keys Configured'
                   : 'Keys Needed'}
             </span>
           </div>
           <div className="text-xs text-slate-600 space-y-1.5">
             <div className="flex items-center justify-between">
-              <span>API Keys (`STRIPE_SECRET_KEY` + Publishable)</span>
+              <span>
+                Credentials (<code className="font-mono">SQUARE_ACCESS_TOKEN</code> + App ID)
+              </span>
               <span className="font-bold text-slate-900">
-                {readiness.stripe.configured ? 'Configured' : 'Missing'}
+                {readiness.square.hasAccessToken && readiness.square.hasApplicationId
+                  ? 'Configured'
+                  : 'Missing'}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span>Webhook Secret (`STRIPE_WEBHOOK_SECRET`)</span>
-              <span className="font-bold text-slate-900">
-                {readiness.stripe.webhookConfigured ? 'Configured' : 'Optional / Not Set'}
+              <span>Square Location</span>
+              <span className="font-bold text-slate-900 truncate max-w-[200px]">
+                {readiness.square.locationName
+                  ? `${readiness.square.locationName} (${readiness.square.locationId})`
+                  : readiness.square.locationId || 'Auto-detected when keys added'}
               </span>
             </div>
+            <div className="flex items-center justify-between">
+              <span>Driver Payout Distribution</span>
+              <span className="font-bold text-emerald-700">Manual Payouts by Admin</span>
+            </div>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5">
-            <div className="text-[11px] font-bold text-slate-700">
-              Stripe Webhook Endpoint URL (Event: <code className="font-mono">account.updated</code>)
-            </div>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 truncate font-mono text-[11px] text-slate-800">
-                {readiness.stripe.suggestedWebhookUrl}
-              </code>
-              <button
-                type="button"
-                onClick={() => void copyText('webhook', readiness.stripe.suggestedWebhookUrl)}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-              >
-                {copiedKey === 'webhook' ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-600" /> Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" /> Copy
-                  </>
-                )}
-              </button>
-            </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-700 leading-relaxed">
+            Add <code className="font-mono font-bold">SQUARE_ACCESS_TOKEN</code>,{' '}
+            <code className="font-mono font-bold">SQUARE_APPLICATION_ID</code>, and{' '}
+            <code className="font-mono font-bold">SQUARE_ENVIRONMENT=production</code> (plus
+            optional <code className="font-mono font-bold">SQUARE_LOCATION_ID</code>) in{' '}
+            <strong>Settings → Secrets</strong>. Driver payouts are distributed manually from your
+            own app and logged in Daily Total &amp; Driver Checkout.
           </div>
           <button
             type="button"
             onClick={onJumpToReconciliation}
-            className="text-xs font-bold text-indigo-700 hover:underline cursor-pointer"
+            className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
           >
-            Open Payment Reconciliation &amp; Stripe Balance →
+            Open Driver Checkout →
           </button>
         </div>
 
@@ -406,7 +381,7 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
               <Globe className="h-4 w-4 text-blue-600" />
-              Live Domain &amp; Redirect URL (`APP_URL`)
+              Live Domain URLs
             </div>
             <span
               className={`rounded-md px-2 py-0.5 text-[11px] font-bold uppercase ${
@@ -419,36 +394,176 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
             </span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Driver Stripe Express onboarding links redirect back to <code className="font-mono">APP_URL</code>.
-            For live usage, set <code className="font-mono">APP_URL</code> in <strong>Settings → Secrets</strong> to your shared or custom HTTPS URL.
+            QR codes, rider share links, and app install links point to your primary live domain
+            below. You can also set <code className="font-mono">APP_URL</code> in{' '}
+            <strong>Settings → Secrets</strong> to{' '}
+            <code className="font-mono font-bold">https://247rides.ai.studio</code>.
           </p>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5">
-            <div className="text-[11px] font-bold text-slate-700">
-              Current Origin ({readiness.appUrl.configured ? 'APP_URL' : 'Detected Host'})
+
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-blue-900">
+                Primary Live Domain (QR Codes &amp; Share Links)
+              </span>
+              {!editingDomain && (
+                <button
+                  type="button"
+                  onClick={() => setEditingDomain(true)}
+                  className="text-[11px] font-bold text-blue-700 hover:underline cursor-pointer"
+                >
+                  Edit
+                </button>
+              )}
             </div>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 truncate font-mono text-[11px] text-slate-800">
-                {readiness.appUrl.value || readiness.appUrl.suggestedOrigin}
-              </code>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText('appurl', readiness.appUrl.value || readiness.appUrl.suggestedOrigin)
-                }
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-              >
-                {copiedKey === 'appurl' ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-600" /> Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" /> Copy
-                  </>
-                )}
-              </button>
-            </div>
+            {editingDomain ? (
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  value={domainInput}
+                  onChange={(e) => setDomainInput(e.target.value)}
+                  placeholder="https://247rides.ai.studio"
+                  className="flex-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  disabled={busyAction === 'save_domain'}
+                  onClick={() => void handleSavePublicDomain()}
+                  className="rounded-lg bg-blue-700 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {busyAction === 'save_domain' ? 'Saving…' : 'Save'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingDomain(false);
+                    setDomainInput(
+                      readiness.appUrl.publicDomain ||
+                        readiness.appUrl.value ||
+                        'https://247rides.ai.studio'
+                    );
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <code className="flex-1 truncate font-mono text-[11px] font-bold text-blue-950">
+                  {readiness.appUrl.publicDomain ||
+                    readiness.appUrl.value ||
+                    'https://247rides.ai.studio'}
+                </code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      'publicdomain',
+                      readiness.appUrl.publicDomain ||
+                        readiness.appUrl.value ||
+                        'https://247rides.ai.studio'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-50 cursor-pointer"
+                >
+                  {copiedKey === 'publicdomain' ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-600" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" /> Copy
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
+
+          {/* 4 Regenerated QR Codes for Primary Live Link */}
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
+            {regeneratedQrItems.map((item) => {
+              const imgUrl = qrPreviews[item.key];
+              return (
+                <div
+                  key={item.key}
+                  className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 flex flex-col items-center text-center gap-1.5"
+                >
+                  <div className="text-[11px] font-extrabold text-slate-900">{item.title}</div>
+                  {imgUrl ? (
+                    <img
+                      src={imgUrl}
+                      alt={item.title}
+                      className="h-24 w-24 rounded-lg border border-slate-200 bg-white p-1"
+                    />
+                  ) : (
+                    <div className="h-24 w-24 rounded-lg bg-slate-200 animate-pulse" />
+                  )}
+                  <code className="w-full truncate font-mono text-[10px] text-slate-600" title={item.url}>
+                    {item.url}
+                  </code>
+                  <div className="flex w-full items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void copyText(item.key, item.url)}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      {copiedKey === item.key ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" /> Copy
+                        </>
+                      )}
+                    </button>
+                    {imgUrl && (
+                      <a
+                        href={imgUrl}
+                        download={item.filename}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-blue-700 px-2 py-1 text-[10px] font-bold text-white hover:bg-blue-800"
+                      >
+                        <Download className="h-3 w-3" /> PNG
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {readiness.appUrl.hostingOrigin &&
+            readiness.appUrl.hostingOrigin !==
+              (readiness.appUrl.publicDomain || readiness.appUrl.value) && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-700">
+                  Connected Hosting Origin (`APP_URL`)
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 truncate font-mono text-[11px] text-slate-700">
+                    {readiness.appUrl.hostingOrigin}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText('appurl', readiness.appUrl.hostingOrigin || '')
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    {copiedKey === 'appurl' ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-600" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" /> Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
         </div>
 
         {/* Firebase Cloud Sync */}
@@ -489,11 +604,12 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
             </div>
           </div>
           <p className="text-[11px] text-slate-500">
-            Riders signing in with Google sync saved places and cloud receipts directly to Firestore.
+            Admin, Driver, and Rider profiles sync permanently to Cloud Firestore when Permanent
+            Cloud Backup is connected at the top of the Admin Portal.
           </p>
         </div>
 
-        {/* Database & JSON Backup */}
+        {/* Database & JSON Backup / Non-Destructive Restore */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
@@ -530,31 +646,53 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
               </div>
             </div>
           </div>
-          <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
-            Dispatch state runs on local SQLite (<code className="font-mono">data/rideshare.db</code>). Download regular JSON snapshots below before redeploying or upgrading hosting.
+          <p className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+            Connect <strong>Permanent Cloud Backup</strong> above for automatic reboot/republish
+            recovery, or download/restore a full JSON snapshot anytime below (Restore only adds
+            missing profiles and never overwrites existing accounts).
           </p>
-          <button
-            type="button"
-            disabled={busyAction === 'backup_export'}
-            onClick={() => void handleDownloadBackup()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
-          >
-            <Download className="h-3.5 w-3.5" />
-            {busyAction === 'backup_export' ? 'Preparing Snapshot...' : 'Download Full JSON Backup'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction === 'backup_export'}
+              onClick={() => void handleDownloadBackup()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {busyAction === 'backup_export' ? 'Preparing Snapshot...' : 'Download Full JSON Backup'}
+            </button>
+            <input
+              ref={restoreInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleRestoreBackupFile(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={busyAction === 'backup_restore'}
+              onClick={() => restoreInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-600 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {busyAction === 'backup_restore' ? 'Restoring...' : 'Restore From JSON Backup'}
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* 3. DRIVER STRIPE CONNECT EXPRESS & PASSWORD READINESS */}
+      {/* 3. DRIVER LOGIN & APPROVAL READINESS */}
       <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
         <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-extrabold text-slate-900">
-              Driver Stripe Connect &amp; Login Readiness ({stripeReadyDriversCount}/{approvedDrivers.length}{' '}
-              Stripe Payout Ready · {passwordReadyDriversCount}/{approvedDrivers.length} Passwords Set)
+              Driver Approval &amp; Login Readiness ({approvedDrivers.length}/
+              {readiness.drivers.length} Approved · {passwordReadyDriversCount}/
+              {approvedDrivers.length} Passwords Set)
             </h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Every approved driver should have a login password and an active Stripe Connect Express payout account before Live launch.
+              Every approved driver sets their own personal login password on first sign-in. Driver
+              payouts are distributed manually by Admin in Reconciliation.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -581,90 +719,40 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
                 <th className="px-4 py-3">Driver</th>
                 <th className="px-4 py-3">Approval</th>
                 <th className="px-4 py-3">Password</th>
-                <th className="px-4 py-3">Stripe Connect Payouts</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+                <th className="px-4 py-3">Payout Method</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {readiness.drivers.map((drv) => {
-                const pendingUrl = driverLinks[drv.userId];
-                return (
-                  <tr key={drv.userId} className="hover:bg-slate-50/70">
-                    <td className="px-4 py-3 font-bold text-slate-900">{drv.name}</td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
-                          drv.isApproved
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-amber-100 text-amber-900'
-                        }`}
-                      >
-                        {drv.isApproved ? 'Approved' : 'Pending'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3">
-                      {drv.hasPassword && !drv.mustChangePassword ? (
-                        <span className="text-emerald-700 font-bold">Ready</span>
-                      ) : drv.hasPassword ? (
-                        <span className="text-amber-700 font-bold">Temp Reset Pending</span>
-                      ) : (
-                        <span className="text-red-700 font-bold">Not Set</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {drv.stripePayoutsEnabled ? (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
-                          <CheckCircle2 className="h-3 w-3" /> Active
-                        </span>
-                      ) : drv.stripeAccountId ? (
-                        <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
-                          {drv.stripeAccountStatus || 'Pending'}
-                        </span>
-                      ) : (
-                        <span className="text-slate-500 font-semibold">Not Connected</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="inline-flex flex-wrap items-center justify-end gap-2">
-                        {readiness.stripe.configured && !drv.stripePayoutsEnabled && (
-                          <button
-                            type="button"
-                            disabled={busyAction === `onboard-${drv.userId}`}
-                            onClick={() => void handleCreateDriverStripeLink(drv.userId, drv.name)}
-                            className="rounded-lg bg-indigo-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-800 disabled:opacity-50 cursor-pointer"
-                          >
-                            {busyAction === `onboard-${drv.userId}`
-                              ? 'Generating...'
-                              : drv.stripeAccountId
-                                ? 'Onboarding Link'
-                                : 'Onboard Stripe'}
-                          </button>
-                        )}
-                        {pendingUrl && isSafeStripeConnectUrl(pendingUrl) && (
-                          <a
-                            href={pendingUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-800 hover:bg-indigo-100"
-                          >
-                            Open Link <ExternalLink className="h-3 w-3" />
-                          </a>
-                        )}
-                        {drv.stripeAccountId && (
-                          <button
-                            type="button"
-                            disabled={busyAction === `sync-${drv.userId}`}
-                            onClick={() => void handleSyncDriverStripe(drv.userId, drv.name)}
-                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                          >
-                            Sync
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+              {readiness.drivers.map((drv) => (
+                <tr key={drv.userId} className="hover:bg-slate-50/70">
+                  <td className="px-4 py-3 font-bold text-slate-900">{drv.name}</td>
+                  <td className="px-4 py-3">
+                    <span
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                        drv.isApproved
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {drv.isApproved ? 'Approved' : 'Pending'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3">
+                    {drv.hasPassword && !drv.mustChangePassword ? (
+                      <span className="text-emerald-700 font-bold">Ready</span>
+                    ) : drv.hasPassword ? (
+                      <span className="text-amber-700 font-bold">Temp Reset Pending</span>
+                    ) : (
+                      <span className="text-red-700 font-bold">Not Set</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700">
+                      Manual Payout by Admin
+                    </span>
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

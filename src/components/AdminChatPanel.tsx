@@ -245,6 +245,12 @@ export const AdminChatPanel: React.FC<AdminChatPanelProps> = ({
                 ? 'Supervisor Chat Desk (1 Active Chat Per Supervisor)'
                 : 'Supervisor Chat')}
           </h3>
+          {isAdmin && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-extrabold tracking-wide text-emerald-700">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              LIVE
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {isAdmin ? (
@@ -416,11 +422,16 @@ export const AdminChatPanel: React.FC<AdminChatPanelProps> = ({
                       {onCloseSession && (
                         <button
                           type="button"
-                          onClick={() => onCloseSession(sess.threadKey)}
+                          onClick={() => {
+                            if (selectedThread === sess.threadKey) {
+                              setSelectedThread('');
+                            }
+                            onCloseSession(sess.threadKey);
+                          }}
                           className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 cursor-pointer"
                         >
                           <XCircle className="h-3.5 w-3.5" />
-                          End &amp; Close Chat
+                          Close &amp; Delete Chat
                         </button>
                       )}
                     </div>

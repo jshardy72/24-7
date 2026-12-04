@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Clock,
+  Cloud,
   CreditCard,
   Crown,
   Download,
@@ -45,12 +46,19 @@ import type {
 } from '../shared/types';
 import { validatePasswordStrength } from '../shared/passwordPolicy';
 import {
+  calculateDriverDailyNet,
   getScheduledDispatchOpenAt,
   isDriverRegularQueueEligible,
   isDriverVipQueueEligible,
   isScheduledRideReadyForDispatch,
   isSupervisorVetSrDriver,
 } from '../shared/pricing';
+import {
+  getAdminPermissionSummary,
+  isFullAdminAccount,
+  isLimitedChatRefundAdmin,
+  LIMITED_ADMIN_MAX_REFUND_DOLLARS,
+} from '../shared/adminPermissions';
 import { buildGoogleMapsLocationUrls } from '../utils/alarmAudio';
 import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
@@ -59,7 +67,11 @@ import { AdminTransactionsPanel } from './AdminTransactionsPanel';
 import { AdminRiderProfilesPanel } from './AdminRiderProfilesPanel';
 import { AdminOnboardingPortal } from './AdminOnboardingPortal';
 import { AdminLaunchReadinessPanel } from './AdminLaunchReadinessPanel';
+import { AdminAdminsPanel } from './AdminAdminsPanel';
+import { AdminDriversPanel } from './AdminDriversPanel';
+import { AdminDriverCheckoutPanel } from './AdminDriverCheckoutPanel';
 import type { AdminTransactionRange } from '../shared/types';
+import { useFirebase } from '../contexts/FirebaseContext';
 
 interface AdminPortalProps {
   state: AppStateSnapshot;
@@ -72,14 +84,16 @@ interface AdminPortalProps {
 }
 
 type AdminTab =
-  | 'fleet'
-  | 'riders'
-  | 'analytics'
-  | 'transactions'
   | 'onboarding'
-  | 'reconciliation'
-  | 'compliance'
+  | 'driver_checkout'
+  | 'admins'
+  | 'drivers'
+  | 'riders'
+  | 'transactions'
+  | 'analytics'
   | 'activity'
+  | 'fleet'
+  | 'reconciliation'
   | 'chat'
   | 'launch';
 
@@ -137,20 +151,245 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   onRefresh,
   onSwitchToDriverView,
 }) => {
-  const [tab, setTab] = useState<AdminTab>('fleet');
-  const [transactionRange, setTransactionRange] = useState<AdminTransactionRange>('90d');
-  const [notice, setNotice] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
   // Strict RBAC Permissions:
-  // - Main Admin Jack Hardy (admin-2, role='admin'): Full Admin Portal access including Onboarding Portal, Activity Log, 12-Month Archive, & Personal Profile Editor
-  // - Co-Admins (such as Mandi Bonnette once added via Onboarding): Live Fleet, Rider Profiles (VIP & Password Reset), Analytics, 90-Day Transactions, Reconciliation, Forgotten Password Authorization (Driver247), and Supervisor Chat
-  const isMainAdmin = activeAdmin.role === 'admin' && activeAdmin.id === 'admin-2';
+  // - Full Admins (Jack Hardy & Mandi Bonnette): Complete Admin Portal access (Onboarding, Driver Checkout, Admins, Riders, Daily Total, Transactions + 12-Month Archive, Analytics, Activity Log, Drivers, Live Fleet, Supervisor Chat, Launch Center)
+  // - Admin Only accounts (Gage, Alex, and anyone labeled Admin Only): Strictly Live Fleet (Drivers Available & Queue Moving), Riders, and Transactions (refunds up to $25.00 max)
+  const isLimitedAdmin = isLimitedChatRefundAdmin(activeAdmin);
+  const isMainAdmin = isFullAdminAccount(activeAdmin);
+  const canAccessFullOps = !isLimitedAdmin;
   const canAccessOnboarding = isMainAdmin;
   const canAccessCompliance = isMainAdmin;
   const canAccessActivityLog = isMainAdmin;
   const canAccessLaunch = isMainAdmin;
-  const canAccessSupervisorChat = activeAdmin.role === 'admin' || activeAdmin.role === 'co_admin';
+  const canAccessSupervisorChat = isMainAdmin;
+  const adminPermissionBadge = getAdminPermissionSummary(activeAdmin);
+
+  const [tab, setTab] = useState<AdminTab>(() =>
+    isLimitedAdmin ? 'fleet' : canAccessOnboarding ? 'onboarding' : 'fleet'
+  );
+  const [transactionRange, setTransactionRange] = useState<AdminTransactionRange>('90d');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const {
+    user: firebaseUser,
+    authBusy: firebaseAuthBusy,
+    isCloudAdminVerified,
+    cloudStaffRoster,
+    cloudStaffLoaded,
+    cloudRiderDirectory,
+    cloudRidersLoaded,
+    signInWithGoogle,
+    saveCloudStaffRecord,
+    saveCloudRiderRecord,
+    deleteCloudRiderRecord,
+  } = useFirebase();
+  const cloudSyncInFlightRef = useRef(false);
+  const backedUpStaffIdsRef = useRef<Set<string>>(new Set());
+  const backedUpRiderIdsRef = useRef<Set<string>>(new Set());
+  const purgedLegacyCloudRidersRef = useRef<Set<string>>(new Set());
+
+  // Automatically restore any cloud-backed Admins, Drivers, and Riders missing from the server
+  // (e.g. after server reboot or app republish) and mirror newly saved local profiles up to Cloud Firestore.
+  useEffect(() => {
+    if (!isMainAdmin || !isCloudAdminVerified || !cloudStaffLoaded || !cloudRidersLoaded || !authToken) return;
+    if (cloudSyncInFlightRef.current) return;
+
+    const serverStaffUsers = state.users.filter(
+      (u) => u.id !== 'admin-2' && (u.role === 'driver' || u.role === 'admin' || u.role === 'co_admin')
+    );
+    const serverStaffIds = new Set(serverStaffUsers.map((u) => u.id));
+    const serverStaffPhones = new Set(
+      serverStaffUsers.map((u) => String(u.phone || '').replace(/\D/g, '').slice(-10)).filter(Boolean)
+    );
+    const cloudStaffIds = new Set(cloudStaffRoster.map((c) => c.staffId));
+
+    const missingStaffOnServer = cloudStaffRoster.filter((rec) => {
+      if (!rec.staffId || rec.staffId === 'admin-2') return false;
+      const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+      return !serverStaffIds.has(rec.staffId) && (!phoneKey || !serverStaffPhones.has(phoneKey));
+    });
+    const missingStaffInCloud = serverStaffUsers.filter(
+      (u) => !cloudStaffIds.has(u.id) && !backedUpStaffIdsRef.current.has(u.id)
+    );
+
+    const isLegacySandboxRider = (id: string, email?: string, phone?: string): boolean => {
+      if (id !== 'rider-1' && id !== 'rider-2' && id !== 'rider-3') return false;
+      const e = String(email || '').trim().toLowerCase();
+      const digits = String(phone || '').replace(/\D/g, '').slice(-10);
+      return (
+        e.endsWith('@example.com') ||
+        digits === '4195550210' ||
+        digits === '4195550233' ||
+        digits === '4195550277'
+      );
+    };
+
+    const legacyCloudRidersToPurge = cloudRiderDirectory.filter(
+      (rec) =>
+        isLegacySandboxRider(rec.riderId, rec.email, rec.phone) &&
+        !purgedLegacyCloudRidersRef.current.has(rec.riderId)
+    );
+
+    const serverRiderUsers = state.users.filter(
+      (u) => u.role === 'rider' && !isLegacySandboxRider(u.id, u.email, u.phone)
+    );
+    const serverRiderIds = new Set(serverRiderUsers.map((u) => u.id));
+    const serverRiderPhones = new Set(
+      serverRiderUsers.map((u) => String(u.phone || '').replace(/\D/g, '').slice(-10)).filter(Boolean)
+    );
+    const cloudRiderIds = new Set(cloudRiderDirectory.map((c) => c.riderId));
+
+    const missingRidersOnServer = cloudRiderDirectory.filter((rec) => {
+      if (!rec.riderId || rec.riderId === 'admin-2') return false;
+      if (isLegacySandboxRider(rec.riderId, rec.email, rec.phone)) return false;
+      const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+      return !serverRiderIds.has(rec.riderId) && (!phoneKey || !serverRiderPhones.has(phoneKey));
+    });
+    const missingRidersInCloud = serverRiderUsers.filter(
+      (u) => !cloudRiderIds.has(u.id) && !backedUpRiderIdsRef.current.has(u.id)
+    );
+
+    if (
+      missingStaffOnServer.length === 0 &&
+      missingStaffInCloud.length === 0 &&
+      missingRidersOnServer.length === 0 &&
+      missingRidersInCloud.length === 0 &&
+      legacyCloudRidersToPurge.length === 0
+    ) {
+      return;
+    }
+
+    cloudSyncInFlightRef.current = true;
+    const runSync = async () => {
+      try {
+        let restoredStaffCount = 0;
+        let restoredRiderCount = 0;
+
+        if (missingStaffOnServer.length > 0) {
+          const resp = await fetch('/api/admin/staff/sync-from-cloud', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ records: missingStaffOnServer }),
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            restoredStaffCount = Number(data.restoredCount || 0);
+          }
+        }
+
+        if (missingRidersOnServer.length > 0) {
+          const resp = await fetch('/api/admin/riders/sync-from-cloud', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ records: missingRidersOnServer }),
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            restoredRiderCount = Number(data.restoredCount || 0);
+          }
+        }
+
+        if (restoredStaffCount > 0 || restoredRiderCount > 0) {
+          setNotice(
+            `Restored ${restoredStaffCount} staff account(s) and ${restoredRiderCount} rider account(s) automatically from Permanent Cloud Backup.`
+          );
+          await onRefresh();
+        }
+
+        if (missingStaffInCloud.length > 0) {
+          const driverById = new Map(state.drivers.map((d) => [d.userId, d]));
+          for (const u of missingStaffInCloud) {
+            backedUpStaffIdsRef.current.add(u.id);
+            const d = driverById.get(u.id);
+            const classification: 'driver_only' | 'admin_only' | 'driver_and_admin' =
+              u.role === 'driver'
+                ? 'driver_only'
+                : u.isAlsoDriver || (d && (d.isAdminDriver || d.isApproved))
+                  ? 'driver_and_admin'
+                  : 'admin_only';
+            await saveCloudStaffRecord({
+              staffId: u.id,
+              name: u.name,
+              phone: u.phone,
+              email: u.email || '',
+              role: u.role === 'admin' || u.role === 'co_admin' ? u.role : 'driver',
+              adminTitle: u.adminTitle || '',
+              classification,
+              isAlsoDriver: Boolean(u.isAlsoDriver),
+              isBanned: Boolean(u.isBanned),
+              employmentStatus: d?.employmentStatus || 'active',
+              vehicleMake: d?.vehicleMake || '',
+              vehicleModel: d?.vehicleModel || '',
+              vehicleYear: Number(d?.vehicleYear || 2024),
+              vehicleColor: d?.vehicleColor || '',
+              licensePlate: d?.licensePlate || '',
+              driverLicenseNumber: d?.driverLicenseNumber || '',
+              driverDob: d?.driverDob || '',
+              licenseExpiry: d?.licenseExpiry || '',
+              insuranceCompanyName: d?.insuranceCompanyName || '',
+              insurancePolicyNumber: d?.insurancePolicyNumber || '',
+              insuranceCoverageStart: d?.insuranceCoverageStart || '',
+              insuranceExpiry: d?.insuranceExpiry || '',
+              registrationExpiry: d?.registrationExpiry || '',
+              regularRidesApproved: d ? (d.vipOnly ? false : d.regularRidesApproved !== false) : false,
+              vipRidesApproved: Boolean(d?.vipOnly || d?.vipRidesApproved),
+              vipOnly: Boolean(d?.vipOnly),
+              subcontractorAcknowledged: Boolean(d?.subcontractorAcknowledged ?? true),
+            });
+          }
+        }
+
+        if (missingRidersInCloud.length > 0) {
+          for (const r of missingRidersInCloud) {
+            backedUpRiderIdsRef.current.add(r.id);
+            await saveCloudRiderRecord({
+              riderId: r.id,
+              name: r.name,
+              phone: r.phone || '',
+              email: r.email || '',
+              homeAddress: r.homeAddress || '',
+              billingAddress: r.billingAddress || r.homeAddress || '',
+              isVip: Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount),
+              isBlocked: Boolean(r.isBlocked),
+              isBanned: Boolean(r.isBanned),
+              unpaidBalance: Number(r.unpaidBalance || 0),
+              referredByName: r.referredByName || r.referredByEmployee || '',
+            });
+          }
+        }
+        if (legacyCloudRidersToPurge.length > 0) {
+          for (const rec of legacyCloudRidersToPurge) {
+            purgedLegacyCloudRidersRef.current.add(rec.riderId);
+            await deleteCloudRiderRecord(rec.riderId);
+          }
+        }
+      } finally {
+        cloudSyncInFlightRef.current = false;
+      }
+    };
+    void runSync();
+  }, [
+    isMainAdmin,
+    isCloudAdminVerified,
+    cloudStaffLoaded,
+    cloudRidersLoaded,
+    cloudStaffRoster,
+    cloudRiderDirectory,
+    authToken,
+    state.users,
+    state.drivers,
+    onRefresh,
+    saveCloudStaffRecord,
+    saveCloudRiderRecord,
+    deleteCloudRiderRecord,
+  ]);
 
   const maskedAdminLine = useMemo(() => {
     const digits = String(activeAdmin.phone || '').replace(/\D/g, '');
@@ -161,9 +400,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     if (!isMainAdmin && transactionRange === '12m') {
       setTransactionRange('90d');
     }
+    if (isLimitedAdmin) {
+      if (tab !== 'fleet' && tab !== 'riders' && tab !== 'transactions') {
+        setTab('fleet');
+      }
+      return;
+    }
     if (
       (!canAccessOnboarding && tab === 'onboarding') ||
-      (!canAccessCompliance && tab === 'compliance') ||
+      (!canAccessCompliance && tab === 'drivers') ||
+      (!isMainAdmin && tab === 'admins') ||
       (!canAccessActivityLog && tab === 'activity') ||
       (!canAccessLaunch && tab === 'launch') ||
       (!canAccessSupervisorChat && tab === 'chat')
@@ -171,6 +417,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       setTab('fleet');
     }
   }, [
+    isLimitedAdmin,
     isMainAdmin,
     transactionRange,
     canAccessOnboarding,
@@ -187,70 +434,66 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   }, [focusChatNonce, canAccessSupervisorChat]);
 
-  // Refund, Fare Adjust, Guest Decision Reason & Assignment state
-  const [refundDrafts, setRefundDrafts] = useState<Record<string, { amount: string; reason: string }>>({});
+  // Fare Adjust, Guest Decision Reason & Assignment state
   const [adjustDrafts, setAdjustDrafts] = useState<Record<string, { total: string; note: string }>>({});
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [assignRideSelections, setAssignRideSelections] = useState<Record<string, string>>({});
   const [guestReasonDrafts, setGuestReasonDrafts] = useState<Record<string, string>>({});
-  const [riderDiscountSearch, setRiderDiscountSearch] = useState('');
 
-  // Stripe Connect Admin Status & Driver Onboarding Links
-  const [stripeStatus, setStripeStatus] = useState<{
+  // Square Up Credit Card Processor Status (Driver payouts are distributed manually by Admin)
+  const [squareStatus, setSquareStatus] = useState<{
     configured: boolean;
-    mode: 'test' | 'live' | 'unconfigured';
-    hasSecretKey: boolean;
-    hasPublishableKey: boolean;
-    webhookConfigured: boolean;
-    platformAccount: {
-      id: string;
-      businessName: string;
-      chargesEnabled: boolean;
-      payoutsEnabled: boolean;
-      country: string;
-      defaultCurrency: string;
+    environment: 'sandbox' | 'production' | 'unconfigured';
+    hasAccessToken: boolean;
+    hasApplicationId: boolean;
+    hasExplicitLocationId: boolean;
+    location: {
+      locationId: string;
+      locationName: string | null;
+      businessName?: string | null;
+      currency?: string | null;
+      country?: string | null;
     } | null;
-    balanceAvailableUsd: number | null;
-    balancePendingUsd: number | null;
     error: string | null;
   } | null>(null);
-  const [stripeStatusLoading, setStripeStatusLoading] = useState(false);
-  const [stripeDriverLinks, setStripeDriverLinks] = useState<Record<string, string>>({});
-  const [stripeBusyDriverId, setStripeBusyDriverId] = useState<string | null>(null);
+  const [squareStatusLoading, setSquareStatusLoading] = useState(false);
 
-  const isSafeStripeHostUrl = (url?: string | null): boolean => {
+  const isSafeSquareHostUrl = (url?: string | null): boolean => {
     if (!url) return false;
     try {
       const parsed = new URL(url);
       return (
         parsed.protocol === 'https:' &&
-        (parsed.hostname.endsWith('.stripe.com') || parsed.hostname === 'stripe.com')
+        (parsed.hostname === 'squareup.com' ||
+          parsed.hostname.endsWith('.squareup.com') ||
+          parsed.hostname === 'squareupsandbox.com' ||
+          parsed.hostname.endsWith('.squareupsandbox.com'))
       );
     } catch {
       return false;
     }
   };
 
-  const fetchStripeAdminStatus = async () => {
-    setStripeStatusLoading(true);
+  const fetchSquareAdminStatus = async () => {
+    setSquareStatusLoading(true);
     try {
-      const res = await fetch('/api/admin/payments/stripe/status', {
+      const res = await fetch('/api/admin/payments/square/status', {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
         const json = await res.json();
-        setStripeStatus(json);
+        setSquareStatus(json);
       }
     } catch {
       // ignore network error
     } finally {
-      setStripeStatusLoading(false);
+      setSquareStatusLoading(false);
     }
   };
 
   useEffect(() => {
     if (tab === 'reconciliation') {
-      void fetchStripeAdminStatus();
+      void fetchSquareAdminStatus();
     }
   }, [tab, authToken]);
 
@@ -695,7 +938,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     const totalRefunds = todayRides.reduce((acc, r) => acc + r.refundAmount, 0);
 
     const totalDriverCredit = state.drivers.reduce((a, d) => a + d.dailyCreditEarned, 0);
+    const totalDriverTips = state.drivers.reduce((a, d) => a + d.dailyTips, 0);
     const totalDriverCash = state.drivers.reduce((a, d) => a + d.dailyCashCollected, 0);
+    const totalDriverNet = calculateDriverDailyNet(
+      totalDriverCredit,
+      totalDriverTips,
+      totalDriverCash
+    );
 
     const activeBlocks = state.blockedAddresses.filter((b) => !b.clearedAt);
     const unreviewedCancels = state.cancellationLogs.filter((c) => !c.reviewedAt);
@@ -715,7 +964,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       companyTotal,
       totalRefunds,
       totalDriverCredit,
+      totalDriverTips,
       totalDriverCash,
+      totalDriverNet,
       activeBlocksCount: activeBlocks.length,
       unreviewedCancelsCount: unreviewedCancels.length,
       pendingGuestsCount: pendingGuests.length,
@@ -837,49 +1088,67 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     await callAdminApi(
       `/api/admin/chat-sessions/${encodeURIComponent(threadKey)}/close`,
       {},
-      'Customer Service chat closed. Next queued customer (if any) will alert automatically.'
+      'Supervisor chat closed and permanently deleted. Next queued customer (if any) will alert automatically.'
     );
   };
 
-  // Admin Activity Log Derived Data & CSV Export
+  // Admin Activity Log — STRICTLY Overrides & Refunds ONLY
+  const isOverrideOrRefundLog = (entry: AdminActivityLog): { isMatch: boolean; kind: 'refund' | 'override' } => {
+    const actionLower = String(entry.action || '').toLowerCase();
+    const summaryLower = String(entry.summary || '').toLowerCase();
+    const isRefund =
+      actionLower.includes('refund') ||
+      (entry.category === 'refund_billing' && summaryLower.includes('refund'));
+    if (isRefund) return { isMatch: true, kind: 'refund' };
+    const isOverride =
+      entry.category === 'queue_override' ||
+      actionLower.includes('override') ||
+      summaryLower.includes('overrode') ||
+      summaryLower.includes('override');
+    if (isOverride) return { isMatch: true, kind: 'override' };
+    return { isMatch: false, kind: 'override' };
+  };
+
   const activityLogs: AdminActivityLog[] = useMemo(
-    () => state.adminActivityLogs || [],
+    () => (state.adminActivityLogs || []).filter((entry) => isOverrideOrRefundLog(entry).isMatch),
     [state.adminActivityLogs]
   );
 
   const activityStats = useMemo(() => {
     let mandiCount = 0;
     let jackCount = 0;
-    let refundBillingCount = 0;
-    let queueOverrideCount = 0;
-    let statusChangesCount = 0;
+    let refundCount = 0;
+    let overrideCount = 0;
 
     for (const log of activityLogs) {
-      if (log.adminId === 'admin-1') mandiCount += 1;
-      else if (log.adminId === 'admin-2') jackCount += 1;
-      if (log.category === 'refund_billing') refundBillingCount += 1;
-      if (log.category === 'queue_override') queueOverrideCount += 1;
-      if (log.category === 'driver_status') statusChangesCount += 1;
+      if (log.adminId === 'admin-1' || /\bmandi\b/i.test(log.adminName || '')) mandiCount += 1;
+      else if (log.adminId === 'admin-2' || /\bjack\b/i.test(log.adminName || '')) jackCount += 1;
+      const cls = isOverrideOrRefundLog(log);
+      if (cls.kind === 'refund') refundCount += 1;
+      else overrideCount += 1;
     }
 
     return {
       total: activityLogs.length,
       mandiCount,
       jackCount,
-      refundBillingCount,
-      queueOverrideCount,
-      statusChangesCount,
+      refundCount,
+      overrideCount,
     };
   }, [activityLogs]);
 
   const filteredActivityLogs = useMemo(() => {
     const q = activitySearch.trim().toLowerCase();
     return activityLogs.filter((entry) => {
-      if (activityAdminFilter !== 'all' && entry.adminId !== activityAdminFilter) {
-        return false;
+      if (activityAdminFilter === 'admin-2') {
+        if (entry.adminId !== 'admin-2' && !/\bjack\b/i.test(entry.adminName || '')) return false;
+      } else if (activityAdminFilter === 'admin-1') {
+        if (entry.adminId !== 'admin-1' && !/\bmandi\b/i.test(entry.adminName || '')) return false;
       }
-      if (activityCategoryFilter !== 'all' && entry.category !== activityCategoryFilter) {
-        return false;
+      if (activityCategoryFilter !== 'all') {
+        const cls = isOverrideOrRefundLog(entry);
+        if (activityCategoryFilter === 'refund_billing' && cls.kind !== 'refund') return false;
+        if (activityCategoryFilter === 'queue_override' && cls.kind !== 'override') return false;
       }
       if (q) {
         const haystack = [
@@ -1078,12 +1347,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               <span>Business Day: {state.businessDate} (00:00–23:59)</span>
               <span
                 className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide ${
-                  state.sandboxMode
+                  isLimitedAdmin
                     ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                    : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                    : 'bg-blue-100 text-blue-900 border border-blue-300'
                 }`}
               >
-                {state.sandboxMode ? 'Sandbox Mode' : 'Live Mode'}
+                {adminPermissionBadge}
+              </span>
+              <span className="rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide bg-emerald-100 text-emerald-900 border border-emerald-300">
+                Live Mode
               </span>
             </div>
           </div>
@@ -1134,29 +1406,31 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
-            {/* Admin-as-Driver Optional Toggle (Req 24, 31, 41) */}
-            <button
-              type="button"
-              onClick={() =>
-                callAdminApi(
-                  '/api/admin/toggle-driver-mode',
-                  { enabled: !activeAdmin.isAlsoDriver },
-                  !activeAdmin.isAlsoDriver
-                    ? `${activeAdmin.name} is now ALSO online as an available driver for riders to select.`
-                    : `${activeAdmin.name} logged off Driver mode (still active as Admin).`
-                )
-              }
-              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap ${
-                activeAdmin.isAlsoDriver
-                  ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
-                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
-              }`}
-            >
-              <Car className="h-4 w-4" />
-              {activeAdmin.isAlsoDriver ? 'Also Online as Driver (ON)' : 'Go Online as Driver'}
-            </button>
+            {/* Admin-as-Driver Optional Toggle (Full Admins Only) */}
+            {canAccessFullOps && (
+              <button
+                type="button"
+                onClick={() =>
+                  callAdminApi(
+                    '/api/admin/toggle-driver-mode',
+                    { enabled: !activeAdmin.isAlsoDriver },
+                    !activeAdmin.isAlsoDriver
+                      ? `${activeAdmin.name} is now ALSO online as an available driver for riders to select.`
+                      : `${activeAdmin.name} logged off Driver mode (still active as Admin).`
+                  )
+                }
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap ${
+                  activeAdmin.isAlsoDriver
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Car className="h-4 w-4" />
+                {activeAdmin.isAlsoDriver ? 'Also Online as Driver (ON)' : 'Go Online as Driver'}
+              </button>
+            )}
 
-            {activeAdmin.isAlsoDriver && onSwitchToDriverView && (
+            {canAccessFullOps && activeAdmin.isAlsoDriver && onSwitchToDriverView && (
               <button
                 type="button"
                 onClick={() => onSwitchToDriverView(activeAdmin.id)}
@@ -1203,7 +1477,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
-            {/* 90-Day Transactions button shown on BOTH admin screens (Jack Hardy & Mandi Bonnette) */}
+            {/* 90-Day Transactions / Refunds button */}
             <button
               type="button"
               onClick={() => {
@@ -1217,7 +1491,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               }`}
             >
               <Clock className="h-4 w-4" />
-              90-Day Transactions
+              {isLimitedAdmin
+                ? `Transactions (Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS})`
+                : '90-Day Transactions'}
             </button>
 
             {/* ALL Transactions (12 Months) button shown ONLY on Main Admin screen */}
@@ -1247,13 +1523,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
                   tab === 'launch'
                     ? 'border-emerald-700 bg-emerald-700 text-white'
-                    : state.sandboxMode
-                      ? 'border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100'
-                      : 'border-emerald-400 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : 'border-emerald-400 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
                 }`}
               >
                 <Rocket className="h-4 w-4" />
-                {state.sandboxMode ? 'Go Live & Launch Center' : 'Launch Center (Live)'}
+                Launch Center (Live)
               </button>
             )}
 
@@ -1269,71 +1543,153 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         </div>
       </div>
 
-      {/* KPI Financial & Operational Summary Strip */}
-      <div
-        className={`grid grid-cols-2 ${
-          canAccessCompliance ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
-        } gap-3`}
-      >
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="text-xs font-semibold text-slate-500">Daily Gross Volume</div>
-          <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
-            ${metrics.grossFares.toFixed(2)}
+      {/* Top-Level Permanent Cloud Profile Backup Strip (Full Admins Only — visible across all tabs) */}
+      {isMainAdmin && (
+        <div
+          className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            isCloudAdminVerified
+              ? 'border-emerald-300 bg-emerald-50/70 text-emerald-950'
+              : 'border-blue-300 bg-blue-50/80 text-blue-950'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            <Cloud
+              className={`h-4 w-4 shrink-0 ${
+                isCloudAdminVerified ? 'text-emerald-700' : 'text-blue-700'
+              }`}
+            />
+            <div>
+              {isCloudAdminVerified ? (
+                <>
+                  <span className="font-extrabold">Permanent Cloud Profile Backup Active:</span>{' '}
+                  <span>
+                    {cloudStaffRoster.length} Staff &amp; {cloudRiderDirectory.length} Riders saved in
+                    Google Cloud (survives server reboots &amp; app republishes). Sandbox &amp;
+                    auto-clean are permanently OFF.
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="font-extrabold">Protect All Profiles Across Reboots &amp; Republishes:</span>{' '}
+                  <span>
+                    Connect Google Cloud Backup once with{' '}
+                    <strong className="font-mono">jshardy72@outlook.com</strong> so every saved
+                    Admin, Driver, and Rider auto-saves &amp; auto-restores automatically.
+                    {firebaseUser?.email ? ` (Currently signed in as ${firebaseUser.email})` : ''}
+                  </span>
+                </>
+              )}
+            </div>
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            Refunds issued: ${metrics.totalRefunds.toFixed(2)}
-          </div>
+          {!isCloudAdminVerified && (
+            <button
+              type="button"
+              disabled={firebaseAuthBusy}
+              onClick={() => void signInWithGoogle()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer shrink-0"
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              {firebaseAuthBusy ? 'Connecting...' : 'Connect Permanent Cloud Backup'}
+            </button>
+          )}
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="text-xs font-semibold text-slate-500">
-            Company Revenue (30% + $3.50 + 4.5% Card)
-          </div>
-          <div className="mt-1 font-mono text-2xl font-extrabold text-blue-700 tabular-nums">
-            ${metrics.companyTotal.toFixed(2)}
-          </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">100% booking &amp; card fees to company</div>
-        </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="text-xs font-semibold text-slate-500">Driver Credit vs Cash</div>
-          <div className="mt-1 font-mono text-lg font-extrabold text-slate-900 tabular-nums">
-            +${metrics.totalDriverCredit.toFixed(2)} / -${metrics.totalDriverCash.toFixed(2)}
-          </div>
-          <div className="mt-0.5 text-[11px] text-amber-700 font-semibold">
-            {metrics.lockedDriversCount} driver(s) locked for cash owed
-          </div>
-        </div>
-        {canAccessCompliance && (
+      )}
+
+      {/* KPI Financial & Operational Summary Strip (Full Admins Only) */}
+      {canAccessFullOps ? (
+        <div
+          className={`grid grid-cols-2 ${
+            canAccessCompliance ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+          } gap-3`}
+        >
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-semibold text-slate-500">Blocked Riders / Addresses</div>
-            <div className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
-              {metrics.activeBlocksCount}
+            <div className="text-xs font-semibold text-slate-500">Daily Gross Volume</div>
+            <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
+              ${metrics.grossFares.toFixed(2)}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500">
-              {metrics.unreviewedCancelsCount} cancel log(s) awaiting review
+              Refunds issued: ${metrics.totalRefunds.toFixed(2)}
             </div>
           </div>
-        )}
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="text-xs font-semibold text-slate-500">Action Queue</div>
-          <div className="mt-1 font-mono text-2xl font-extrabold text-amber-700 tabular-nums">
-            {canAccessCompliance
-              ? metrics.pendingGuestsCount +
-                metrics.pendingDriversCount +
-                metrics.pendingPasswordResetsCount
-              : metrics.pendingGuestsCount}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="text-xs font-semibold text-slate-500">
+              Company Revenue (30% + $3.50 + 4.5% Card)
+            </div>
+            <div className="mt-1 font-mono text-2xl font-extrabold text-blue-700 tabular-nums">
+              ${metrics.companyTotal.toFixed(2)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">100% booking &amp; card fees to company</div>
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            {canAccessCompliance ? (
-              <>
-                {metrics.pendingGuestsCount} guest · {metrics.pendingDriversCount} approval ·{' '}
-                {metrics.pendingPasswordResetsCount} pw reset
-              </>
-            ) : (
-              <>{metrics.pendingGuestsCount} guest checkout request(s)</>
-            )}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="text-xs font-semibold text-slate-500">
+              Daily Total Board (Cards + Tips - Cash)
+            </div>
+            <div
+              className={`mt-1 font-mono text-lg font-extrabold tabular-nums ${
+                metrics.totalDriverNet > 0
+                  ? 'text-blue-700'
+                  : metrics.totalDriverNet < 0
+                    ? 'text-red-700'
+                    : 'text-slate-900'
+              }`}
+            >
+              {metrics.totalDriverNet >= 0
+                ? `+$${metrics.totalDriverNet.toFixed(2)} Owed Drivers`
+                : `-$${Math.abs(metrics.totalDriverNet).toFixed(2)} Cash Owed`}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-600 font-mono tabular-nums">
+              Cards +${metrics.totalDriverCredit.toFixed(2)} + Tips +${metrics.totalDriverTips.toFixed(2)} - Cash -${metrics.totalDriverCash.toFixed(2)}
+            </div>
+          </div>
+          {canAccessCompliance && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-500">Blocked Riders / Addresses</div>
+              <div className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
+                {metrics.activeBlocksCount}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                {metrics.unreviewedCancelsCount} cancel log(s) awaiting review
+              </div>
+            </div>
+          )}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="text-xs font-semibold text-slate-500">Action Queue</div>
+            <div className="mt-1 font-mono text-2xl font-extrabold text-amber-700 tabular-nums">
+              {canAccessCompliance
+                ? metrics.pendingGuestsCount +
+                  metrics.pendingDriversCount +
+                  metrics.pendingPasswordResetsCount
+                : metrics.pendingGuestsCount}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">
+              {canAccessCompliance ? (
+                <>
+                  {metrics.pendingGuestsCount} guest · {metrics.pendingDriversCount} approval ·{' '}
+                  {metrics.pendingPasswordResetsCount} pw reset
+                </>
+              ) : (
+                <>{metrics.pendingGuestsCount} guest checkout request(s)</>
+              )}
+            </div>
           </div>
         </div>
-      </div>
+      ) : (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 px-5 py-3.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+          <div className="font-bold">
+            Admin Only Access ({activeAdmin.name}): Authorized strictly for{' '}
+            <span className="underline">Live Fleet (Drivers Available &amp; Queue Moving)</span>,{' '}
+            <span className="underline">Riders</span>, and{' '}
+            <span className="underline">
+              Transactions (Refunds up to ${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)} max)
+            </span>
+            .
+          </div>
+          <div className="text-[11px] font-semibold text-amber-900">
+            Contact Mandi or Jack for refunds over ${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)} or
+            Full Admin actions.
+          </div>
+        </div>
+      )}
 
       {/* Feedback Banners */}
       {errorMsg && (
@@ -1352,65 +1708,86 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       {/* Segmented Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-200/70 p-1">
         {(
-          [
-            { id: 'fleet', label: 'Live Fleet & Queue Override' },
-            {
-              id: 'riders',
-              label: `Rider Profiles (VIP: ${riders.filter((r) => Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount)).length})`,
-            },
-            { id: 'analytics', label: 'Analytics' },
-            { id: 'transactions', label: 'Transactions' },
-            ...(canAccessOnboarding
-              ? [
-                  {
-                    id: 'onboarding' as const,
-                    label:
-                      metrics.docAlertsDriversCount > 0
-                        ? `Onboarding Portal (${metrics.expiredDocsDriversCount} Locked · ${metrics.docAlertsDriversCount} Doc Alerts)`
-                        : 'Onboarding Portal',
-                  },
-                ]
-              : []),
-            { id: 'reconciliation', label: 'Payment Reconciliation & Refunds' },
-            ...(canAccessCompliance
-              ? [
-                  {
-                    id: 'compliance' as const,
-                    label: `Drivers, Passwords, Blocks & Discounts (${
-                      metrics.activeBlocksCount +
-                      metrics.unreviewedCancelsCount +
-                      metrics.pendingPasswordResetsCount
-                    })`,
-                  },
-                ]
-              : []),
-            ...(canAccessActivityLog
-              ? [
-                  {
-                    id: 'activity' as const,
-                    label: `Activity Log (${activityLogs.length})`,
-                  },
-                ]
-              : []),
-            ...(canAccessSupervisorChat
-              ? [
-                  {
-                    id: 'chat' as const,
-                    label: `Supervisor Chat (${allActiveChatCount} Active · ${waitingChatCount} Queue)`,
-                  },
-                ]
-              : []),
-            ...(canAccessLaunch
-              ? [
-                  {
-                    id: 'launch' as const,
-                    label: state.sandboxMode
-                      ? 'Launch Readiness (Sandbox)'
-                      : 'Launch Readiness (Live)',
-                  },
-                ]
-              : []),
-          ] as Array<{ id: AdminTab; label: string }>
+          isLimitedAdmin
+            ? [
+                {
+                  id: 'fleet' as const,
+                  label: 'Live Fleet',
+                },
+                {
+                  id: 'riders' as const,
+                  label: `Riders (${riders.length})`,
+                },
+                {
+                  id: 'transactions' as const,
+                  label: `Transactions (Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(0)})`,
+                },
+              ]
+            : ([
+                ...(canAccessOnboarding
+                  ? [
+                      {
+                        id: 'onboarding' as const,
+                        label:
+                          metrics.docAlertsDriversCount > 0
+                            ? `Onboarding Portal (${metrics.expiredDocsDriversCount} Locked · ${metrics.docAlertsDriversCount} Doc Alerts)`
+                            : 'Onboarding Portal',
+                      },
+                    ]
+                  : []),
+                { id: 'driver_checkout', label: 'Driver Checkout' },
+                ...(isMainAdmin
+                  ? [
+                      {
+                        id: 'admins' as const,
+                        label: `Admins (${
+                          state.users.filter((u) => u.role === 'admin' || u.role === 'co_admin')
+                            .length
+                        })`,
+                      },
+                    ]
+                  : []),
+                ...(canAccessCompliance
+                  ? [
+                      {
+                        id: 'drivers' as const,
+                        label: `Drivers (${state.drivers.length})`,
+                      },
+                    ]
+                  : []),
+                {
+                  id: 'riders',
+                  label: `Riders (${riders.length})`,
+                },
+                { id: 'reconciliation', label: 'Daily Total' },
+                { id: 'transactions', label: 'Transactions' },
+                { id: 'analytics', label: 'Analytics' },
+                ...(canAccessActivityLog
+                  ? [
+                      {
+                        id: 'activity' as const,
+                        label: `Activity Log (${activityLogs.length})`,
+                      },
+                    ]
+                  : []),
+                { id: 'fleet', label: 'Live Fleet' },
+                ...(canAccessSupervisorChat
+                  ? [
+                      {
+                        id: 'chat' as const,
+                        label: `Supervisor Chat (${allActiveChatCount} Active · ${waitingChatCount} Queue)`,
+                      },
+                    ]
+                  : []),
+                ...(canAccessLaunch
+                  ? [
+                      {
+                        id: 'launch' as const,
+                        label: 'Launch Readiness (Live)',
+                      },
+                    ]
+                  : []),
+              ] as Array<{ id: AdminTab; label: string }>)
         ).map((t) => (
           <button
             key={t.id}
@@ -1428,12 +1805,38 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       </div>
 
       {/* ================================================================= */}
-      {/* TAB 1: LIVE FLEET MAP, GUEST CONFIRMATIONS & MANUAL QUEUE OVERRIDE */}
+      {/* TAB: ADMINS DIRECTORY                                             */}
+      {/* ================================================================= */}
+      {tab === 'admins' && isMainAdmin && (
+        <AdminAdminsPanel
+          users={state.users}
+          drivers={state.drivers}
+          onlineAdmins={state.onlineAdmins}
+          passwordResetRequests={state.passwordResetRequests || []}
+          activeAdmin={activeAdmin}
+          authToken={authToken}
+          onRefresh={onRefresh}
+          onNotice={(msg) => {
+            setErrorMsg(null);
+            setNotice(msg);
+          }}
+          onError={(msg) => {
+            setNotice(null);
+            setErrorMsg(msg);
+          }}
+          onJumpToOnboarding={canAccessOnboarding ? () => setTab('onboarding') : undefined}
+          onAuthorizeDriver247Reset={handleAuthorizeStandardDriver247Reset}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB: LIVE FLEET (WITH MANUAL QUEUE OVERRIDE)                      */}
       {/* ================================================================= */}
       {tab === 'fleet' && (
         <div className="space-y-6">
-          {/* Guest Checkout Approval Queue — Mandatory Keyed-In Reason Sent Directly to Rider Live Chat */}
-          {pendingGuestRides.length > 0 && (
+
+          {/* Guest Checkout Approval Queue — Mandatory Keyed-In Reason Sent Directly to Rider Live Chat (Full Admins Only) */}
+          {!isLimitedAdmin && pendingGuestRides.length > 0 && (
             <div className="rounded-2xl border-2 border-amber-500 bg-amber-50 p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-extrabold text-amber-950">
@@ -1919,7 +2322,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             </div>
           </div>
 
-          {/* Daily 5-Point Vehicle Safety & Cleanliness Audit Log (Backend-Persisted Compliance Trail) */}
+          {/* Daily 5-Point Vehicle Safety & Cleanliness Audit Log (Full Admins Only) */}
+          {!isLimitedAdmin && (
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
             <div className="border-b border-slate-200 bg-emerald-50/50 px-5 py-4 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -2021,6 +2425,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </table>
             </div>
           </div>
+          )}
         </div>
       )}
 
@@ -2029,8 +2434,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       {/* ================================================================= */}
       {tab === 'riders' && (
         <div className="space-y-6">
-          {/* Either-Admin Forgotten Password Authorization Queue (Drivers & Admins -> Driver247) */}
-          {(state.passwordResetRequests || []).filter((r) => r.status === 'pending').length > 0 && (
+          {/* Either-Admin Forgotten Password Authorization Queue (Drivers & Admins -> Driver247, Full Admins Only) */}
+          {!isLimitedAdmin && (state.passwordResetRequests || []).filter((r) => r.status === 'pending').length > 0 && (
             <div className="rounded-2xl border-2 border-amber-300 bg-amber-50/70 p-4 space-y-3">
               <div>
                 <h3 className="text-sm font-extrabold text-amber-950 flex items-center gap-2">
@@ -2092,6 +2497,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             blockedAddresses={state.blockedAddresses}
             authToken={authToken}
             activeAdminId={activeAdmin.id}
+            canManageSensitiveActions={!isLimitedAdmin}
             onNotice={(msg) => setNotice(msg)}
             onError={(msg) => setErrorMsg(msg)}
             onRefresh={onRefresh}
@@ -2119,71 +2525,73 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       {/* ================================================================= */}
       {tab === 'reconciliation' && (
         <div className="space-y-6">
-          {/* Stripe Connect Platform & Marketplace Status Banner */}
+          {/* Square Up Credit Card Processor & Manual Driver Payouts Banner */}
           <div
             className={`rounded-2xl border p-4 flex flex-wrap items-start justify-between gap-4 ${
-              stripeStatus?.configured
-                ? 'border-indigo-200 bg-indigo-50/60'
+              squareStatus?.configured
+                ? 'border-emerald-200 bg-emerald-50/60'
                 : 'border-amber-200 bg-amber-50/60'
             }`}
           >
             <div className="space-y-1.5 max-w-2xl">
               <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-slate-900">
-                <CreditCard className="h-4 w-4 text-indigo-700" />
-                <span>Stripe Connect Payment Acceptor</span>
-                {stripeStatus?.configured ? (
+                <CreditCard className="h-4 w-4 text-emerald-700" />
+                <span>Square Up Credit Card Processor</span>
+                {squareStatus?.configured ? (
                   <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-extrabold text-emerald-900">
-                    Connected · {stripeStatus.mode === 'live' ? 'Live Mode' : 'Test Mode'}
+                    Connected ·{' '}
+                    {squareStatus.environment === 'production' ? 'Production Live' : 'Test Keys'}
                   </span>
                 ) : (
                   <span className="rounded bg-amber-200 px-2 py-0.5 text-[11px] font-extrabold text-amber-950">
                     Awaiting Keys in Settings → Secrets
                   </span>
                 )}
+                <span className="rounded bg-slate-900 px-2 py-0.5 text-[11px] font-bold text-white">
+                  Driver Payouts: Manual by Admin
+                </span>
               </div>
-              {stripeStatus?.configured && stripeStatus.platformAccount ? (
+              {squareStatus?.configured && squareStatus.location ? (
                 <div className="text-xs text-slate-700 space-y-1">
                   <div>
-                    Platform: <strong>{stripeStatus.platformAccount.businessName}</strong> (
-                    <code className="font-mono text-[11px]">{stripeStatus.platformAccount.id}</code>
-                    ) · Charges:{' '}
-                    <strong>{stripeStatus.platformAccount.chargesEnabled ? 'Enabled' : 'Pending'}</strong>{' '}
-                    · Payouts:{' '}
-                    <strong>{stripeStatus.platformAccount.payoutsEnabled ? 'Enabled' : 'Pending'}</strong>{' '}
-                    · Webhook:{' '}
-                    <strong>{stripeStatus.webhookConfigured ? 'Verified' : 'Optional'}</strong>
+                    Active Square Location:{' '}
+                    <strong>
+                      {squareStatus.location.locationName ||
+                        squareStatus.location.businessName ||
+                        'Primary Location'}
+                    </strong>{' '}
+                    (<code className="font-mono text-[11px]">{squareStatus.location.locationId}</code>
+                    ) · Card Checkout &amp; Instant Square Refunds: <strong>Enabled</strong>
                   </div>
-                  {stripeStatus.balanceAvailableUsd !== null && (
-                    <div className="font-mono text-[11px] font-bold text-indigo-900">
-                      Stripe Platform Balance — Available: $
-                      {stripeStatus.balanceAvailableUsd.toFixed(2)} · Pending: $
-                      {(stripeStatus.balancePendingUsd ?? 0).toFixed(2)} USD
-                    </div>
-                  )}
+                  <div className="text-[11px] text-slate-600">
+                    All rider card payments deposit directly into your Square merchant account.
+                    Distribute driver pay manually from your own payout app and log payouts below.
+                  </div>
                 </div>
               ) : (
                 <p className="text-xs text-slate-700 leading-relaxed">
-                  Add <code className="font-mono font-bold">STRIPE_SECRET_KEY</code> and{' '}
-                  <code className="font-mono font-bold">STRIPE_PUBLISHABLE_KEY</code> (plus optional{' '}
-                  <code className="font-mono font-bold">STRIPE_WEBHOOK_SECRET</code>) in AI Studio
-                  Settings → Secrets to accept live card rides, refunds, and direct Express driver
-                  payouts via Stripe Connect.
-                  {stripeStatus?.error ? ` (${stripeStatus.error})` : ''}
+                  Add <code className="font-mono font-bold">SQUARE_ACCESS_TOKEN</code> and{' '}
+                  <code className="font-mono font-bold">SQUARE_APPLICATION_ID</code> (plus{' '}
+                  <code className="font-mono font-bold">SQUARE_ENVIRONMENT=production</code> and
+                  optional <code className="font-mono font-bold">SQUARE_LOCATION_ID</code>) in AI
+                  Studio Settings → Secrets to accept live credit card rides and issue Square
+                  refunds.
+                  {squareStatus?.error ? ` (${squareStatus.error})` : ''}
                 </p>
               )}
             </div>
             <div className="flex flex-col items-end gap-2 text-right text-[11px] font-semibold text-slate-700">
               <button
                 type="button"
-                disabled={stripeStatusLoading}
+                disabled={squareStatusLoading}
                 onClick={() => {
-                  void fetchStripeAdminStatus();
+                  void fetchSquareAdminStatus();
                   void onRefresh();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${stripeStatusLoading ? 'animate-spin' : ''}`} />
-                Refresh Stripe Status
+                <RefreshCw className={`h-3.5 w-3.5 ${squareStatusLoading ? 'animate-spin' : ''}`} />
+                Refresh Square Status
               </button>
               <div className="text-emerald-800 font-extrabold">
                 Driver Tips (15% · 20% · 25% · Custom): 100% Paid to Drivers
@@ -2191,139 +2599,61 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             </div>
           </div>
 
-          {/* Driver Credit vs Cash Reconciliation Ledger */}
+          {/* Daily Total Board (Formula: Credit Cards + Tips - Cash) — Read-Only Totals */}
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-            <div className="border-b border-slate-200 px-5 py-4">
-              <h2 className="text-base font-extrabold text-slate-900">
-                Driver Payment Reconciliation — Card Rides vs. Cash ({state.businessDate})
-              </h2>
-              <p className="text-xs text-slate-500">
-                Card rides (including 100% of driver tips) are a credit to the driver. Cash rides
-                are a debit. Drivers with Stripe Connect payouts enabled can be paid directly via
-                Stripe Transfer.
-              </p>
+            <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900">
+                  Daily Total ({state.businessDate})
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Formula: <strong className="font-mono text-slate-900">Credit Cards + Tips − Cash = Net</strong>.
+                  If <strong className="text-red-700">negative (−)</strong>, cash is owed to Admins.
+                  If <strong className="text-blue-700">positive (+)</strong>, amount is owed to the Driver for Admin payout.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('driver_checkout')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-blue-800 cursor-pointer"
+              >
+                Open Driver Checkout →
+              </button>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                   <tr>
-                    <th className="px-4 py-3 font-semibold">Driver / Stripe Connect</th>
-                    <th className="px-4 py-3 font-semibold text-right">Credit Earned</th>
-                    <th className="px-4 py-3 font-semibold text-right">Cash Collected</th>
-                    <th className="px-4 py-3 font-semibold text-right">Net Position</th>
-                    <th className="px-4 py-3 font-semibold">Status</th>
-                    <th className="px-4 py-3 font-semibold text-right">Admin Reconciliation</th>
+                    <th className="px-4 py-3 font-semibold">Driver</th>
+                    <th className="px-4 py-3 font-semibold text-right">Credit Cards (+)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Tips (+)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Cash (−)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Net (Cards + Tips − Cash)</th>
+                    <th className="px-4 py-3 font-semibold">Driver Status</th>
+                    <th className="px-4 py-3 font-semibold text-right">Checkout Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {state.drivers.map((d) => {
-                    const net = Number((d.dailyCreditEarned - d.dailyCashCollected).toFixed(2));
+                    const net = calculateDriverDailyNet(
+                      d.dailyCreditEarned,
+                      d.dailyTips,
+                      d.dailyCashCollected
+                    );
                     const isLocked = d.status === 'locked_cash_owed';
-                    const driverOnboardingUrl = stripeDriverLinks[d.userId];
-                    const busyThisDriver = stripeBusyDriverId === d.userId;
                     return (
                       <tr key={d.userId} className={isLocked ? 'bg-red-50/50' : 'hover:bg-slate-50'}>
                         <td className="px-4 py-3 font-bold text-slate-900">
                           <div>{d.name}</div>
                           <div className="text-[11px] font-normal text-slate-500">
-                            Tips: ${d.dailyTips.toFixed(2)} · Out-of-Zone: $
-                            {d.dailyOutOfRangeFees.toFixed(2)}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                            {d.stripePayoutsEnabled ? (
-                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-900">
-                                Stripe Payouts Active ({d.stripeAccountId})
-                              </span>
-                            ) : d.stripeAccountId ? (
-                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-900">
-                                Stripe Onboarding Pending
-                              </span>
-                            ) : (
-                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
-                                Stripe Not Linked
-                              </span>
-                            )}
-                            {stripeStatus?.configured && !d.stripePayoutsEnabled && (
-                              <button
-                                type="button"
-                                disabled={busyThisDriver}
-                                onClick={async () => {
-                                  setStripeBusyDriverId(d.userId);
-                                  setErrorMsg(null);
-                                  try {
-                                    const res = await fetch(
-                                      `/api/drivers/${d.userId}/stripe/connect-onboarding`,
-                                      {
-                                        method: 'POST',
-                                        headers: {
-                                          'Content-Type': 'application/json',
-                                          Authorization: `Bearer ${authToken}`,
-                                        },
-                                      }
-                                    );
-                                    const data = await res.json().catch(() => ({}));
-                                    if (!res.ok) {
-                                      setErrorMsg(data.error || 'Unable to generate Stripe link.');
-                                    } else if (isSafeStripeHostUrl(data.url)) {
-                                      setStripeDriverLinks((prev) => ({
-                                        ...prev,
-                                        [d.userId]: data.url,
-                                      }));
-                                      setNotice(
-                                        `Generated Stripe Connect Express onboarding link for ${d.name}.`
-                                      );
-                                      await onRefresh();
-                                    }
-                                  } finally {
-                                    setStripeBusyDriverId(null);
-                                  }
-                                }}
-                                className="rounded border border-indigo-300 bg-white px-1.5 py-0.5 text-[10px] font-bold text-indigo-800 hover:bg-indigo-50 cursor-pointer"
-                              >
-                                {d.stripeAccountId ? 'Onboarding Link' : 'Onboard Stripe'}
-                              </button>
-                            )}
-                            {isSafeStripeHostUrl(driverOnboardingUrl) && (
-                              <a
-                                href={driverOnboardingUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-0.5 rounded bg-indigo-700 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-indigo-800"
-                              >
-                                Open Link <ExternalLink className="h-2.5 w-2.5" />
-                              </a>
-                            )}
-                            {d.stripeAccountId && stripeStatus?.configured && (
-                              <button
-                                type="button"
-                                disabled={busyThisDriver}
-                                onClick={async () => {
-                                  setStripeBusyDriverId(d.userId);
-                                  try {
-                                    const res = await fetch(
-                                      `/api/drivers/${d.userId}/stripe/sync-status`,
-                                      {
-                                        method: 'POST',
-                                        headers: { Authorization: `Bearer ${authToken}` },
-                                      }
-                                    );
-                                    if (res.ok) {
-                                      setNotice(`Synced Stripe Connect status for ${d.name}.`);
-                                      await onRefresh();
-                                    }
-                                  } finally {
-                                    setStripeBusyDriverId(null);
-                                  }
-                                }}
-                                className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                              >
-                                Sync
-                              </button>
-                            )}
+                            Out-of-Zone: ${d.dailyOutOfRangeFees.toFixed(2)}
                           </div>
                         </td>
                         <td className="px-4 py-3 text-right font-mono font-bold text-emerald-700 tabular-nums">
                           +${d.dailyCreditEarned.toFixed(2)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                          +${d.dailyTips.toFixed(2)}
                         </td>
                         <td className="px-4 py-3 text-right font-mono font-bold text-amber-700 tabular-nums">
                           -${d.dailyCashCollected.toFixed(2)}
@@ -2338,9 +2668,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           }`}
                         >
                           {net > 0
-                            ? `+$${net.toFixed(2)} (Owed Driver)`
+                            ? `+$${net.toFixed(2)} (Owed to Driver)`
                             : net < 0
-                              ? `-$${Math.abs(net).toFixed(2)} (Driver Owes Admin)`
+                              ? `-$${Math.abs(net).toFixed(2)} (Cash Owed to Admins)`
                               : '$0.00 Settled'}
                         </td>
                         <td className="px-4 py-3 font-bold">
@@ -2353,176 +2683,79 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <div className="flex flex-wrap justify-end gap-1.5">
-                            {net < 0 || isLocked ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  callAdminApi(
-                                    `/api/admin/drivers/${d.userId}/reconcile`,
-                                    { payoutMethod: 'cash_paid_to_admin' },
-                                    `Marked cash paid for ${d.name} & unlocked queue access!`
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                              >
-                                <Unlock className="h-3.5 w-3.5" />
-                                Mark Cash Paid &amp; Unlock
-                              </button>
-                            ) : net > 0 ? (
-                              <>
-                                {stripeStatus?.configured && d.stripePayoutsEnabled && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      callAdminApi(
-                                        `/api/admin/drivers/${d.userId}/reconcile`,
-                                        { payoutMethod: 'stripe_connect' },
-                                        `Sent $${net.toFixed(2)} via Stripe Connect transfer to ${d.name}.`
-                                      )
-                                    }
-                                    className="rounded-lg bg-indigo-700 px-2.5 py-1.5 font-bold text-white hover:bg-indigo-800 cursor-pointer"
-                                  >
-                                    Pay via Stripe Connect (${net.toFixed(2)})
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    callAdminApi(
-                                      `/api/admin/drivers/${d.userId}/reconcile`,
-                                      { payoutMethod: 'direct_settlement' },
-                                      `Marked $${net.toFixed(2)} settled for ${d.name}.`
-                                    )
-                                  }
-                                  className="rounded-lg bg-blue-700 px-2.5 py-1.5 font-bold text-white hover:bg-blue-800 cursor-pointer"
-                                >
-                                  Mark Settled (${net.toFixed(2)})
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    callAdminApi(
-                                      `/api/admin/drivers/${d.userId}/reconcile`,
-                                      { payoutMethod: 'cash_pickup' },
-                                      `Paid ${d.name} cash payout ($${Math.max(0, net - 5).toFixed(2)} + $5.00 ATM fee).`
-                                    )
-                                  }
-                                  className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1.5 font-bold text-amber-950 hover:bg-amber-100 cursor-pointer"
-                                >
-                                  Cash (-$5 ATM)
-                                </button>
-                              </>
-                            ) : (
-                              <span className="text-slate-400">Balanced</span>
-                            )}
-                          </div>
+                          {net < 0 || isLocked ? (
+                            <span className="inline-flex items-center rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-800">
+                              Cash Owed · Checkout in Driver Checkout
+                            </span>
+                          ) : net > 0 ? (
+                            <span className="inline-flex items-center rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-800">
+                              Payout Pending · Checkout in Driver Checkout
+                            </span>
+                          ) : (
+                            <span className="text-emerald-700 font-bold">Balanced ($0.00)</span>
+                          )}
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
+                <tfoot className="border-t-2 border-slate-300 bg-slate-100/90 font-mono text-xs font-extrabold tabular-nums">
+                  <tr>
+                    <td className="px-4 py-3 font-sans text-slate-900 uppercase tracking-wide">
+                      Daily Total ({state.drivers.length} Drivers)
+                    </td>
+                    <td className="px-4 py-3 text-right text-emerald-800">
+                      +${metrics.totalDriverCredit.toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-emerald-800">
+                      +${metrics.totalDriverTips.toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-amber-800">
+                      -${metrics.totalDriverCash.toFixed(2)}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right ${
+                        metrics.totalDriverNet > 0
+                          ? 'text-blue-800'
+                          : metrics.totalDriverNet < 0
+                            ? 'text-red-800'
+                            : 'text-slate-700'
+                      }`}
+                    >
+                      {metrics.totalDriverNet > 0
+                        ? `+$${metrics.totalDriverNet.toFixed(2)} (Owed to Drivers)`
+                        : metrics.totalDriverNet < 0
+                          ? `-$${Math.abs(metrics.totalDriverNet).toFixed(2)} (Cash Owed to Admins)`
+                          : '$0.00 Balanced'}
+                    </td>
+                    <td colSpan={2} className="px-4 py-3 text-right font-sans text-[11px] font-semibold text-slate-600">
+                      Credit Cards + Tips − Cash
+                    </td>
+                  </tr>
+                </tfoot>
               </table>
             </div>
           </div>
 
-          {/* Pending Settlement Requests Log */}
-          {state.settlements.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-              <div className="border-b border-slate-200 px-5 py-3.5">
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  Settlement Requests &amp; Payout Audit
-                </h3>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                    <tr>
-                      <th className="px-4 py-2.5 font-semibold">Driver / Date</th>
-                      <th className="px-4 py-2.5 font-semibold">Settlement Method &amp; Receipt</th>
-                      <th className="px-4 py-2.5 font-semibold text-right">Net Amount</th>
-                      <th className="px-4 py-2.5 font-semibold text-right">ATM Fee</th>
-                      <th className="px-4 py-2.5 font-semibold">Status</th>
-                      <th className="px-4 py-2.5 font-semibold text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {state.settlements.map((s) => (
-                      <tr key={s.id}>
-                        <td className="px-4 py-2.5 font-bold text-slate-900">
-                          {s.driverName}{' '}
-                          <span className="font-mono font-normal text-slate-500">
-                            · {s.businessDate}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-slate-700">
-                          <div className="font-semibold">
-                            {s.payoutDestinationLabel ||
-                              `${s.type.replace(/_/g, ' ')} · ${s.payoutMethod.replace(/_/g, ' ')}`}
-                          </div>
-                          {s.receiptNumber && (
-                            <div className="font-mono text-[11px] font-extrabold text-slate-900">
-                              Receipt #: {s.receiptNumber}
-                            </div>
-                          )}
-                          {s.stripeTransferId && (
-                            <div className="font-mono text-[10px] text-indigo-800">
-                              Stripe Transfer: {s.stripeTransferId}
-                            </div>
-                          )}
-                        </td>
-                        <td
-                          className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums ${
-                            s.netAmount < 0 ? 'text-red-700' : 'text-blue-700'
-                          }`}
-                        >
-                          {s.netAmount < 0
-                            ? `Owes $${Math.abs(s.netAmount).toFixed(2)}`
-                            : `$${s.netAmount.toFixed(2)}`}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
-                          ${s.atmFee.toFixed(2)}
-                        </td>
-                        <td className="px-4 py-2.5 font-bold uppercase">
-                          <span
-                            className={s.status === 'paid' ? 'text-emerald-700' : 'text-amber-700'}
-                          >
-                            {s.status}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-right">
-                          {s.status === 'pending' ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                callAdminApi(
-                                  `/api/admin/settlements/${s.id}/mark-paid`,
-                                  {},
-                                  `Marked settlement paid for ${s.driverName} and restored availability.`
-                                )
-                              }
-                              className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                            >
-                              Mark Paid
-                            </button>
-                          ) : (
-                            <span className="text-slate-400">Paid</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* Ride Transactions — Refunds & Admin-Only Fare Adjustments */}
+          {/* Ride Ledger — Admin Fare Adjustments (Refunds are exclusively in Transactions) */}
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-            <div className="border-b border-slate-200 px-5 py-4">
-              <h2 className="text-base font-extrabold text-slate-900">
-                Ride Ledger — Refunds &amp; Admin-Only Fare Adjustments
-              </h2>
+            <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900">
+                  Ride Ledger — Admin Fare Adjustments
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  All rider refunds are issued exclusively inside the{' '}
+                  <strong>Transactions</strong> tab.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('transactions')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer"
+              >
+                Open Transactions for Refunds →
+              </button>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -2531,16 +2764,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <th className="px-4 py-3 font-semibold">Ride / Reference</th>
                     <th className="px-4 py-3 font-semibold">Rider / Driver</th>
                     <th className="px-4 py-3 font-semibold text-right">Fare / Splits</th>
-                    <th className="px-4 py-3 font-semibold">Admin Refund</th>
                     <th className="px-4 py-3 font-semibold">Admin Fare Adjust</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {state.rides.slice(0, 15).map((r) => {
-                    const rDraft = refundDrafts[r.id] || {
-                      amount: r.totalFare.toFixed(2),
-                      reason: 'Admin refund',
-                    };
                     const aDraft = adjustDrafts[r.id] || {
                       total: r.totalFare.toFixed(2),
                       note: 'Driver chat adjustment',
@@ -2559,24 +2787,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           <div className="font-mono text-[11px] text-slate-500">
                             {r.paymentMethod === 'cash'
                               ? 'CASH'
-                              : r.stripePaymentIntentId
-                                ? `STRIPE${r.cardLast4 ? ` · •••• ${r.cardLast4}` : ''}`
+                              : r.squarePaymentId
+                                ? `SQUARE${r.cardLast4 ? ` · •••• ${r.cardLast4}` : ''}`
                                 : 'CARD'}{' '}
                             · {r.status.replace(/_/g, ' ')}
                           </div>
-                          {r.stripePaymentIntentId && (
-                            <div className="font-mono text-[10px] text-indigo-800">
-                              {r.stripePaymentIntentId}
+                          {r.squarePaymentId && (
+                            <div className="font-mono text-[10px] text-emerald-800">
+                              {r.squarePaymentId}
                             </div>
                           )}
-                          {isSafeStripeHostUrl(r.stripeReceiptUrl) && (
+                          {isSafeSquareHostUrl(r.squareReceiptUrl) && (
                             <a
-                              href={r.stripeReceiptUrl!}
+                              href={r.squareReceiptUrl!}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-700 hover:underline"
+                              className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700 hover:underline"
                             >
-                              Stripe Receipt <ExternalLink className="h-2.5 w-2.5" />
+                              Square Receipt <ExternalLink className="h-2.5 w-2.5" />
                             </a>
                           )}
                         </td>
@@ -2608,44 +2836,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           {r.refundAmount > 0 && (
                             <div className="mt-1 space-y-0.5">
                               <div className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-900">
-                                APPROVED -${r.refundAmount.toFixed(2)}
+                                REFUNDED -${r.refundAmount.toFixed(2)}
                               </div>
                               <div className="text-[10px] font-medium text-slate-600">
-                                {r.refundApprovedBy ? `Approved by ${r.refundApprovedBy}` : 'Approved in Admin Portal'}
+                                {r.refundApprovedBy ? `Approved by ${r.refundApprovedBy}` : 'Approved in Transactions'}
                                 {r.refundReceiptNumber ? ` · Receipt #${r.refundReceiptNumber}` : ''}
                               </div>
                             </div>
                           )}
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={rDraft.amount}
-                              onChange={(e) =>
-                                setRefundDrafts({
-                                  ...refundDrafts,
-                                  [r.id]: { ...rDraft, amount: e.target.value },
-                                })
-                              }
-                              className="w-20 rounded-lg border border-slate-300 px-2 py-1 font-mono"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                callAdminApi(
-                                  `/api/admin/rides/${r.id}/refund`,
-                                  { amount: Number(rDraft.amount), reason: rDraft.reason },
-                                  `Approved & sent $${Number(rDraft.amount).toFixed(2)} refund right away to ${r.riderName}.`
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 font-bold text-white hover:bg-red-700 cursor-pointer whitespace-nowrap"
-                            >
-                              <RotateCcw className="h-3 w-3" />
-                              Approve &amp; Send Now
-                            </button>
-                          </div>
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1.5">
@@ -2687,602 +2885,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 3: DRIVERS, PASSWORDS, BLOCKS & DISCOUNTS (Jack Hardy ONLY)   */}
+      {/* TAB: DRIVERS ONLY                                                 */}
       {/* ================================================================= */}
-      {tab === 'compliance' && canAccessCompliance && (
-        <div className="space-y-6">
-          {/* Quick Link to Dedicated Onboarding Portal Tab (Main Administrator Only) */}
-          {canAccessOnboarding && (
-            <div className="rounded-2xl border border-blue-200 bg-blue-50/70 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
-                  <UserPlus className="h-4 w-4 text-blue-700" />
-                  Driver Onboarding, License/Insurance Verification &amp; Expiring Doc Auto-Lock
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Add new drivers, enter &amp; verify License # / DOB / Expiration &amp; Insurance
-                  Policy details, and manage 45/35/25/15/5-day reminders inside the dedicated
-                  Onboarding Portal.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTab('onboarding')}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer"
-              >
-                <FileCheck2 className="h-4 w-4" />
-                Open Onboarding Portal
-              </button>
-            </div>
-          )}
-
-          {/* Driver & Admin Password Change / Reset Requests Queue (Equal Privilege for Mandi & Jack — Zero Visibility) */}
-          <div className="rounded-2xl border border-amber-200 bg-white overflow-hidden">
-            <div className="border-b border-amber-200 bg-amber-50/70 px-5 py-4 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-extrabold text-amber-950 flex items-center gap-2">
-                  <KeyRound className="h-5 w-5 text-amber-700" />
-                  Password Change / Reset Requests — Drivers &amp; Admins ({metrics.pendingPasswordResetsCount} Pending)
-                </h2>
-                <p className="text-xs text-amber-900">
-                  Mandi Bonnette &amp; Jack Hardy share equal password reset privileges, and NO ONE
-                  can see or be reminded of any password. All changes MUST first be requested on the
-                  Driver or Admin login screen; drivers must also meet an Admin in person.
-                </p>
-              </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">Account &amp; Role</th>
-                    <th className="px-4 py-3 font-semibold">Login-Screen Request &amp; Time</th>
-                    <th className="px-4 py-3 font-semibold">Status</th>
-                    <th className="px-4 py-3 font-semibold text-right">
-                      Set Masked Reset Password (Zero Visibility)
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {(state.passwordResetRequests || []).length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
-                        No Driver or Admin password reset requests right now. Requests must be
-                        submitted from the Driver or Admin login screen first.
-                      </td>
-                    </tr>
-                  ) : (
-                    (state.passwordResetRequests || []).map((req) => {
-                      const acctRole = req.accountRole || 'driver';
-                      const isAdminReq = acctRole === 'admin' || acctRole === 'co_admin';
-                      const draftPwd = resetPwdDrafts[req.id] || '';
-                      const draftConfirm = resetConfirmDrafts[req.id] || '';
-                      const inPersonOk = Boolean(resetInPersonChecked[req.id]);
-                      const policy = validatePasswordStrength(draftPwd);
-                      const canSubmit =
-                        policy.valid &&
-                        draftPwd === draftConfirm &&
-                        (isAdminReq || inPersonOk);
-
-                      return (
-                        <tr key={req.id} className="hover:bg-slate-50 align-top">
-                          <td className="px-4 py-3">
-                            <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                              <span>{req.driverName}</span>
-                              <span
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase ${
-                                  isAdminReq
-                                    ? 'bg-blue-100 text-blue-800'
-                                    : 'bg-slate-200 text-slate-700'
-                                }`}
-                              >
-                                {isAdminReq ? 'Admin' : 'Driver'}
-                              </span>
-                            </div>
-                            <div className="font-mono text-[11px] text-slate-500">
-                              {req.driverPhone}
-                              {req.driverEmail ? ` · ${req.driverEmail}` : ''}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3">
-                            <div className="text-slate-800">
-                              {req.reason || 'Login-screen password reset requested'}
-                            </div>
-                            <div className="text-[11px] text-slate-500">
-                              {new Date(req.createdAt).toLocaleString()}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 font-bold uppercase">
-                            {req.status === 'pending' ? (
-                              <span className="text-amber-700">Pending Admin Reset</span>
-                            ) : (
-                              <div className="text-emerald-700">
-                                Completed
-                                <div className="text-[11px] font-normal normal-case text-slate-500">
-                                  by {req.handledByAdminName}
-                                </div>
-                              </div>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-right">
-                            {req.status === 'pending' ? (
-                              <div className="flex flex-col items-end gap-1.5">
-                                <div className="flex flex-wrap items-center justify-end gap-1.5">
-                                  <input
-                                    type="password"
-                                    autoComplete="new-password"
-                                    value={draftPwd}
-                                    onChange={(e) =>
-                                      setResetPwdDrafts({
-                                        ...resetPwdDrafts,
-                                        [req.id]: e.target.value,
-                                      })
-                                    }
-                                    placeholder="New reset password (masked)"
-                                    className="w-44 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                                  />
-                                  <input
-                                    type="password"
-                                    autoComplete="new-password"
-                                    value={draftConfirm}
-                                    onChange={(e) =>
-                                      setResetConfirmDrafts({
-                                        ...resetConfirmDrafts,
-                                        [req.id]: e.target.value,
-                                      })
-                                    }
-                                    placeholder="Confirm password"
-                                    className="w-36 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                                  />
-                                  <button
-                                    type="button"
-                                    disabled={!canSubmit}
-                                    onClick={() =>
-                                      handleFulfillResetRequest(
-                                        req.id,
-                                        req.driverId,
-                                        req.driverName,
-                                        acctRole
-                                      )
-                                    }
-                                    className="rounded-lg bg-blue-700 px-3 py-1.5 font-bold text-white hover:bg-blue-800 disabled:opacity-40 cursor-pointer"
-                                  >
-                                    Apply Masked Reset
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleAuthorizeStandardDriver247Reset(
-                                        req.driverId,
-                                        req.driverName,
-                                        acctRole,
-                                        true
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-extrabold text-white hover:bg-emerald-700 cursor-pointer"
-                                    title="Authorize forgotten password reset — sets password to Driver247 and notifies user"
-                                  >
-                                    <KeyRound className="h-3.5 w-3.5" />
-                                    Authorize Reset → Driver247
-                                  </button>
-                                </div>
-                                {!isAdminReq && (
-                                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-900 cursor-pointer">
-                                    <input
-                                      type="checkbox"
-                                      checked={inPersonOk}
-                                      onChange={(e) =>
-                                        setResetInPersonChecked({
-                                          ...resetInPersonChecked,
-                                          [req.id]: e.target.checked,
-                                        })
-                                      }
-                                    />
-                                    Confirmed driver is present in person with {activeAdmin.name}
-                                  </label>
-                                )}
-                                {draftPwd.length > 0 && !policy.valid && (
-                                  <div className="text-[10px] font-semibold text-red-700">
-                                    {policy.errors[0]}
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">Handled</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Driver Cancellation Administrative Review Log (No Car Seat $50 Flat · 75/25 & Rider Arrival Cancel 50%) */}
-          <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-            <div className="border-b border-slate-200 px-5 py-4 flex items-center justify-between">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                  <ShieldAlert className="h-5 w-5 text-red-600" />
-                  Cancellation Administrative Review Log (No Car Seat $50 Flat &amp; 50% Arrival Cancel)
-                </h2>
-                <p className="text-xs text-slate-500">
-                  No Car Seat (attempted to enter vehicle without car seat): $50.00 flat fee
-                  (75% Driver = $37.50 / 25% Company = $12.50) · Rider cancel: $7.50 (≤5 min) /
-                  $10.00 (&gt;5 min) / 50% after arrival · Out-of-range No Show: $50 + pickup fee
-                  (90/10; VIP $25.00 100% Driver)
-                </p>
-              </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">Reason &amp; Zone</th>
-                    <th className="px-4 py-3 font-semibold">Rider / Address / Driver</th>
-                    <th className="px-4 py-3 font-semibold text-right">Fee &amp; Split</th>
-                    <th className="px-4 py-3 font-semibold">Review Status</th>
-                    <th className="px-4 py-3 font-semibold text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {state.cancellationLogs.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
-                        No cancellation logs recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    state.cancellationLogs.map((c) => (
-                      <tr key={c.id} className="hover:bg-slate-50">
-                        <td className="px-4 py-3">
-                          <div className="font-extrabold text-red-700 uppercase">
-                            {c.reason === 'no_child_seat'
-                              ? 'NO CAR SEAT — ATTEMPTED ENTRY'
-                              : c.reason.replace(/_/g, ' ')}
-                          </div>
-                          {c.reason === 'no_child_seat' && (
-                            <div className="text-[11px] font-bold text-red-800">
-                              Attempted to enter vehicle without a car seat · $50.00 flat fee
-                            </div>
-                          )}
-                          <div className="text-[11px] text-slate-500">
-                            {c.reason === 'no_child_seat'
-                              ? 'No Car Seat (75/25)'
-                              : c.isOutOfRange
-                                ? 'Out-of-Range (90/10)'
-                                : 'In-Range (70/30)'}{' '}
-                            · {c.paymentMethod.toUpperCase()}
-                            {c.unpaidBlocked ? ' · AUTO-BLOCKED' : ''}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="font-bold text-slate-900">
-                            Rider: {c.riderName} · Driver: {c.driverName || 'N/A'}
-                          </div>
-                          <div className="text-[11px] text-slate-500">{c.pickupAddress}</div>
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums">
-                          <div className="font-extrabold text-slate-900">
-                            ${c.totalFee.toFixed(2)}
-                          </div>
-                          <div className="text-[11px] text-slate-600">
-                            Drv ${c.driverShare.toFixed(2)} / Co ${c.companyShare.toFixed(2)}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          {c.reviewedAt ? (
-                            <div className="text-emerald-700 font-bold">
-                              Reviewed
-                              <div className="text-[11px] font-normal text-slate-500">
-                                {c.adminNotes}
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="font-bold text-amber-700">Needs Admin Review</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          {!c.reviewedAt && (
-                            <div className="flex items-center justify-end gap-1.5">
-                              <input
-                                type="text"
-                                value={reviewNotes[c.id] || ''}
-                                onChange={(e) =>
-                                  setReviewNotes({ ...reviewNotes, [c.id]: e.target.value })
-                                }
-                                placeholder="Review note..."
-                                className="w-32 rounded-lg border border-slate-300 px-2 py-1 text-xs"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  callAdminApi(
-                                    `/api/admin/cancellations/${c.id}/review`,
-                                    { notes: reviewNotes[c.id] || 'Verified & logged' },
-                                    `Marked cancellation ${c.id} as reviewed.`
-                                  )
-                                }
-                                className="rounded-lg bg-blue-700 px-2.5 py-1.5 font-bold text-white hover:bg-blue-800 cursor-pointer"
-                              >
-                                Mark Reviewed
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Blocked Riders & Blocked Pickup Addresses (Unpaid Balances / Banned Flags) */}
-          <div className="rounded-2xl border border-red-200 bg-white overflow-hidden">
-            <div className="border-b border-red-200 bg-red-50/70 px-5 py-4">
-              <h2 className="text-base font-extrabold text-red-950 flex items-center gap-2">
-                <Lock className="h-5 w-5 text-red-700" />
-                Blocked Riders &amp; Blocked Pickup Addresses (Admin-Only Clearance)
-              </h2>
-              <p className="text-xs text-red-900">
-                No rides can be ordered by a blocked rider OR from a blocked pickup address until an
-                Admin marks the balance PAID and unblocks it.
-              </p>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">Blocked Address</th>
-                    <th className="px-4 py-3 font-semibold">Rider &amp; Reason</th>
-                    <th className="px-4 py-3 font-semibold text-right">Balance Owed</th>
-                    <th className="px-4 py-3 font-semibold text-right">Admin Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {activeBlocks.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
-                        No active blocked addresses or unpaid rider balances.
-                      </td>
-                    </tr>
-                  ) : (
-                    activeBlocks.map((b) => (
-                      <tr key={b.id} className="hover:bg-red-50/30">
-                        <td className="px-4 py-3 font-bold text-slate-900">{b.address}</td>
-                        <td className="px-4 py-3">
-                          <div className="font-bold text-slate-900">
-                            {b.riderName || 'Unknown Rider'}{' '}
-                            {b.isBannedCustomer && (
-                              <span className="text-red-700 font-extrabold">· BANNED CUSTOMER</span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-600">{b.reason}</div>
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-extrabold text-red-700 tabular-nums">
-                          ${b.balanceOwed.toFixed(2)}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              callAdminApi(
-                                `/api/admin/blocks/${b.id}/unblock`,
-                                {},
-                                `Marked balance PAID and unblocked ${b.address} & rider account!`
-                              )
-                            }
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                          >
-                            <Unlock className="h-3.5 w-3.5" />
-                            Mark Paid &amp; Unblock
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* 2-Column Row: Driver Compliance & 4-Option Status + Verified Riders Directory */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Driver Compliance, Admin-Only Retained Docs & 4-Option Employment Status Dropdown */}
-            <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-              <div className="border-b border-slate-200 px-5 py-4">
-                <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
-                  <FileCheck2 className="h-4 w-4 text-blue-700" />
-                  Sub-Contractor Drivers — Compliance &amp; 4-Option Status (Admin System Only)
-                </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Retained ONLY in Admin system: Driver&apos;s License #, Auto Insurance &amp;
-                  Vehicle Registration. Drivers are independent sub-contractors (no benefits).
-                </p>
-              </div>
-              <div className="divide-y divide-slate-100 text-xs">
-                {state.drivers.map((d) => {
-                  const currentEmpStatus: DriverEmploymentStatus = d.employmentStatus || 'new_hire';
-                  const selectedEmpStatus = statusDrafts[d.userId] || currentEmpStatus;
-                  const legalReasonVal = statusReasonDrafts[d.userId] || '';
-                  return (
-                    <div
-                      key={d.userId}
-                      className={`p-4 space-y-3 ${d.blockedFromAllApps ? 'bg-red-50/40' : ''}`}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="space-y-0.5">
-                          <div className="font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
-                            <span>{d.name}</span>
-                            <span
-                              className={
-                                d.blockedFromAllApps
-                                  ? 'text-red-700 font-extrabold'
-                                  : d.isApproved
-                                    ? 'text-emerald-700 font-bold'
-                                    : 'text-amber-700 font-bold'
-                              }
-                            >
-                              ·{' '}
-                              {d.blockedFromAllApps
-                                ? 'TERMINATED — BLOCKED FROM ALL APPS'
-                                : EMPLOYMENT_STATUS_LABELS[currentEmpStatus]}
-                            </span>
-                          </div>
-                          <div className="font-mono text-[11px] text-slate-500">
-                            {d.email} · {d.phone}
-                          </div>
-                          <div className="text-[11px] text-slate-700">
-                            <span className="font-bold text-blue-800">Admin-Only Records:</span>{' '}
-                            DL #: <strong className="font-mono">{d.driverLicenseNumber || 'On File'}</strong> (
-                            {d.licenseDocStatus} · exp {d.licenseExpiry || '—'}) · Ins:{' '}
-                            <strong>{d.insuranceDocStatus}</strong> ({d.insuranceExpiry || '—'}) ·
-                            Reg: <strong>{d.registrationDocStatus}</strong> ({d.registrationExpiry || '—'})
-                          </div>
-                          {d.employmentStatusReason && (
-                            <div className="text-[11px] text-slate-600">
-                              Last Legal Reason: <strong>{d.employmentStatusReason}</strong>
-                              {d.employmentStatusUpdatedBy ? ` (${d.employmentStatusUpdatedBy})` : ''}
-                            </div>
-                          )}
-                          <div className="text-[11px] font-semibold">
-                            {d.mustChangePassword ? (
-                              <span className="text-amber-700">
-                                First-Login / Reset Password Active (Must Set Personal Password)
-                              </span>
-                            ) : (
-                              <span className="text-emerald-700">
-                                Personal Password Active (Hidden — Request on Driver Login Screen to
-                                Reset)
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            callAdminApi(
-                              `/api/admin/drivers/${d.userId}/approval`,
-                              { approved: !d.isApproved },
-                              !d.isApproved
-                                ? `Approved ${d.name} to drive for 24/7 Rides.`
-                                : `Suspended ${d.name}'s dispatch approval.`
-                            )
-                          }
-                          disabled={Boolean(d.blockedFromAllApps)}
-                          className={`rounded-lg px-3 py-1.5 font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
-                            d.isApproved
-                              ? 'border border-red-300 bg-red-50 text-red-800 hover:bg-red-100'
-                              : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                          }`}
-                        >
-                          {d.isApproved ? 'Suspend Dispatch' : 'Approve Driver'}
-                        </button>
-                      </div>
-
-                      {/* 4-Option Driver Employment Status Dropdown + Mandatory Legal Reason */}
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <select
-                            value={selectedEmpStatus}
-                            onChange={(e) =>
-                              setStatusDrafts({
-                                ...statusDrafts,
-                                [d.userId]: e.target.value as DriverEmploymentStatus,
-                              })
-                            }
-                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900"
-                          >
-                            <option value="new_hire">New Hire</option>
-                            <option value="terminated">Terminated (Blocks ALL Apps)</option>
-                            <option value="voluntary_termination">
-                              Voluntary Termination (Not Blocked)
-                            </option>
-                            <option value="rehireable_termination">
-                              Rehireable Termination (Not Blocked)
-                            </option>
-                          </select>
-                          <input
-                            type="text"
-                            value={legalReasonVal}
-                            onChange={(e) =>
-                              setStatusReasonDrafts({
-                                ...statusReasonDrafts,
-                                [d.userId]: e.target.value,
-                              })
-                            }
-                            placeholder="Mandatory legal reason for status / access change..."
-                            className="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                          />
-                          <button
-                            type="button"
-                            disabled={legalReasonVal.trim().length < 3}
-                            onClick={() =>
-                              handleUpdateDriverStatus(d.userId, d.name, currentEmpStatus)
-                            }
-                            className="rounded-lg bg-slate-900 px-3 py-1.5 font-bold text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                          >
-                            Save Status
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Rider Backend Profiles — Admin-Only VIP Check Mark & Privileged Editor */}
-            <AdminRiderProfilesPanel
-              riders={riders}
-              blockedAddresses={state.blockedAddresses}
-              authToken={authToken}
-              activeAdminId={activeAdmin.id}
-              onNotice={(msg) => setNotice(msg)}
-              onError={(msg) => setErrorMsg(msg)}
-              onRefresh={onRefresh}
-              callAdminApi={callAdminApi}
-            />
-          </div>
-
-          {/* Admin-Only Employee Referral Tracking Analytics (Req 57) */}
-          <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-            <div className="border-b border-slate-200 px-5 py-4">
-              <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
-                <Users className="h-4 w-4 text-blue-700" />
-                Employee Referral Tracking (Visible to Admins Only)
-              </h3>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-4 py-2.5 font-semibold">New Account</th>
-                    <th className="px-4 py-2.5 font-semibold">Role</th>
-                    <th className="px-4 py-2.5 font-semibold">Referred By</th>
-                    <th className="px-4 py-2.5 font-semibold">Employee Credit</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {referredAccounts.map((u) => (
-                    <tr key={u.id}>
-                      <td className="px-4 py-2.5 font-bold text-slate-900">{u.name}</td>
-                      <td className="px-4 py-2.5 uppercase text-slate-600">{u.role}</td>
-                      <td className="px-4 py-2.5 text-slate-700">{u.referredByName || '—'}</td>
-                      <td className="px-4 py-2.5 font-bold text-blue-700">
-                        {u.referredByEmployee || 'Non-Employee'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+      {tab === 'drivers' && canAccessCompliance && (
+        <AdminDriversPanel
+          drivers={state.drivers}
+          users={state.users}
+          passwordResetRequests={state.passwordResetRequests || []}
+          activeAdmin={activeAdmin}
+          authToken={authToken}
+          onRefresh={onRefresh}
+          onNotice={(msg) => {
+            setErrorMsg(null);
+            setNotice(msg);
+          }}
+          onError={(msg) => {
+            setNotice(null);
+            setErrorMsg(msg);
+          }}
+          onJumpToOnboarding={canAccessOnboarding ? () => setTab('onboarding') : undefined}
+          callAdminApi={callAdminApi}
+          onAuthorizeDriver247Reset={handleAuthorizeStandardDriver247Reset}
+        />
       )}
 
       {/* ================================================================= */}
@@ -3295,13 +2919,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               <div>
                 <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                   <ClipboardList className="h-5 w-5 text-blue-700" />
-                  Admin Activity Log — Shared Audit Trail (Mandi Bonnette &amp; Jack Hardy)
+                  Admin Activity Log — Overrides &amp; Refunds Only
                 </h2>
                 <p className="mt-1 text-xs text-slate-600">
-                  Every ride refund, fare adjustment, driver queue override, employment status
-                  change, onboarding document verification, guest checkout decision, discount
-                  toggle, and password reset fulfillment is automatically recorded here with full
-                  attribution. Passwords and session tokens are never stored in logs.
+                  Displays only Admin actions for overrides (queue overrides &amp; block overrides)
+                  and ride refunds with full Admin attribution.
                 </p>
               </div>
               <button
@@ -3315,18 +2937,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             </div>
 
-            {/* Activity Breakdown KPI Strip */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            {/* Activity Breakdown KPI Strip (Overrides & Refunds Only) */}
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3">
-                <div className="text-[11px] font-semibold text-slate-500">Total Audit Entries</div>
+                <div className="text-[11px] font-semibold text-slate-500">Total Overrides &amp; Refunds</div>
                 <div className="mt-0.5 font-mono text-xl font-extrabold text-slate-900 tabular-nums">
                   {activityStats.total}
                 </div>
               </div>
-              <div className="rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-3">
-                <div className="text-[11px] font-semibold text-blue-800">Mandi Bonnette</div>
-                <div className="mt-0.5 font-mono text-xl font-extrabold text-blue-900 tabular-nums">
-                  {activityStats.mandiCount}
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-3">
+                <div className="text-[11px] font-semibold text-emerald-800">Refunds Issued</div>
+                <div className="mt-0.5 font-mono text-xl font-extrabold text-emerald-900 tabular-nums">
+                  {activityStats.refundCount}
+                </div>
+              </div>
+              <div className="rounded-xl border border-sky-200 bg-sky-50/60 px-3.5 py-3">
+                <div className="text-[11px] font-semibold text-sky-800">Admin Overrides</div>
+                <div className="mt-0.5 font-mono text-xl font-extrabold text-sky-900 tabular-nums">
+                  {activityStats.overrideCount}
                 </div>
               </div>
               <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-3">
@@ -3335,22 +2963,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   {activityStats.jackCount}
                 </div>
               </div>
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-3">
-                <div className="text-[11px] font-semibold text-emerald-800">Refunds &amp; Billing</div>
-                <div className="mt-0.5 font-mono text-xl font-extrabold text-emerald-900 tabular-nums">
-                  {activityStats.refundBillingCount}
-                </div>
-              </div>
-              <div className="rounded-xl border border-sky-200 bg-sky-50/60 px-3.5 py-3">
-                <div className="text-[11px] font-semibold text-sky-800">Queue Overrides</div>
-                <div className="mt-0.5 font-mono text-xl font-extrabold text-sky-900 tabular-nums">
-                  {activityStats.queueOverrideCount}
-                </div>
-              </div>
-              <div className="rounded-xl border border-amber-200 bg-amber-50/60 px-3.5 py-3">
-                <div className="text-[11px] font-semibold text-amber-900">Status Changes</div>
-                <div className="mt-0.5 font-mono text-xl font-extrabold text-amber-900 tabular-nums">
-                  {activityStats.statusChangesCount}
+              <div className="rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-3">
+                <div className="text-[11px] font-semibold text-blue-800">Mandi Bonnette</div>
+                <div className="mt-0.5 font-mono text-xl font-extrabold text-blue-900 tabular-nums">
+                  {activityStats.mandiCount}
                 </div>
               </div>
             </div>
@@ -3368,15 +2984,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   }
                   className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900"
                 >
-                  <option value="all">All Supervisors (Jack &amp; Mandi)</option>
-                  <option value="admin-2">Jack Hardy (Supervisor)</option>
-                  <option value="admin-1">Mandi Bonnette (Supervisor)</option>
+                  <option value="all">All Admins</option>
+                  <option value="admin-2">Jack Hardy</option>
+                  <option value="admin-1">Mandi Bonnette</option>
                 </select>
               </div>
 
               <div className="md:col-span-3">
                 <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                  Filter by Operation Type
+                  Filter by Action Type
                 </label>
                 <select
                   value={activityCategoryFilter}
@@ -3385,14 +3001,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   }
                   className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900"
                 >
-                  <option value="all">All Categories</option>
-                  <option value="refund_billing">Refunds &amp; Billing</option>
-                  <option value="queue_override">Queue Overrides</option>
-                  <option value="driver_status">Driver Status Changes</option>
-                  <option value="onboarding_docs">Onboarding &amp; Documents</option>
-                  <option value="guest_approval">Guest Ride Approvals</option>
-                  <option value="blocks_discounts">Blocks &amp; 20% Discounts</option>
-                  <option value="security_auth">Security &amp; Password Resets</option>
+                  <option value="all">All Overrides &amp; Refunds</option>
+                  <option value="refund_billing">Refunds Only</option>
+                  <option value="queue_override">Overrides Only</option>
                 </select>
               </div>
 
@@ -3563,13 +3174,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             if (!res.ok) throw new Error(data.error || 'Unable to send message.');
             await onRefresh();
           }}
-          onQuickRefund={async (rideId, amount, reason) => {
-            await callAdminApi(
-              `/api/admin/rides/${rideId}/refund`,
-              { amount, reason },
-              `Issued $${amount.toFixed(2)} refund on ${rideId}.`
-            );
-          }}
           onGenerateTempPasswordForThread={
             canAccessSupervisorChat
               ? async (targetUserId, customerRole, customerName) => {
@@ -3599,11 +3203,25 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         <AdminTransactionsPanel
           authToken={authToken}
           isMainAdmin={isMainAdmin}
+          maxRefundAmount={isLimitedAdmin ? LIMITED_ADMIN_MAX_REFUND_DOLLARS : null}
           range={isMainAdmin ? transactionRange : '90d'}
           onChangeRange={(nextRange) =>
             setTransactionRange(isMainAdmin ? nextRange : '90d')
           }
           onRefundIssued={onRefresh}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB: DRIVER CHECKOUT (Jack: All Paid Drivers; Mandi: Cash Owed)   */}
+      {/* ================================================================= */}
+      {tab === 'driver_checkout' && !isLimitedAdmin && (
+        <AdminDriverCheckoutPanel
+          activeAdmin={activeAdmin}
+          businessDate={state.businessDate}
+          drivers={state.drivers}
+          settlements={state.settlements}
+          callAdminApi={callAdminApi}
         />
       )}
 
@@ -3614,9 +3232,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         <AdminLaunchReadinessPanel
           authToken={authToken}
           onRefresh={onRefresh}
-          onJumpToReconciliation={() => setTab('reconciliation')}
+          onJumpToReconciliation={() => setTab('driver_checkout')}
           onJumpToOnboarding={() => setTab('onboarding')}
-          onJumpToCompliance={() => setTab('compliance')}
+          onJumpToCompliance={() => setTab('drivers')}
         />
       )}
     </div>

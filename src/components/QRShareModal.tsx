@@ -11,12 +11,13 @@ import {
   MessageSquare,
   Save,
   Share2,
+  Shield,
   Smartphone,
   Sparkles,
   X,
 } from 'lucide-react';
 
-export type QRShareTab = 'website' | 'firebase' | 'rider' | 'driver';
+export type QRShareTab = 'website' | 'rider' | 'driver' | 'admin' | 'firebase';
 type QRPlatformMode = 'auto' | 'apple' | 'android';
 
 interface QRShareModalProps {
@@ -25,6 +26,7 @@ interface QRShareModalProps {
   defaultTab?: QRShareTab;
   isAdmin?: boolean;
   adminAuthToken?: string | null;
+  mobileAppOnly?: boolean;
 }
 
 export const QRShareModal: React.FC<QRShareModalProps> = ({
@@ -33,15 +35,20 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
   defaultTab = 'rider',
   isAdmin = false,
   adminAuthToken = null,
+  mobileAppOnly = false,
 }) => {
-  const [tab, setTab] = useState<QRShareTab>(defaultTab);
+  const resolvedDefaultTab: QRShareTab =
+    mobileAppOnly && (defaultTab === 'website' || defaultTab === 'firebase' || defaultTab === 'admin')
+      ? 'rider'
+      : defaultTab;
+  const [tab, setTab] = useState<QRShareTab>(resolvedDefaultTab);
   const [platform, setPlatform] = useState<QRPlatformMode>('auto');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
 
   const liveOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://247ridesmansfield.web.app';
+    typeof window !== 'undefined' ? window.location.origin : 'https://247rides.ai.studio';
   const [savedWebsiteUrl, setSavedWebsiteUrl] = useState<string>('');
   const [savedFirebaseWebUrl, setSavedFirebaseWebUrl] = useState<string>('');
   const [savedIosStoreUrl, setSavedIosStoreUrl] = useState<string>('');
@@ -55,11 +62,15 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
-    setTab(defaultTab);
-    if (defaultTab === 'rider') {
+    const nextTab: QRShareTab =
+      mobileAppOnly && (defaultTab === 'website' || defaultTab === 'firebase' || defaultTab === 'admin')
+        ? 'rider'
+        : defaultTab;
+    setTab(nextTab);
+    if (nextTab === 'rider' || nextTab === 'driver' || nextTab === 'admin') {
       setPlatform('auto');
     }
-  }, [defaultTab]);
+  }, [defaultTab, mobileAppOnly]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -98,10 +109,11 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
     };
   }, [isOpen]);
 
-  const effectiveWebsiteBase = (websiteInput.trim() || savedWebsiteUrl || liveOrigin).replace(
-    /\/$/,
-    ''
-  );
+  const effectiveWebsiteBase = (
+    websiteInput.trim() ||
+    savedWebsiteUrl ||
+    'https://247rides.ai.studio'
+  ).replace(/\/$/, '');
   const effectiveFirebaseUrl = (
     firebaseInput.trim() ||
     savedFirebaseWebUrl ||
@@ -113,29 +125,67 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
     ''
   );
 
-  // Rider QR defaults to Smart OS Auto-Detect (/get-app?app=rider):
-  //  - iPhone / iPad -> Apple App Store or iOS app download flow
-  //  - Android -> Google Play Store or Android app download flow
-  //  - Computer OS (Windows / Mac / Linux / Desktop) -> 24/7 Rides website
+  // QR target URLs regenerated from the live primary website link (https://247rides.ai.studio):
+  //  - Website: https://247rides.ai.studio
+  //  - Rider App: Smart OS /get-app?app=rider (or direct iOS / Android install link)
+  //  - Driver App: Smart OS /get-app?app=driver (or direct iOS / Android install link)
+  //  - Admin App: Direct /?app=admin (or iOS / Android Home Screen install link)
   const targetUrl = (() => {
     if (tab === 'website') return effectiveWebsiteBase;
     if (tab === 'firebase') return effectiveFirebaseUrl;
+    if (tab === 'admin') {
+      if (platform === 'apple') {
+        return `${effectiveWebsiteBase}/?app=admin&mobile=1&install=ios`;
+      }
+      if (platform === 'android') {
+        return `${effectiveWebsiteBase}/?app=admin&mobile=1&install=android`;
+      }
+      return `${effectiveWebsiteBase}/?app=admin`;
+    }
     if (platform === 'auto') {
       return `${effectiveWebsiteBase}/get-app?app=${tab}`;
     }
     if (platform === 'apple') {
       if (tab === 'rider' && effectiveIosStoreUrl) return effectiveIosStoreUrl;
-      return `${effectiveWebsiteBase}/?app=${tab}&install=ios&platform=apple&signup=1`;
+      return `${effectiveWebsiteBase}/?app=${tab}&mobile=1&install=ios&platform=apple&signup=1`;
     }
     if (tab === 'rider' && effectiveAndroidStoreUrl) return effectiveAndroidStoreUrl;
-    return `${effectiveWebsiteBase}/?app=${tab}&install=android&platform=android&signup=1`;
+    return `${effectiveWebsiteBase}/?app=${tab}&mobile=1&install=android&platform=android&signup=1`;
   })();
+
+  const allFourQrLinks = [
+    {
+      id: 'website' as const,
+      label: 'Website QR',
+      filename: '247-rides-website-qr.png',
+      url: effectiveWebsiteBase,
+    },
+    {
+      id: 'rider' as const,
+      label: 'Rider App QR',
+      filename: '247-rides-rider-app-qr.png',
+      url: `${effectiveWebsiteBase}/get-app?app=rider`,
+    },
+    {
+      id: 'driver' as const,
+      label: 'Driver App QR',
+      filename: '247-rides-driver-app-qr.png',
+      url: `${effectiveWebsiteBase}/get-app?app=driver`,
+    },
+    {
+      id: 'admin' as const,
+      label: 'Admin App QR',
+      filename: '247-rides-admin-app-qr.png',
+      url: `${effectiveWebsiteBase}/?app=admin`,
+    },
+  ];
 
   useEffect(() => {
     if (!isOpen || !targetUrl) return;
     QRCode.toDataURL(targetUrl, {
-      width: 280,
+      width: 600,
       margin: 2,
+      errorCorrectionLevel: 'H',
       color: { dark: '#0f172a', light: '#ffffff' },
     })
       .then((url) => setQrDataUrl(url))
@@ -149,13 +199,15 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
       ? `Visit 24/7 Rides Mansfield, Ohio online: ${targetUrl}`
       : tab === 'firebase'
         ? `Open the 24/7 Rides Firebase Web Portal: ${targetUrl}`
-        : tab === 'rider'
-          ? platform === 'auto'
-            ? `Get 24/7 Rides in Mansfield, Ohio! Opens Apple iOS / Android app download on phones, or the 24/7 Rides website on a computer: ${targetUrl}`
-            : `Ride local in Mansfield, Ohio with 24/7 Rides! Download & sign up (${platform === 'apple' ? 'Apple iOS' : 'Android'}): ${targetUrl}`
-          : platform === 'auto'
-            ? `Drive with 24/7 Rides in Mansfield, Ohio! Smart app & website link: ${targetUrl}`
-            : `Drive with 24/7 Rides in Mansfield, Ohio! Open Driver App (${platform === 'apple' ? 'Apple iOS / CarPlay' : 'Android'}): ${targetUrl}`;
+        : tab === 'admin'
+          ? `Open the 24/7 Rides Admin App: ${targetUrl}`
+          : tab === 'rider'
+            ? platform === 'auto'
+              ? `Get 24/7 Rides in Mansfield, Ohio! Opens Apple iOS / Android app download on phones, or the 24/7 Rides website on a computer: ${targetUrl}`
+              : `Ride local in Mansfield, Ohio with 24/7 Rides! Download & sign up (${platform === 'apple' ? 'Apple iOS' : 'Android'}): ${targetUrl}`
+            : platform === 'auto'
+              ? `Drive with 24/7 Rides in Mansfield, Ohio! Smart app & website link: ${targetUrl}`
+              : `Drive with 24/7 Rides in Mansfield, Ohio! Open Driver App (${platform === 'apple' ? 'Apple iOS' : 'Android'}): ${targetUrl}`;
 
   const handleCopy = async () => {
     try {
@@ -177,9 +229,11 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
         ? '24/7 Rides — Firebase Web Portal'
         : tab === 'website'
           ? '24/7 Rides — Mansfield, Ohio Website'
-          : tab === 'driver'
-            ? '24/7 Rides — Driver App'
-            : '24/7 Rides — Rider App Download';
+          : tab === 'admin'
+            ? '24/7 Rides — Admin App'
+            : tab === 'driver'
+              ? '24/7 Rides — Driver App'
+              : '24/7 Rides — Rider App Download';
 
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       try {
@@ -203,11 +257,32 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
     const link = document.createElement('a');
     link.href = qrDataUrl;
     const suffix =
-      tab === 'rider' || tab === 'driver' ? `${tab}-${platform}` : tab;
+      tab === 'rider' || tab === 'driver' || tab === 'admin' ? `${tab}-${platform}` : tab;
     link.download = `247-rides-${suffix}-qr.png`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const handleDownloadSpecificQr = async (url: string, filename: string) => {
+    try {
+      const dataUrl = await QRCode.toDataURL(url, {
+        width: 600,
+        margin: 2,
+        errorCorrectionLevel: 'H',
+        color: { dark: '#0f172a', light: '#ffffff' },
+      });
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setShareFeedback(`Downloaded ${filename}`);
+      setTimeout(() => setShareFeedback(null), 2200);
+    } catch {
+      setShareFeedback('Could not generate QR PNG download.');
+    }
   };
 
   const handleSaveLinks = async () => {
@@ -258,10 +333,14 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
             />
             <div>
               <h2 className="text-base sm:text-lg font-bold text-slate-900 leading-tight">
-                24/7 Rides — Smart QR &amp; App Share
+                {mobileAppOnly
+                  ? '24/7 Rides — Rider & Driver Phone App'
+                  : '24/7 Rides — Website & App QR Codes'}
               </h2>
               <p className="text-[11px] text-slate-600">
-                Auto-detects iOS, Android, or Computer OS on scan
+                {mobileAppOnly
+                  ? 'iOS & Android downloadable app · Riders & Drivers'
+                  : `Regenerated for ${effectiveWebsiteBase} · Website, Rider, Driver & Admin Apps`}
               </p>
             </div>
           </div>
@@ -275,15 +354,24 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
           </button>
         </div>
 
-        {/* 4-Tab QR Switcher: Rider App | Website | Firebase Web | Driver App */}
-        <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1">
-          {(
-            [
-              { id: 'rider', label: 'Rider QR', icon: Smartphone },
-              { id: 'website', label: 'Website QR', icon: Globe },
-              { id: 'firebase', label: 'Firebase Web', icon: Flame },
-              { id: 'driver', label: 'Driver App', icon: Smartphone },
-            ] as const
+        {/* QR Switcher: Website, Rider App, Driver App, Admin App (+ Firebase Web) */}
+        <div
+          className={`mt-4 grid gap-1 rounded-xl bg-slate-100 p-1 ${
+            mobileAppOnly ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-5'
+          }`}
+        >
+          {(mobileAppOnly
+            ? ([
+                { id: 'rider', label: 'Rider App', icon: Smartphone },
+                { id: 'driver', label: 'Driver App', icon: Smartphone },
+              ] as const)
+            : ([
+                { id: 'website', label: 'Website', icon: Globe },
+                { id: 'rider', label: 'Rider App', icon: Smartphone },
+                { id: 'driver', label: 'Driver App', icon: Smartphone },
+                { id: 'admin', label: 'Admin App', icon: Shield },
+                { id: 'firebase', label: 'Firebase', icon: Flame },
+              ] as const)
           ).map((item) => {
             const Icon = item.icon;
             return (
@@ -292,7 +380,9 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
                 type="button"
                 onClick={() => {
                   setTab(item.id);
-                  if (item.id === 'rider') setPlatform('auto');
+                  if (item.id === 'rider' || item.id === 'driver' || item.id === 'admin') {
+                    setPlatform('auto');
+                  }
                 }}
                 className={`inline-flex items-center justify-center gap-1 rounded-lg py-2 px-2 text-xs font-bold transition-colors cursor-pointer ${
                   tab === item.id
@@ -307,8 +397,8 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
           })}
         </div>
 
-        {/* Smart Auto-Detect vs Apple iOS vs Android Switcher (for Rider / Driver app tabs) */}
-        {(tab === 'rider' || tab === 'driver') && (
+        {/* Smart Auto-Detect vs Apple iOS vs Android Switcher (for Rider / Driver / Admin app tabs) */}
+        {(tab === 'rider' || tab === 'driver' || tab === 'admin') && (
           <div className="mt-3 space-y-2.5">
             <div className="grid grid-cols-3 gap-1.5">
               <button
@@ -321,7 +411,7 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                <span>Smart OS</span>
+                <span>{tab === 'admin' ? 'All Devices' : 'Smart OS'}</span>
               </button>
               <button
                 type="button"
@@ -349,7 +439,7 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
               </button>
             </div>
 
-            {platform === 'auto' && (
+            {platform === 'auto' && tab !== 'admin' && (
               <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-slate-700 space-y-1.5">
                 <div className="font-bold text-blue-900">
                   Automatic OS Detection When Scanned:
@@ -358,24 +448,38 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
                   <Smartphone className="h-3.5 w-3.5 text-blue-700 shrink-0" />
                   <span>
                     <strong>iPhone / iPad (iOS)</strong> →{' '}
-                    {effectiveIosStoreUrl ? 'Apple App Store Download' : '24/7 Rides iOS App Download'}
+                    {tab === 'rider' && effectiveIosStoreUrl
+                      ? 'Apple App Store Download'
+                      : `24/7 Rides ${tab === 'driver' ? 'Driver' : 'Rider'} iOS App`}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Smartphone className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
                   <span>
                     <strong>Android Phone</strong> →{' '}
-                    {effectiveAndroidStoreUrl
+                    {tab === 'rider' && effectiveAndroidStoreUrl
                       ? 'Google Play Store Download'
-                      : '24/7 Rides Android App Download'}
+                      : `24/7 Rides ${tab === 'driver' ? 'Driver' : 'Rider'} Android App`}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Laptop className="h-3.5 w-3.5 text-slate-700 shrink-0" />
                   <span>
-                    <strong>Computer (Windows / Mac / Desktop)</strong> → 24/7 Rides Website
+                    <strong>Computer (Windows / Mac / Desktop)</strong> → 24/7 Rides Website (
+                    {tab === 'driver' ? 'Driver Portal' : 'Rider Portal'})
                   </span>
                 </div>
+              </div>
+            )}
+
+            {platform === 'auto' && tab === 'admin' && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 flex items-start gap-2">
+                <Shield className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+                <span>
+                  Opens the <strong>24/7 Rides Admin Portal</strong> directly on iPhone, Android, or
+                  Desktop (<code className="font-mono">{effectiveWebsiteBase}/?app=admin</code>).
+                  Authorized Admin phone &amp; password sign-in is still required.
+                </span>
               </div>
             )}
           </div>
@@ -489,13 +593,17 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
                 ? '24/7 Rides — Official Website QR'
                 : tab === 'firebase'
                   ? '24/7 Rides — Firebase Web Link QR'
-                  : tab === 'rider'
+                  : tab === 'admin'
                     ? platform === 'auto'
-                      ? '24/7 Rides — Smart OS Rider App & Website QR'
-                      : `24/7 Rides — Rider App (${platform === 'apple' ? 'Apple iOS' : 'Android'})`
-                    : platform === 'auto'
-                      ? '24/7 Rides — Smart OS Driver App QR'
-                      : `24/7 Rides — Driver App (${platform === 'apple' ? 'Apple iOS / CarPlay' : 'Android'})`}
+                      ? '24/7 Rides — Admin App QR'
+                      : `24/7 Rides — Admin App (${platform === 'apple' ? 'Apple iOS' : 'Android'})`
+                    : tab === 'rider'
+                      ? platform === 'auto'
+                        ? '24/7 Rides — Smart OS Rider App & Website QR'
+                        : `24/7 Rides — Rider App (${platform === 'apple' ? 'Apple iOS' : 'Android'})`
+                      : platform === 'auto'
+                        ? '24/7 Rides — Smart OS Driver App QR'
+                        : `24/7 Rides — Driver App (${platform === 'apple' ? 'Apple iOS' : 'Android'})`}
             </div>
             <a
               href={targetUrl}
@@ -555,6 +663,32 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
             Download QR PNG
           </button>
         </div>
+
+        {/* 1-Click Download All 4 Regenerated QR Codes for Live Link */}
+        {!mobileAppOnly && (
+          <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50/60 p-3">
+            <div className="text-xs font-bold text-slate-900">
+              All 4 Regenerated QR Codes ({effectiveWebsiteBase})
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-600">
+              Download print-ready high-resolution PNG QR codes for your website, Rider App, Driver
+              App, and Admin App.
+            </p>
+            <div className="mt-2.5 grid grid-cols-2 gap-2">
+              {allFourQrLinks.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void handleDownloadSpecificQr(item.url, item.filename)}
+                  className="flex items-center justify-center gap-1.5 rounded-lg border border-blue-200 bg-white px-2.5 py-2 text-[11px] font-bold text-slate-800 hover:bg-blue-50 hover:border-blue-400 transition-colors cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 text-blue-700 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Admin 1-Click Download of Apple App Store & Google Play Store Brand Icon Assets */}
         {isAdmin && (

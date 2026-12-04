@@ -5,6 +5,7 @@ import {
   Cloud,
   MessageSquare,
   QrCode,
+  RefreshCw,
   Shield,
   Smartphone,
   User,
@@ -16,7 +17,6 @@ import { RiderView } from './components/RiderView';
 import { RiderAuthGate, type RiderAuthSession } from './components/RiderAuthGate';
 import { DriverView } from './components/DriverView';
 import { DriverAuthGate, type DriverAuthSession } from './components/DriverAuthGate';
-import { CarPlayView } from './components/CarPlayView';
 import { AdminPortal } from './components/AdminPortal';
 import { AdminChatPanel } from './components/AdminChatPanel';
 import { AdminAuthGate, type AdminAuthSession } from './components/AdminAuthGate';
@@ -26,21 +26,30 @@ import {
   DriverIncomingFlashOverlay,
   RiderArrivalFlashOverlay,
 } from './components/FullScreenAlerts';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import {
+  MobileAppInstallBanner,
+  OfflineIndicator,
+  PWAInstallButton,
+} from './components/PWAInstallButton';
 import { FirebaseCloudModal } from './components/FirebaseCloudModal';
 import { useFirebase } from './contexts/FirebaseContext';
-import { getDefaultInCarSystem, type InCarDisplayMode } from './utils/driverSafety';
+import { launchFreeGoogleMapsDirections } from './utils/alarmAudio';
+import { usePhoneOrientation } from './hooks/usePhoneOrientation';
+import { useStayAwake } from './hooks/useStayAwake';
+import { useAppUpdate } from './hooks/useAppUpdate';
+import { AppUpdateBanner } from './components/AppUpdateBanner';
 
-type AppWorkspace = 'rider' | 'driver' | 'carplay' | 'admin';
+type AppWorkspace = 'rider' | 'driver' | 'admin';
 
 export default function App() {
-  // Detect deep link from QR code or car head unit (?app=driver, ?app=carplay, ?app=androidplay)
+  // Detect deep link from QR code (?app=driver, ?app=rider, ?app=admin)
   const initialWorkspace = useMemo<AppWorkspace>(() => {
     if (typeof window === 'undefined') return 'rider';
     const params = new URLSearchParams(window.location.search);
     const appParam = params.get('app');
-    if (appParam === 'driver') return 'driver';
-    if (appParam === 'carplay' || appParam === 'androidplay') return 'carplay';
+    if (appParam === 'driver' || appParam === 'carplay' || appParam === 'androidplay') {
+      return 'driver';
+    }
     if (appParam === 'admin') return 'admin';
     return 'rider';
   }, []);
@@ -54,43 +63,59 @@ export default function App() {
     return null;
   }, []);
 
-  const [inCarMode, setInCarMode] = useState<InCarDisplayMode>(() => {
-    if (typeof window === 'undefined') return 'phone_only';
-    const params = new URLSearchParams(window.location.search);
-    const appParam = params.get('app');
-    if (appParam === 'carplay') return 'apple_carplay';
-    if (appParam === 'androidplay') return 'android_play';
-    const saved = window.localStorage.getItem('247rides_incar_mode');
-    if (saved === 'apple_carplay' || saved === 'android_play' || saved === 'phone_only') {
-      return saved;
-    }
-    return 'phone_only';
-  });
-
-  const [autoLaunchCarScreen, setAutoLaunchCarScreen] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    const saved = window.localStorage.getItem('247rides_incar_autolaunch');
-    return saved === null ? true : saved === 'true';
-  });
-  const [carScreenAutoActivated, setCarScreenAutoActivated] = useState(false);
-  const manualExitedCarScreenRef = useRef(false);
-
   const [workspace, setWorkspace] = useState<AppWorkspace>(initialWorkspace);
+  const phone = usePhoneOrientation();
+  const isPhoneCompact = phone.isPhone && workspace !== 'admin';
+
+  // Keep browser URL (?app=rider / ?app=driver) and Home Screen shortcut title in sync
+  // so adding a shortcut icon in Chrome or Safari launches directly into Rider or Driver mode.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const appleTitle =
+      workspace === 'driver'
+        ? '24/7 Driver'
+        : workspace === 'rider'
+          ? '24/7 Rider'
+          : workspace === 'admin'
+            ? '24/7 Admin'
+            : '24/7 Rides';
+    const metaTitle = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-title"]');
+    if (metaTitle) {
+      metaTitle.content = appleTitle;
+    }
+    const appNameMeta = document.querySelector<HTMLMetaElement>('meta[name="application-name"]');
+    if (appNameMeta) {
+      appNameMeta.content = appleTitle;
+    }
+    document.title =
+      workspace === 'driver'
+        ? '24/7 Driver — 24/7 Rides'
+        : workspace === 'rider'
+          ? '24/7 Rider — 24/7 Rides'
+          : workspace === 'admin'
+            ? '24/7 Admin — 24/7 Rides'
+            : '24/7 Rides — Mansfield, Ohio';
+
+    if (workspace === 'rider' || workspace === 'driver' || workspace === 'admin') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('app') !== workspace) {
+        url.searchParams.set('app', workspace);
+        window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+      }
+    }
+  }, [workspace]);
+
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [supervisorChatOpen, setSupervisorChatOpen] = useState(false);
   const [adminChatJumpNonce, setAdminChatJumpNonce] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [restoringSession, setRestoringSession] = useState(true);
   // All session tokens are stored strictly in React memory (never localStorage/sessionStorage)
   const [riderAuth, setRiderAuth] = useState<RiderAuthSession | null>(null);
   const [riderGuestMode, setRiderGuestMode] = useState(false);
   const [driverAuth, setDriverAuth] = useState<DriverAuthSession | null>(null);
   const [adminAuth, setAdminAuth] = useState<AdminAuthSession | null>(null);
   const [jackNeedsModeSelection, setJackNeedsModeSelection] = useState(false);
-  const sandboxOpeningRef = useRef<{ rider: boolean; driver: boolean; admin: boolean }>({
-    rider: false,
-    driver: false,
-    admin: false,
-  });
   const [globalNotice, setGlobalNotice] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -114,13 +139,23 @@ export default function App() {
   activeAuthTokenRef.current =
     workspace === 'admin' && adminAuth && !adminAuth.mustChangePassword
       ? adminAuth.token
-      : (workspace === 'driver' || workspace === 'carplay') &&
+      : workspace === 'driver' &&
           driverAuth &&
           !driverAuth.mustChangePassword
         ? driverAuth.token
         : workspace === 'rider' && !riderGuestMode && riderAuth && !riderAuth.mustChangePassword
           ? riderAuth.token
           : null;
+
+  const [inMotionCancelAlert, setInMotionCancelAlert] = useState<{
+    rideId: string;
+    driverId: string;
+    riderName: string;
+    cancelFee: number;
+    timestamp: string;
+  } | null>(null);
+  const currentDriverIdRef = useRef<string | null>(null);
+  currentDriverIdRef.current = driverAuth?.driverId || null;
 
   const fetchState = useCallback(async () => {
     try {
@@ -129,6 +164,7 @@ export default function App() {
         headers.Authorization = `Bearer ${activeAuthTokenRef.current}`;
       }
       const res = await fetch(`/api/state?role=${encodeURIComponent(roleRef.current)}`, {
+        credentials: 'same-origin',
         headers,
       });
       if (!res.ok) return;
@@ -139,106 +175,277 @@ export default function App() {
     }
   }, []);
 
+  const restoreSessionFromServer = useCallback(async (maxAttempts = 3) => {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const res = await fetch('/api/auth/restore-session', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        if (!res.ok) return false;
+        const data = (await res.json()) as {
+          driver?: DriverAuthSession | null;
+          admin?: AdminAuthSession | null;
+        } | null;
+        if (data?.driver) {
+          setDriverAuth((prev) => prev ?? data.driver ?? null);
+        }
+        if (data?.admin) {
+          setAdminAuth((prev) => prev ?? data.admin ?? null);
+        }
+        return Boolean(data?.driver || data?.admin);
+      } catch {
+        // Phone may still be reconnecting cellular/Wi-Fi after wake — retry cleanly
+        if (attempt < maxAttempts - 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 800 * (attempt + 1)));
+        }
+      }
+    }
+    return false;
+  }, []);
+
+  // Silently restore any active Driver or Admin session from HttpOnly keep-alive cookie on reload/tab-wake
+  useEffect(() => {
+    let active = true;
+    restoreSessionFromServer(3).finally(() => {
+      if (active) setRestoringSession(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [restoreSessionFromServer]);
+
+  // If the phone wakes up or regains cellular/Wi-Fi while on Driver/Admin screen without in-memory auth, silently re-check cookie
+  useEffect(() => {
+    if (workspace === 'rider') return;
+    const needsRestore =
+      (workspace === 'driver' && !driverAuth) || (workspace === 'admin' && !adminAuth);
+    if (!needsRestore) return;
+    const tryHealOnWake = () => {
+      if (document.visibilityState === 'visible') {
+        void restoreSessionFromServer(2);
+      }
+    };
+    document.addEventListener('visibilitychange', tryHealOnWake);
+    window.addEventListener('online', tryHealOnWake);
+    window.addEventListener('pageshow', tryHealOnWake);
+    return () => {
+      document.removeEventListener('visibilitychange', tryHealOnWake);
+      window.removeEventListener('online', tryHealOnWake);
+      window.removeEventListener('pageshow', tryHealOnWake);
+    };
+  }, [workspace, driverAuth, adminAuth, restoreSessionFromServer]);
+
+  // Keep Driver App & Admin App awake (never dim/sleep/go idle while signed in and online)
+  const keepDriverOrAdminAwake = Boolean(
+    (driverAuth && !driverAuth.mustChangePassword) ||
+      (adminAuth && !adminAuth.mustChangePassword)
+  );
+  useStayAwake(keepDriverOrAdminAwake);
+
+  const activeDriverAdminTokens = useMemo(() => {
+    const tokens: string[] = [];
+    if (driverAuth?.token && !driverAuth.mustChangePassword) {
+      tokens.push(driverAuth.token);
+    }
+    if (adminAuth?.token && !adminAuth.mustChangePassword) {
+      tokens.push(adminAuth.token);
+    }
+    return tokens;
+  }, [driverAuth, adminAuth]);
+
+  const {
+    updateAvailable,
+    bannerSnoozed,
+    isApplyingUpdate,
+    reportServerVersion,
+    snoozeBanner,
+    reopenBanner,
+    applyUpdateSafely,
+  } = useAppUpdate(keepDriverOrAdminAwake);
+
+  const reportServerVersionRef = useRef(reportServerVersion);
+  reportServerVersionRef.current = reportServerVersion;
+
+  const sendKeepAliveRef = useRef<() => Promise<void>>(async () => {});
+
+  // Active keep-alive heartbeat (every 25s + dedicated 10-minute active phone check-in & wake recovery)
+  // so signed-in Drivers and Admins NEVER time out or get logged out while on duty.
+  useEffect(() => {
+    if (activeDriverAdminTokens.length === 0) return;
+
+    const sendKeepAlive = async () => {
+      await Promise.all(
+        activeDriverAdminTokens.map(async (tok) => {
+          try {
+            const res = await fetch('/api/auth/keep-alive', {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: {
+                Authorization: `Bearer ${tok}`,
+              },
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { appVersion?: string };
+              if (data?.appVersion) {
+                reportServerVersionRef.current(data.appVersion);
+              }
+            } else if (res.status === 401) {
+              // Attempt silent cookie-backed session healing before ever letting a session lapse
+              await restoreSessionFromServer(1);
+            }
+          } catch {
+            // Transient network blip — never log user out on temporary offline drop
+          }
+        })
+      );
+    };
+    sendKeepAliveRef.current = sendKeepAlive;
+
+    const handleWakeOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void sendKeepAlive();
+        void fetchState();
+      }
+    };
+
+    void sendKeepAlive();
+    const heartbeatTimer = window.setInterval(() => {
+      void sendKeepAlive();
+    }, 25_000);
+
+    // Explicit 10-minute active Driver/Admin phone ping (keeps session cookie, server & mobile state warm)
+    const tenMinuteActivePingTimer = window.setInterval(() => {
+      void sendKeepAlive();
+      void fetchState();
+    }, 10 * 60 * 1000);
+
+    document.addEventListener('visibilitychange', handleWakeOrFocus);
+    window.addEventListener('focus', handleWakeOrFocus);
+    window.addEventListener('pageshow', handleWakeOrFocus);
+    window.addEventListener('online', handleWakeOrFocus);
+
+    return () => {
+      window.clearInterval(heartbeatTimer);
+      window.clearInterval(tenMinuteActivePingTimer);
+      document.removeEventListener('visibilitychange', handleWakeOrFocus);
+      window.removeEventListener('focus', handleWakeOrFocus);
+      window.removeEventListener('pageshow', handleWakeOrFocus);
+      window.removeEventListener('online', handleWakeOrFocus);
+    };
+  }, [activeDriverAdminTokens, fetchState, restoreSessionFromServer]);
+
   // Refetch whenever role or authenticated session changes
   useEffect(() => {
     fetchState();
   }, [fetchState, roleForFetch, riderAuth, driverAuth, adminAuth]);
 
-  const openSandboxSession = useCallback(
-    async (role: 'rider' | 'driver' | 'admin', userId?: string) => {
-      if (sandboxOpeningRef.current[role]) return;
-      sandboxOpeningRef.current[role] = true;
-      try {
-        const res = await fetch('/api/auth/open-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ role, userId }),
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (role === 'rider') {
-          setRiderGuestMode(false);
-          setRiderAuth({
-            token: data.token,
-            riderId: data.riderId,
-            riderName: data.riderName,
-            mustChangePassword: false,
-          });
-        } else if (role === 'driver') {
-          setDriverAuth({
-            token: data.token,
-            driverId: data.driverId,
-            driverName: data.driverName,
-            mustChangePassword: false,
-          });
-        } else if (role === 'admin') {
-          setAdminAuth({
-            token: data.token,
-            adminId: data.adminId,
-            adminName: data.adminName,
-            role: data.role,
-            mustChangePassword: false,
-            requiresModeSelection: Boolean(data.requiresModeSelection),
-          });
-          setJackNeedsModeSelection(Boolean(data.requiresModeSelection && data.adminId === 'admin-2'));
-        }
-      } finally {
-        sandboxOpeningRef.current[role] = false;
-      }
-    },
-    []
-  );
+  // Live Mode authentication is permanently enforced across Rider, Driver, and Admin portals (Sandbox Mode deactivated).
 
-  // Temporary Sandbox Mode ONLY: bypass all sign-in protocols automatically (full sign-in protocols stay active when Live!)
-  const isSandboxMode = Boolean(state?.sandboxMode);
-  const prevSandboxModeRef = useRef<boolean | null>(null);
-
-  useEffect(() => {
-    if (prevSandboxModeRef.current === true && !isSandboxMode) {
-      setRiderAuth(null);
-      setRiderGuestMode(false);
-      setDriverAuth(null);
-    }
-    if (state) {
-      prevSandboxModeRef.current = isSandboxMode;
-    }
-  }, [state, isSandboxMode]);
-
-  useEffect(() => {
-    if (!isSandboxMode) return;
-    if (workspace === 'rider' && !riderAuth && !riderGuestMode) {
-      void openSandboxSession('rider');
-    } else if ((workspace === 'driver' || workspace === 'carplay') && !driverAuth) {
-      void openSandboxSession('driver');
-    } else if (workspace === 'admin' && !adminAuth) {
-      void openSandboxSession('admin');
-    }
-  }, [isSandboxMode, workspace, riderAuth, riderGuestMode, driverAuth, adminAuth, openSandboxSession]);
-
-  // Real-time WebSocket subscription with auto-reconnect
+  // Real-time WebSocket subscription with 25s ping/pong keep-alive & instant wake reconnect
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
     let disposed = false;
 
     const connect = () => {
       if (disposed) return;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      ws.onmessage = () => {
+      ws.onopen = () => {
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              // Ignore closing socket
+            }
+          }
+        }, 25_000);
+      };
+      ws.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data || '{}')) as {
+            type?: string;
+            appVersion?: string;
+            rideId?: string;
+            driverId?: string;
+            riderName?: string;
+            cancelFee?: number;
+            timestamp?: string;
+          };
+          if (parsed.appVersion) {
+            reportServerVersionRef.current(parsed.appVersion);
+          }
+          if (
+            parsed.type === 'ride:cancelled_in_motion' &&
+            parsed.rideId &&
+            parsed.driverId &&
+            currentDriverIdRef.current &&
+            parsed.driverId === currentDriverIdRef.current
+          ) {
+            setInMotionCancelAlert({
+              rideId: parsed.rideId,
+              driverId: parsed.driverId,
+              riderName: parsed.riderName || 'Rider',
+              cancelFee: Number(parsed.cancelFee || 0),
+              timestamp: parsed.timestamp || new Date().toISOString(),
+            });
+          }
+          if (parsed.type === 'driver:keepalive_ping') {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'ping' }));
+              } catch {
+                // Ignore closing socket
+              }
+            }
+            void sendKeepAliveRef.current();
+            return;
+          }
+          if (parsed.type === 'pong' || parsed.type === 'app:update_available') {
+            return;
+          }
+        } catch {
+          // Non-JSON payload triggers normal refresh
+        }
         fetchState();
       };
       ws.onclose = () => {
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
         if (!disposed) {
           reconnectTimer = window.setTimeout(connect, 2500);
         }
       };
     };
 
+    const handleResumeConnection = () => {
+      if (disposed) return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        connect();
+      }
+    };
+
     connect();
+    document.addEventListener('visibilitychange', handleResumeConnection);
+    window.addEventListener('online', handleResumeConnection);
+
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', handleResumeConnection);
+      window.removeEventListener('online', handleResumeConnection);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (pingTimer) window.clearInterval(pingTimer);
       if (ws) ws.close();
     };
   }, [fetchState]);
@@ -283,10 +490,10 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [hasPendingScheduledRides]);
 
-  // Determine if current authenticated Driver (in Driver or CarPlay workspace) should receive full-screen flashing incoming ride alert
+  // Determine if current authenticated Driver should receive full-screen flashing incoming ride alert
   const incomingRideForDriver = useMemo(() => {
     if (!state || !currentDriver || !driverAuth || driverAuth.mustChangePassword) return null;
-    if (workspace !== 'driver' && workspace !== 'carplay') return null;
+    if (workspace !== 'driver') return null;
     if (!currentDriver.isApproved) return null;
     if (currentDriver.status !== 'available' && currentDriver.status !== 'on_ride') return null;
     if (currentDriver.activeRideId && currentDriver.queuedRideId) return null;
@@ -345,7 +552,7 @@ export default function App() {
     );
   }, [state, currentRider, riderGuestMode, workspace]);
 
-  // Driver active & queued rides for CarPlay
+  // Driver active ride (used for Supervisor Chat ride reference)
   const driverActiveRide = useMemo(() => {
     if (!state || !currentDriver) return null;
     return (
@@ -357,15 +564,6 @@ export default function App() {
     );
   }, [state, currentDriver]);
 
-  const driverQueuedRide = useMemo(() => {
-    if (!state || !currentDriver) return null;
-    return (
-      state.rides.find(
-        (r) => r.driverId === currentDriver.userId && r.status === 'queued'
-      ) || null
-    );
-  }, [state, currentDriver]);
-
   const postJson = async (url: string, body?: object, includeDriverAuth = false) => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (includeDriverAuth && driverAuth?.token) {
@@ -373,6 +571,7 @@ export default function App() {
     }
     await fetch(url, {
       method: 'POST',
+      credentials: 'same-origin',
       headers,
       body: JSON.stringify(body || {}),
     });
@@ -384,6 +583,7 @@ export default function App() {
       try {
         await fetch('/api/auth/rider-logout', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { Authorization: `Bearer ${riderAuth.token}` },
         });
       } catch {
@@ -400,6 +600,7 @@ export default function App() {
       try {
         const res = await fetch('/api/auth/driver-logout', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { Authorization: `Bearer ${driverAuth.token}` },
         });
         const data = await res.json();
@@ -429,6 +630,7 @@ export default function App() {
       try {
         await fetch('/api/auth/admin-logout', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { Authorization: `Bearer ${adminAuth.token}` },
         });
       } catch {
@@ -440,61 +642,13 @@ export default function App() {
     await fetchState();
   };
 
-  const handleSelectInCarMode = (mode: InCarDisplayMode, launchImmediately = false) => {
-    setInCarMode(mode);
-    try {
-      window.localStorage.setItem('247rides_incar_mode', mode);
-    } catch {
-      // Ignore storage restrictions
-    }
-    if (mode !== 'phone_only' && (launchImmediately || autoLaunchCarScreen)) {
-      manualExitedCarScreenRef.current = false;
-      setCarScreenAutoActivated(true);
-      setWorkspace('carplay');
-    } else if (mode === 'phone_only' && workspace === 'carplay') {
-      manualExitedCarScreenRef.current = true;
-      setWorkspace('driver');
-    }
-  };
-
-  const handleToggleAutoLaunchCarScreen = (enabled: boolean) => {
-    setAutoLaunchCarScreen(enabled);
-    try {
-      window.localStorage.setItem('247rides_incar_autolaunch', String(enabled));
-    } catch {
-      // Ignore storage restrictions
-    }
-  };
-
-  // Automatically place 24/7 Rides onto CarPlay / Android Play Car Screen when activated & authenticated
-  useEffect(() => {
-    if (
-      workspace === 'driver' &&
-      driverAuth &&
-      !driverAuth.mustChangePassword &&
-      currentDriver &&
-      autoLaunchCarScreen &&
-      (inCarMode === 'apple_carplay' || inCarMode === 'android_play') &&
-      !manualExitedCarScreenRef.current
-    ) {
-      setCarScreenAutoActivated(true);
-      setWorkspace('carplay');
-    }
-  }, [workspace, driverAuth, currentDriver, autoLaunchCarScreen, inCarMode]);
-
-  const activeInCarSystem: 'apple_carplay' | 'android_play' =
-    inCarMode === 'android_play'
-      ? 'android_play'
-      : inCarMode === 'apple_carplay'
-        ? 'apple_carplay'
-        : getDefaultInCarSystem();
-
   // Main Admin Jack (admin-2) keeps his Admin/Supervisor Chat session active simultaneously with Driver!
   // All other Admins have their Admin session signed out automatically (one active account at a time).
   const handleAdminOpenDriverConsole = async () => {
     if (!currentAdmin || !adminAuth) return;
     const res = await fetch('/api/admin/driver-session', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${adminAuth.token}`,
@@ -523,55 +677,57 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* TOP BAR CONTRACT: 3 clean single-line zones separated by gap-8 */}
+    <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900">
+      {/* TOP BAR CONTRACT: 3 clean single-line zones */}
       <header className="sticky top-0 z-40 border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 py-3">
+        <div
+          className={`mx-auto flex max-w-7xl items-center justify-between ${
+            isPhoneCompact
+              ? phone.isLandscape
+                ? 'gap-3 px-3 py-1.5'
+                : 'gap-3 px-3 py-2'
+              : 'gap-8 px-4 sm:px-6 py-3'
+          }`}
+        >
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setWorkspace('rider')}
-            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-2 text-left whitespace-nowrap shrink-0 cursor-pointer"
           >
             <img
               src="/pwa-192x192.png"
               alt="24/7 Rides — The RideShare that cares"
-              className="h-10 w-10 rounded-xl object-contain border border-slate-200 bg-white p-0.5 shadow-2xs"
+              className={`${
+                isPhoneCompact ? 'h-8 w-8 rounded-lg' : 'h-10 w-10 rounded-xl'
+              } object-contain border border-slate-200 bg-white p-0.5 shadow-2xs`}
             />
-            <span className="font-display text-lg font-extrabold tracking-tight text-blue-800 whitespace-nowrap shrink-0">
+            <span
+              className={`font-display ${
+                isPhoneCompact ? 'text-base' : 'text-lg'
+              } font-extrabold tracking-tight text-blue-800 whitespace-nowrap shrink-0`}
+            >
               24/7 Rides
             </span>
           </button>
 
-          {/* Zone 2: 4 Concise Single-Line Workspace Navigation Links */}
-          <nav className="flex items-center gap-5 sm:gap-7 text-sm font-semibold text-slate-600 overflow-x-auto">
+          {/* Zone 2: Concise Single-Line Workspace Navigation Links */}
+          <nav
+            className={`flex items-center ${
+              isPhoneCompact ? 'gap-3.5 text-xs sm:text-sm' : 'gap-5 sm:gap-7 text-sm'
+            } font-semibold text-slate-600 overflow-x-auto`}
+          >
             {(
               [
                 { id: 'rider', label: 'Rider App' },
                 { id: 'driver', label: 'Driver App' },
-                { id: 'carplay', label: 'CarPlay / Android Play' },
-                { id: 'admin', label: 'Admin Portal' },
+                { id: 'admin', label: 'Admin App' },
               ] as const
             ).map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  if (item.id === 'carplay') {
-                    manualExitedCarScreenRef.current = false;
-                    if (inCarMode === 'phone_only') {
-                      const defaultSys = getDefaultInCarSystem();
-                      setInCarMode(defaultSys);
-                      try {
-                        window.localStorage.setItem('247rides_incar_mode', defaultSys);
-                      } catch {
-                        // Ignore
-                      }
-                    }
-                    setCarScreenAutoActivated(true);
-                  }
-                  setWorkspace(item.id);
-                }}
+                onClick={() => setWorkspace(item.id)}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
                   workspace === item.id
                     ? 'border-blue-700 text-blue-800 font-bold'
@@ -583,12 +739,13 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: 1 Primary Action (PWA Install / App Store Smart OS QR) */}
+          {/* Zone 3: 1 Primary Action (Home Screen Shortcut Icon for Chrome & Safari) */}
           <div className="shrink-0">
             <PWAInstallButton
+              workspace={workspace}
               autoPromptPlatform={autoInstallPlatform}
               onOpenQRModal={() => {
-                setQrDefaultTab(workspace === 'rider' ? 'rider' : 'website');
+                setQrDefaultTab(workspace === 'driver' ? 'driver' : 'rider');
                 setQrOpen(true);
               }}
             />
@@ -599,7 +756,11 @@ export default function App() {
       {/* Role Status Bar + Upper-Left Supervisor Message Button */}
       {state && (
         <div className="border-b border-slate-200 bg-slate-100/80">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-2 text-xs">
+          <div
+            className={`mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5 text-xs ${
+              isPhoneCompact ? 'px-3 py-1.5' : 'px-4 sm:px-6 py-2'
+            }`}
+          >
             <div className="flex flex-wrap items-center gap-2.5 text-slate-600 font-medium">
               {/* Upper-Left Supervisor Message Button */}
               {(() => {
@@ -650,7 +811,7 @@ export default function App() {
                 </div>
               )}
 
-              {(workspace === 'driver' || workspace === 'carplay') && (
+              {workspace === 'driver' && (
                 <div className="flex items-center gap-1.5">
                   <Car className="h-3.5 w-3.5 text-blue-700" />
                   {currentDriver && driverAuth && !driverAuth.mustChangePassword ? (
@@ -663,6 +824,17 @@ export default function App() {
                 </div>
               )}
 
+              {isPhoneCompact &&
+                ((workspace === 'driver' && (!currentDriver || !driverAuth || driverAuth.mustChangePassword)) ||
+                  (workspace === 'rider' && (!currentRider && !riderGuestMode))) && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-900">
+                    <Smartphone className="h-3 w-3 text-blue-700 shrink-0" />
+                    <span>
+                      {phone.platformLabel} · {phone.isLandscape ? 'Landscape' : 'Portrait'}
+                    </span>
+                  </span>
+                )}
+
               {workspace === 'admin' && (
                 <div className="flex items-center gap-2">
                   <Shield className="h-3.5 w-3.5 text-blue-700" />
@@ -671,68 +843,7 @@ export default function App() {
                       {currentAdmin.name} ({currentAdmin.adminTitle || 'Supervisor'})
                     </span>
                   ) : (
-                    <span>{isSandboxMode ? 'Opening Sandbox Admin...' : 'Admin Login Required'}</span>
-                  )}
-                </div>
-              )}
-
-              {/* Temporary Sandbox Account Switcher (Visible ONLY while Sandbox Mode is active; removed when Live) */}
-              {isSandboxMode && (
-                <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200">
-                  <span className="font-extrabold uppercase tracking-wider text-[10px] text-amber-800">
-                    Sandbox:
-                  </span>
-                  {workspace === 'admin' && (
-                    <select
-                      aria-label="Sandbox Admin Switcher"
-                      value={adminAuth?.adminId || ''}
-                      onChange={(e) => {
-                        if (e.target.value) void openSandboxSession('admin', e.target.value);
-                      }}
-                      className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-800 cursor-pointer"
-                    >
-                      {state.users
-                        .filter((u) => u.role === 'admin' || u.role === 'co_admin')
-                        .map((adm) => (
-                          <option key={adm.id} value={adm.id}>
-                            {adm.name} ({adm.id === 'admin-2' ? 'Main Admin' : 'Admin'} · {adm.phone})
-                          </option>
-                        ))}
-                    </select>
-                  )}
-                  {(workspace === 'driver' || workspace === 'carplay') && (
-                    <select
-                      aria-label="Sandbox Driver Switcher"
-                      value={driverAuth?.driverId || ''}
-                      onChange={(e) => {
-                        if (e.target.value) void openSandboxSession('driver', e.target.value);
-                      }}
-                      className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-800 cursor-pointer"
-                    >
-                      {state.drivers
-                        .filter((d) => !d.blockedFromAllApps && d.employmentStatus !== 'terminated')
-                        .map((d) => (
-                          <option key={d.userId} value={d.userId}>
-                            {d.name}
-                          </option>
-                        ))}
-                    </select>
-                  )}
-                  {workspace === 'rider' && (
-                    <select
-                      aria-label="Sandbox Rider Switcher"
-                      value={riderAuth?.riderId || ''}
-                      onChange={(e) => {
-                        if (e.target.value) void openSandboxSession('rider', e.target.value);
-                      }}
-                      className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-800 cursor-pointer"
-                    >
-                      {riders.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                        </option>
-                      ))}
-                    </select>
+                    <span>Admin Login Required</span>
                   )}
                 </div>
               )}
@@ -762,6 +873,18 @@ export default function App() {
                       <span>Chat Active · Open Admin Chat</span>
                     </>
                   )}
+                </button>
+              )}
+
+              {/* Compact non-intrusive Update Ready trigger if Driver/Admin snoozed the banner */}
+              {updateAvailable && bannerSnoozed && keepDriverOrAdminAwake && (
+                <button
+                  type="button"
+                  onClick={reopenBanner}
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-blue-100 px-2.5 py-1 text-[11px] font-extrabold text-blue-900 hover:bg-blue-200 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3 shrink-0" />
+                  <span>Update Ready — Refresh When Safe</span>
                 </button>
               )}
             </div>
@@ -800,7 +923,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-blue-800 hover:underline cursor-pointer"
                   >
                     <QrCode className="h-3.5 w-3.5 text-blue-700" />
-                    <span>Website &amp; Firebase QR</span>
+                    <span>Website &amp; App QRs</span>
                   </button>
                   <span aria-hidden="true">·</span>
                   <button
@@ -820,6 +943,28 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Non-Disruptive Safe Update Notification Banner for Signed-In Drivers & Admins */}
+      {updateAvailable && !bannerSnoozed && keepDriverOrAdminAwake && (
+        <AppUpdateBanner
+          roleLabel={
+            driverAuth && !driverAuth.mustChangePassword && adminAuth && !adminAuth.mustChangePassword
+              ? 'Driver & Admin'
+              : adminAuth && !adminAuth.mustChangePassword
+                ? 'Admin'
+                : 'Driver'
+          }
+          isOnActiveTrip={Boolean(driverActiveRide || incomingRideForDriver)}
+          isApplyingUpdate={isApplyingUpdate}
+          onRefreshNow={() => {
+            void applyUpdateSafely({
+              activeTokens: activeDriverAdminTokens,
+              workspace,
+            });
+          }}
+          onRemindLater={snoozeBanner}
+        />
       )}
 
       {/* Global Auto-Pay / Session Notice Banner */}
@@ -849,7 +994,24 @@ export default function App() {
       )}
 
       {/* MAIN CONTENT VIEWPORT */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 py-6">
+      <main
+        className={`mx-auto w-full max-w-7xl flex-1 ${
+          isPhoneCompact
+            ? phone.isLandscape
+              ? 'px-3 py-2.5'
+              : 'px-2.5 py-3'
+            : 'px-4 sm:px-6 py-6'
+        }`}
+      >
+        {workspace !== 'admin' && !(phone.isPhone && phone.isLandscape) && (
+          <MobileAppInstallBanner
+            workspace={workspace}
+            onOpenQRModal={() => {
+              setQrDefaultTab(workspace === 'driver' ? 'driver' : 'rider');
+              setQrOpen(true);
+            }}
+          />
+        )}
         {loading || !state ? (
           <div className="space-y-4">
             <div className="h-24 animate-pulse rounded-2xl bg-slate-200" />
@@ -860,30 +1022,26 @@ export default function App() {
           </div>
         ) : workspace === 'rider' ? (
           (!currentRider && !riderGuestMode) || riderAuth?.mustChangePassword ? (
-            isSandboxMode ? (
-              <div className="h-48 animate-pulse rounded-2xl bg-slate-200" />
-            ) : (
-              <RiderAuthGate
-                auth={riderAuth}
-                employees={state.employees}
-                onAuthenticated={(session) => {
-                  setRiderGuestMode(false);
-                  setRiderAuth(session);
-                }}
-                onPasswordChanged={() => {
-                  setRiderAuth((prev) => (prev ? { ...prev, mustChangePassword: false } : null));
-                }}
-                onContinueOneTimeAfterReset={() => {
-                  setRiderAuth((prev) => (prev ? { ...prev, mustChangePassword: false } : null));
-                }}
-                onSignOut={handleRiderSignOut}
-                onContinueAsGuest={() => {
-                  setRiderAuth(null);
-                  setRiderGuestMode(true);
-                }}
-                onRefreshState={fetchState}
-              />
-            )
+            <RiderAuthGate
+              auth={riderAuth}
+              employees={state.employees}
+              onAuthenticated={(session) => {
+                setRiderGuestMode(false);
+                setRiderAuth(session);
+              }}
+              onPasswordChanged={() => {
+                setRiderAuth((prev) => (prev ? { ...prev, mustChangePassword: false } : null));
+              }}
+              onContinueOneTimeAfterReset={() => {
+                setRiderAuth((prev) => (prev ? { ...prev, mustChangePassword: false } : null));
+              }}
+              onSignOut={handleRiderSignOut}
+              onContinueAsGuest={() => {
+                setRiderAuth(null);
+                setRiderGuestMode(true);
+              }}
+              onRefreshState={fetchState}
+            />
           ) : (
             <RiderView
               state={state}
@@ -899,10 +1057,12 @@ export default function App() {
               }}
             />
           )
-        ) : workspace === 'driver' || workspace === 'carplay' ? (
+        ) : workspace === 'driver' ? (
           !driverAuth || driverAuth.mustChangePassword || !currentDriver ? (
-            isSandboxMode ? (
-              <div className="h-48 animate-pulse rounded-2xl bg-slate-200" />
+            restoringSession ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm font-bold text-slate-600 shadow-xs">
+                Restoring active Driver session...
+              </div>
             ) : (
               <DriverAuthGate
                 auth={driverAuth}
@@ -917,95 +1077,31 @@ export default function App() {
                 onRefreshState={fetchState}
               />
             )
-          ) : workspace === 'driver' ? (
+          ) : (
             <DriverView
               state={state}
               driver={currentDriver}
               authToken={driverAuth.token}
-              inCarMode={inCarMode}
-              autoLaunchCarScreen={autoLaunchCarScreen}
-              onSelectInCarMode={handleSelectInCarMode}
-              onToggleAutoLaunchCarScreen={handleToggleAutoLaunchCarScreen}
+              inMotionCancelAlert={
+                inMotionCancelAlert && inMotionCancelAlert.driverId === currentDriver.userId
+                  ? inMotionCancelAlert
+                  : null
+              }
+              onDismissInMotionCancel={() => setInMotionCancelAlert(null)}
               onSignOut={handleDriverSignOut}
               onRefresh={fetchState}
-              onEnterCarPlay={() => {
-                manualExitedCarScreenRef.current = false;
-                if (inCarMode === 'phone_only') {
-                  handleSelectInCarMode(getDefaultInCarSystem(), true);
-                } else {
-                  setCarScreenAutoActivated(true);
-                  setWorkspace('carplay');
-                }
-              }}
               onOpenQR={() => {
                 setQrDefaultTab('driver');
                 setQrOpen(true);
               }}
             />
-          ) : (
-            <CarPlayView
-              driver={currentDriver}
-              authToken={driverAuth.token}
-              businessDate={state.businessDate}
-              onRefresh={fetchState}
-              inCarSystem={activeInCarSystem}
-              autoActivated={carScreenAutoActivated}
-              incomingRide={incomingRideForDriver}
-              activeRide={driverActiveRide}
-              queuedRide={driverQueuedRide}
-              onChangeInCarSystem={(sys) => handleSelectInCarMode(sys, false)}
-              onSwitchToPhoneOnly={() => handleSelectInCarMode('phone_only', false)}
-              onExitCarPlay={() => {
-                manualExitedCarScreenRef.current = true;
-                setWorkspace('driver');
-              }}
-              onStatusAction={(action) =>
-                postJson(`/api/drivers/${currentDriver.userId}/status`, { action }, true)
-              }
-              onAcceptRide={(rideId) =>
-                postJson(`/api/rides/${rideId}/accept`, { driverId: currentDriver.userId }, true)
-              }
-              onDeclineRide={(rideId) =>
-                postJson(`/api/rides/${rideId}/decline`, { driverId: currentDriver.userId }, true)
-              }
-              onArrived={(rideId) => postJson(`/api/rides/${rideId}/arrived`, {}, true)}
-              onCashPaid={(rideId) => postJson(`/api/rides/${rideId}/cash-paid`, {}, true)}
-              onStartRide={(rideId) => postJson(`/api/rides/${rideId}/start`, {}, true)}
-              onStopArrived={(rideId) => postJson(`/api/rides/${rideId}/stop-arrived`, {}, true)}
-              onStopProceed={(rideId) => postJson(`/api/rides/${rideId}/stop-proceed`, {}, true)}
-              onCompleteRide={(rideId) => postJson(`/api/rides/${rideId}/complete`, {}, true)}
-              onCancelDriver={(rideId, reason, opts) =>
-                postJson(
-                  `/api/rides/${rideId}/cancel-driver`,
-                  {
-                    reason,
-                    childrenWithoutSeat: opts?.childrenWithoutSeat,
-                    attemptedEntryWithoutSeat: opts?.attemptedEntryWithoutSeat,
-                  },
-                  true
-                )
-              }
-              onFlagBanned={(rideId) => postJson(`/api/rides/${rideId}/flag-banned`, {}, true)}
-              onQuickAdminPing={() =>
-                postJson(
-                  '/api/chat',
-                  {
-                    threadKey: currentDriver.userId,
-                    senderId: currentDriver.userId,
-                    senderName: currentDriver.name,
-                    senderRole: 'driver',
-                    rideId: driverActiveRide?.id || null,
-                    message: `${activeInCarSystem === 'android_play' ? 'Android Play' : 'CarPlay'} Quick Ping: Please contact me regarding my current dispatch.`,
-                  },
-                  true
-                )
-              }
-            />
           )
         ) : workspace === 'admin' ? (
           !adminAuth || adminAuth.mustChangePassword || !currentAdmin ? (
-            isSandboxMode ? (
-              <div className="h-48 animate-pulse rounded-2xl bg-slate-200" />
+            restoringSession ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm font-bold text-slate-600 shadow-xs">
+                Restoring active Admin session...
+              </div>
             ) : (
               <AdminAuthGate
                 auth={adminAuth}
@@ -1041,7 +1137,7 @@ export default function App() {
                       ? 'Supervisor Chat is now ON (Driver Mode OFF).'
                       : driverSelected
                         ? 'Driver Mode is now active (Supervisor Chat OFF).'
-                        : 'Entered Admin Portal with both Supervisor Chat and Driver Mode OFF.';
+                        : 'Entered Admin App with both Supervisor Chat and Driver Mode OFF.';
                 setGlobalNotice({ type: 'success', message: summary });
                 void fetchState();
               }}
@@ -1072,31 +1168,24 @@ export default function App() {
               messages={state.chatMessages}
               chatSessions={state.chatSessions}
               currentUserId={
-                workspace === 'driver' || workspace === 'carplay'
+                workspace === 'driver'
                   ? currentDriver?.userId || 'driver-guest'
                   : riderGuestMode || !currentRider
                     ? 'guest-session'
                     : currentRider.id
               }
               currentUserName={
-                workspace === 'driver' || workspace === 'carplay'
+                workspace === 'driver'
                   ? currentDriver?.name || 'Driver'
                   : riderGuestMode || !currentRider
                     ? 'Guest Rider'
                     : currentRider.name
               }
-              currentUserRole={
-                workspace === 'driver' || workspace === 'carplay' ? 'driver' : 'rider'
-              }
-              activeRide={
-                workspace === 'driver' || workspace === 'carplay' ? driverActiveRide : null
-              }
+              currentUserRole={workspace === 'driver' ? 'driver' : 'rider'}
+              activeRide={workspace === 'driver' ? driverActiveRide : null}
               onSendMessage={async (payload) => {
                 const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-                const tok =
-                  workspace === 'driver' || workspace === 'carplay'
-                    ? driverAuth?.token
-                    : riderAuth?.token;
+                const tok = workspace === 'driver' ? driverAuth?.token : riderAuth?.token;
                 if (tok) headers.Authorization = `Bearer ${tok}`;
                 const res = await fetch('/api/chat', {
                   method: 'POST',
@@ -1169,7 +1258,7 @@ export default function App() {
               className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 cursor-pointer"
             >
               <QrCode className="h-3.5 w-3.5" />
-              Rider QR
+              Rider App QR
             </button>
             <button
               type="button"
@@ -1180,7 +1269,18 @@ export default function App() {
               className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 cursor-pointer"
             >
               <Smartphone className="h-3.5 w-3.5" />
-              Driver QR
+              Driver App QR
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setQrDefaultTab('admin');
+                setQrOpen(true);
+              }}
+              className="inline-flex items-center gap-1 font-semibold text-slate-800 hover:text-blue-800 cursor-pointer"
+            >
+              <Shield className="h-3.5 w-3.5 text-blue-700" />
+              Admin App QR
             </button>
           </div>
         </div>
@@ -1189,9 +1289,21 @@ export default function App() {
       {/* MANDATORY NON-DISABLEABLE FULL-SCREEN FLASHING ALERTS + CLASSIC IPHONE ALARM */}
       <DriverIncomingFlashOverlay
         ride={incomingRideForDriver}
-        onAccept={(rideId) =>
-          postJson(`/api/rides/${rideId}/accept`, { driverId: currentDriver?.userId }, true)
-        }
+        onAccept={async (rideId) => {
+          const acceptedRide = incomingRideForDriver;
+          await postJson(`/api/rides/${rideId}/accept`, { driverId: currentDriver?.userId }, true);
+          // Automatically launch Free Google Maps turn-by-turn directions to Pickup
+          // (auto-displays on Apple CarPlay on iOS & Android Auto on Android when attached)
+          if (acceptedRide) {
+            launchFreeGoogleMapsDirections({
+              originLat: currentDriver?.lat,
+              originLng: currentDriver?.lng,
+              destinationAddress: acceptedRide.pickupAddress,
+              lat: acceptedRide.pickupLat,
+              lng: acceptedRide.pickupLng,
+            });
+          }
+        }}
         onDecline={(rideId) =>
           postJson(`/api/rides/${rideId}/decline`, { driverId: currentDriver?.userId }, true)
         }

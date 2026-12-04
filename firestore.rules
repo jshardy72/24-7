@@ -169,6 +169,194 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidStaffRosterRecord(data, staffId) {
+      return data.keys().hasAll([
+          'staffId',
+          'name',
+          'phone',
+          'email',
+          'role',
+          'adminTitle',
+          'classification',
+          'isAlsoDriver',
+          'isBanned',
+          'employmentStatus',
+          'vehicleMake',
+          'vehicleModel',
+          'vehicleYear',
+          'vehicleColor',
+          'licensePlate',
+          'driverLicenseNumber',
+          'driverDob',
+          'licenseExpiry',
+          'insuranceCompanyName',
+          'insurancePolicyNumber',
+          'insuranceCoverageStart',
+          'insuranceExpiry',
+          'registrationExpiry',
+          'regularRidesApproved',
+          'vipRidesApproved',
+          'vipOnly',
+          'subcontractorAcknowledged',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'staffId',
+          'name',
+          'phone',
+          'email',
+          'role',
+          'adminTitle',
+          'classification',
+          'isAlsoDriver',
+          'isBanned',
+          'employmentStatus',
+          'vehicleMake',
+          'vehicleModel',
+          'vehicleYear',
+          'vehicleColor',
+          'licensePlate',
+          'driverLicenseNumber',
+          'driverDob',
+          'licenseExpiry',
+          'insuranceCompanyName',
+          'insurancePolicyNumber',
+          'insuranceCoverageStart',
+          'insuranceExpiry',
+          'registrationExpiry',
+          'regularRidesApproved',
+          'vipRidesApproved',
+          'vipOnly',
+          'subcontractorAcknowledged',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.staffId) &&
+        data.staffId == staffId &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 120 &&
+        data.phone is string &&
+        data.phone.size() >= 7 &&
+        data.phone.size() <= 32 &&
+        data.phone.matches('^[0-9+()\\-\\s]+$') &&
+        data.email is string &&
+        data.email.size() <= 160 &&
+        data.role is string &&
+        data.role.size() <= 16 &&
+        data.role in ['driver', 'admin', 'co_admin'] &&
+        data.adminTitle is string &&
+        data.adminTitle.size() <= 80 &&
+        data.classification is string &&
+        data.classification.size() <= 24 &&
+        data.classification in ['driver_only', 'admin_only', 'driver_and_admin'] &&
+        data.isAlsoDriver is bool &&
+        data.isBanned is bool &&
+        data.employmentStatus is string &&
+        data.employmentStatus.size() <= 32 &&
+        data.employmentStatus in ['active', 'new_hire', 'temp_driver', 'suspended', 'terminated', 'voluntary_quit', 'voluntary_termination', 'rehireable_termination'] &&
+        data.vehicleMake is string &&
+        data.vehicleMake.size() <= 60 &&
+        data.vehicleModel is string &&
+        data.vehicleModel.size() <= 60 &&
+        data.vehicleYear is number &&
+        data.vehicleYear >= 1990 &&
+        data.vehicleYear <= 2035 &&
+        data.vehicleColor is string &&
+        data.vehicleColor.size() <= 40 &&
+        data.licensePlate is string &&
+        data.licensePlate.size() <= 32 &&
+        data.driverLicenseNumber is string &&
+        data.driverLicenseNumber.size() <= 60 &&
+        data.driverDob is string &&
+        data.driverDob.size() <= 20 &&
+        data.licenseExpiry is string &&
+        data.licenseExpiry.size() <= 20 &&
+        data.insuranceCompanyName is string &&
+        data.insuranceCompanyName.size() <= 100 &&
+        data.insurancePolicyNumber is string &&
+        data.insurancePolicyNumber.size() <= 80 &&
+        data.insuranceCoverageStart is string &&
+        data.insuranceCoverageStart.size() <= 20 &&
+        data.insuranceExpiry is string &&
+        data.insuranceExpiry.size() <= 20 &&
+        data.registrationExpiry is string &&
+        data.registrationExpiry.size() <= 20 &&
+        data.regularRidesApproved is bool &&
+        data.vipRidesApproved is bool &&
+        data.vipOnly is bool &&
+        data.subcontractorAcknowledged is bool &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRiderDirectoryRecord(data, riderId) {
+      return data.keys().hasAll([
+          'riderId',
+          'name',
+          'phone',
+          'email',
+          'homeAddress',
+          'billingAddress',
+          'isVip',
+          'isBlocked',
+          'isBanned',
+          'unpaidBalance',
+          'referredByName',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'riderId',
+          'name',
+          'phone',
+          'email',
+          'homeAddress',
+          'billingAddress',
+          'isVip',
+          'isBlocked',
+          'isBanned',
+          'unpaidBalance',
+          'referredByName',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.riderId) &&
+        data.riderId == riderId &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 120 &&
+        data.phone is string &&
+        data.phone.size() >= 7 &&
+        data.phone.size() <= 32 &&
+        data.phone.matches('^[0-9+()\\-\\s]+$') &&
+        data.email is string &&
+        data.email.size() <= 160 &&
+        data.homeAddress is string &&
+        data.homeAddress.size() <= 240 &&
+        data.billingAddress is string &&
+        data.billingAddress.size() <= 240 &&
+        data.isVip is bool &&
+        data.isBlocked is bool &&
+        data.isBanned is bool &&
+        data.unpaidBalance is number &&
+        data.unpaidBalance >= 0 &&
+        data.unpaidBalance <= 10000 &&
+        data.referredByName is string &&
+        data.referredByName.size() <= 120 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // COLLECTION: /users/{userId} (Public-safe profile; PII isolated in /private)
     // =========================================================================
@@ -381,6 +569,100 @@ service cloud.firestore {
       allow update: if false;
 
       allow delete: if isVerified() && isValidId(adminId) && isAdmin();
+    }
+
+    // =========================================================================
+    // COLLECTION: /staffRoster/{staffId} (Admin-Only Permanent Onboarding Backup)
+    // =========================================================================
+    match /staffRoster/{staffId} {
+      allow get: if isVerified() && isValidId(staffId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(staffId) &&
+        isValidStaffRosterRecord(incoming(), staffId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerified() &&
+        isValidId(staffId) &&
+        isValidStaffRosterRecord(incoming(), staffId) &&
+        incoming().staffId == existing().staffId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'phone',
+          'email',
+          'role',
+          'adminTitle',
+          'classification',
+          'isAlsoDriver',
+          'isBanned',
+          'employmentStatus',
+          'vehicleMake',
+          'vehicleModel',
+          'vehicleYear',
+          'vehicleColor',
+          'licensePlate',
+          'driverLicenseNumber',
+          'driverDob',
+          'licenseExpiry',
+          'insuranceCompanyName',
+          'insurancePolicyNumber',
+          'insuranceCoverageStart',
+          'insuranceExpiry',
+          'registrationExpiry',
+          'regularRidesApproved',
+          'vipRidesApproved',
+          'vipOnly',
+          'subcontractorAcknowledged',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(staffId) && isAdmin();
+    }
+
+    // =========================================================================
+    // COLLECTION: /riderDirectory/{riderId} (Admin-Only Permanent Rider Backup)
+    // =========================================================================
+    match /riderDirectory/{riderId} {
+      allow get: if isVerified() && isValidId(riderId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(riderId) &&
+        isValidRiderDirectoryRecord(incoming(), riderId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerified() &&
+        isValidId(riderId) &&
+        isValidRiderDirectoryRecord(incoming(), riderId) &&
+        incoming().riderId == existing().riderId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'phone',
+          'email',
+          'homeAddress',
+          'billingAddress',
+          'isVip',
+          'isBlocked',
+          'isBanned',
+          'unpaidBalance',
+          'referredByName',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(riderId) && isAdmin();
     }
   }
 }

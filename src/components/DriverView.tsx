@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  BatteryCharging,
-  BatteryWarning,
   Calendar,
   Car,
   CheckCircle2,
@@ -28,36 +26,29 @@ import {
   QrCode,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck,
   Smartphone,
   Trash2,
-  Upload,
   XCircle,
 } from 'lucide-react';
 import type {
   AppStateSnapshot,
   DriverProfile,
-  NavAppPreference,
   RideRecord,
 } from '../shared/types';
 import { RideProgressIndicator } from './RideProgressIndicator';
 import {
   CASH_PAYOUT_ATM_FEE,
   SCHEDULED_DISPATCH_LEAD_MINUTES,
+  calculateDriverDailyNet,
   canDriverReceiveRide,
   getScheduledDispatchOpenAt,
   isScheduledRideReadyForDispatch,
 } from '../shared/pricing';
 import {
   buildGoogleMapsAppUrls,
-  buildNavigationUrl,
   computeLiveWaitTimer,
-  detectDeviceMapsOs,
-  getDeviceOsDisplayName,
-  getNavAppLabel,
-  getOsDefaultMapLabel,
-  getOsDefaultNavApp,
-  resolveOsFreeMapLinks,
+  iphoneAlarm,
+  launchFreeGoogleMapsDirections,
 } from '../utils/alarmAudio';
 import {
   geocodeStreetAndZip,
@@ -66,25 +57,27 @@ import {
   type GeocodedLocation,
   type PhoneGpsReading,
 } from '../utils/phoneGps';
-import {
-  useDriverDeviceSafety,
-  type InCarDisplayMode,
-} from '../utils/driverSafety';
 import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
 import { DailySafetyChecklistModal } from './DailySafetyChecklistModal';
+import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
+
+export interface InMotionCancelAlert {
+  rideId: string;
+  driverId: string;
+  riderName: string;
+  cancelFee: number;
+  timestamp: string;
+}
 
 interface DriverViewProps {
   state: AppStateSnapshot;
   driver: DriverProfile;
   authToken: string;
-  inCarMode: InCarDisplayMode;
-  autoLaunchCarScreen: boolean;
-  onSelectInCarMode: (mode: InCarDisplayMode, launchImmediately?: boolean) => void;
-  onToggleAutoLaunchCarScreen: (enabled: boolean) => void;
+  inMotionCancelAlert?: InMotionCancelAlert | null;
+  onDismissInMotionCancel?: () => void;
   onSignOut: () => void;
   onRefresh: () => Promise<void>;
-  onEnterCarPlay: () => void;
   onOpenQR: () => void;
 }
 
@@ -92,15 +85,13 @@ export const DriverView: React.FC<DriverViewProps> = ({
   state,
   driver,
   authToken,
-  inCarMode,
-  autoLaunchCarScreen,
-  onSelectInCarMode,
-  onToggleAutoLaunchCarScreen,
+  inMotionCancelAlert = null,
+  onDismissInMotionCancel,
   onSignOut,
   onRefresh,
-  onEnterCarPlay,
   onOpenQR,
 }) => {
+  const phone = usePhoneOrientation();
   const [nowMs, setNowMs] = useState(Date.now());
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -109,15 +100,39 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [refreshingDispatch, setRefreshingDispatch] = useState(false);
+
+  const handleRefreshDispatch = useCallback(
+    async (manual = false) => {
+      if (manual) setRefreshingDispatch(true);
+      try {
+        await fetch('/api/auth/keep-alive', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { Authorization: `Bearer ${authToken}` },
+        }).catch(() => {});
+        await onRefresh();
+      } finally {
+        if (manual) setRefreshingDispatch(false);
+      }
+    },
+    [authToken, onRefresh]
+  );
+
+  // Auto-refresh dispatch & keep backend active every 20s while Driver is online & waiting for dispatch
+  useEffect(() => {
+    if (driver.status !== 'available' && driver.status !== 'on_ride') return;
+    const interval = window.setInterval(() => {
+      void handleRefreshDispatch(false);
+    }, 20_000);
+    return () => window.clearInterval(interval);
+  }, [driver.status, handleRefreshDispatch]);
   const [arrivalCancelTab, setArrivalCancelTab] = useState<'no_child_seat' | 'no_show'>(
     'no_child_seat'
   );
   const [noSeatChildCount, setNoSeatChildCount] = useState<number>(1);
   const [attemptedEntryConfirmed, setAttemptedEntryConfirmed] = useState<boolean>(false);
   const [showDocsPanel, setShowDocsPanel] = useState(false);
-  const [docType, setDocType] = useState<'license' | 'insurance' | 'registration'>('license');
-  const [docFileName, setDocFileName] = useState('');
-  const [docExpiry, setDocExpiry] = useState('2028-12-31');
   const [requestingReset, setRequestingReset] = useState(false);
 
   // Always-on silent Background GPS (never shown or disableable by drivers)
@@ -127,37 +142,14 @@ export const DriverView: React.FC<DriverViewProps> = ({
   const [showSupervisorChatModal, setShowSupervisorChatModal] = useState(false);
   const [showSafetyChecklistModal, setShowSafetyChecklistModal] = useState(false);
   const [checklistAutoGoAvailable, setChecklistAutoGoAvailable] = useState(true);
-  const [stripeConnectBusy, setStripeConnectBusy] = useState(false);
-  const [stripeOnboardingUrl, setStripeOnboardingUrl] = useState<string | null>(null);
-  const [stripeDashboardUrl, setStripeDashboardUrl] = useState<string | null>(null);
-
-  const isSafeStripeHostUrl = (url?: string | null): boolean => {
-    if (!url) return false;
-    try {
-      const parsed = new URL(url);
-      return (
-        parsed.protocol === 'https:' &&
-        (parsed.hostname.endsWith('.stripe.com') || parsed.hostname === 'stripe.com')
-      );
-    } catch {
-      return false;
-    }
-  };
 
   // Driver "Add Location from Phone GPS / Street + ZIP"
   const [customStreet, setCustomStreet] = useState('');
   const [customZip, setCustomZip] = useState('44902');
   const [customLocating, setCustomLocating] = useState(false);
   const [savedLocations, setSavedLocations] = useState<GeocodedLocation[]>([]);
-  const [phoneMountSafetyAck, setPhoneMountSafetyAck] = useState(false);
   const lastUploadedAtRef = useRef<number>(0);
   const lastHandledLocatePingRef = useRef<string | null>(driver.locateRequestedAt || null);
-
-  // Live charger & screen wake monitoring for Phone-Only mounted drivers
-  const deviceSafety = useDriverDeviceSafety({
-    monitorMotion: false,
-    keepScreenAwake: driver.status === 'available' || driver.status === 'on_ride',
-  });
 
   const showToast = (msg: string, isErr = false) => {
     if (isErr) {
@@ -359,42 +351,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
     [state.rides, driver.userId, state.businessDate]
   );
 
-  // Detect driver's phone OS automatically so iPhone/iOS defaults to free Apple Maps & Android defaults to free Google Maps
-  const driverDeviceOs = useMemo(() => detectDeviceMapsOs(), []);
-  const driverOsName = useMemo(() => getDeviceOsDisplayName(), []);
-  const driverOsDefaultNavApp = useMemo(() => getOsDefaultNavApp(), []);
-  const driverOsDefaultMapLabel = useMemo(
-    () => getOsDefaultMapLabel(driverDeviceOs),
-    [driverDeviceOs]
-  );
-  const autoSyncedOsNavRef = useRef(false);
-  useEffect(() => {
-    if (autoSyncedOsNavRef.current) return;
-    if (!authToken || !driver?.userId) return;
-    const manualKey = `247rides_driver_nav_manual_${driver.userId}`;
-    const hasManualOverride =
-      typeof window !== 'undefined' && window.localStorage.getItem(manualKey) === '1';
-    if (hasManualOverride) {
-      autoSyncedOsNavRef.current = true;
-      return;
-    }
-    if (driver.defaultNavApp !== driverOsDefaultNavApp) {
-      autoSyncedOsNavRef.current = true;
-      fetch(`/api/drivers/${driver.userId}/nav-app`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({ defaultNavApp: driverOsDefaultNavApp }),
-      })
-        .then(() => onRefresh())
-        .catch(() => {});
-    } else {
-      autoSyncedOsNavRef.current = true;
-    }
-  }, [driver.userId, driver.defaultNavApp, authToken, driverOsDefaultNavApp, onRefresh]);
-
   const scheduledRides = useMemo(
     () =>
       state.rides
@@ -430,8 +386,11 @@ export const DriverView: React.FC<DriverViewProps> = ({
     return null;
   }, [activeRide, nowMs]);
 
-  const netDailyBalance = Number(
-    (driver.dailyCreditEarned - driver.dailyCashCollected).toFixed(2)
+  // Authoritative Driver Payout & Daily Total Board Formula: Credit Cards + Tips - Cash
+  const netDailyBalance = calculateDriverDailyNet(
+    driver.dailyCreditEarned,
+    driver.dailyTips,
+    driver.dailyCashCollected
   );
 
   const nextStopExists =
@@ -450,6 +409,95 @@ export const DriverView: React.FC<DriverViewProps> = ({
           }
         : { address: activeRide.dropoffAddress, lat: activeRide.dropoffLat, lng: activeRide.dropoffLng }
     : null;
+
+  // Automatic GPS Reroute when Rider updates destination or mid-trip stops mid-ride
+  const lastRouteSigRef = useRef<{ rideId: string; sig: string } | null>(null);
+  const [routeRerouteBanner, setRouteRerouteBanner] = useState<{
+    rideId: string;
+    dropoffAddress: string;
+    stopsCount: number;
+    totalFare: number;
+    updatedAt: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!activeRide) {
+      lastRouteSigRef.current = null;
+      setRouteRerouteBanner(null);
+      return;
+    }
+    const sig = `${activeRide.dropoffAddress}|${activeRide.dropoffLat.toFixed(5)},${activeRide.dropoffLng.toFixed(5)}|${activeRide.stops
+      .map((s) => `${s.address}@${s.lat.toFixed(5)},${s.lng.toFixed(5)}`)
+      .join(';')}`;
+    const prev = lastRouteSigRef.current;
+    if (prev && prev.rideId === activeRide.id && prev.sig !== sig) {
+      setRouteRerouteBanner({
+        rideId: activeRide.id,
+        dropoffAddress: activeRide.dropoffAddress,
+        stopsCount: activeRide.stops.length,
+        totalFare: activeRide.totalFare,
+        updatedAt: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      });
+      // Immediately relaunch free GPS navigation with the rider's updated destination/stops
+      const remainingStops = activeRide.stops
+        .filter((_, idx) => idx > activeRide.currentStopIndex)
+        .map((s) => s.address);
+      launchFreeGoogleMapsDirections({
+        originLat: driver.lat,
+        originLng: driver.lng,
+        destinationAddress: activeRide.dropoffAddress,
+        lat: activeRide.dropoffLat,
+        lng: activeRide.dropoffLng,
+        waypoints: remainingStops,
+      });
+      iphoneAlarm.start();
+      window.setTimeout(() => {
+        iphoneAlarm.stop();
+      }, 1400);
+    }
+    lastRouteSigRef.current = { rideId: activeRide.id, sig };
+  }, [activeRide, driver.lat, driver.lng]);
+
+  // Fallback detector for In-Motion Rider Cancellation (complements instant WebSocket event)
+  const prevInMotionRideRef = useRef<{ id: string; riderName: string } | null>(null);
+  const [localInMotionCancel, setLocalInMotionCancel] = useState<InMotionCancelAlert | null>(null);
+
+  useEffect(() => {
+    if (activeRide && (activeRide.status === 'in_progress' || activeRide.status === 'at_stop')) {
+      prevInMotionRideRef.current = { id: activeRide.id, riderName: activeRide.riderName };
+      return;
+    }
+    const prev = prevInMotionRideRef.current;
+    if (prev) {
+      const cancelledMatch = state.rides.find(
+        (r) =>
+          r.id === prev.id &&
+          r.status === 'cancelled_rider' &&
+          r.cancelReason === 'rider_cancelled_in_motion'
+      );
+      if (cancelledMatch) {
+        setLocalInMotionCancel({
+          rideId: cancelledMatch.id,
+          driverId: driver.userId,
+          riderName: cancelledMatch.riderName || prev.riderName,
+          cancelFee: cancelledMatch.cancelFee,
+          timestamp: cancelledMatch.completedAt || new Date().toISOString(),
+        });
+      }
+      prevInMotionRideRef.current = null;
+    }
+  }, [activeRide, state.rides, driver.userId]);
+
+  const activeInMotionCancel = inMotionCancelAlert || localInMotionCancel;
+
+  useEffect(() => {
+    if (activeInMotionCancel) {
+      iphoneAlarm.start();
+      return () => {
+        iphoneAlarm.stop();
+      };
+    }
+  }, [activeInMotionCancel]);
 
   const callApi = async (url: string, method: string, body?: object, successMsg?: string) => {
     setActionError(null);
@@ -471,18 +519,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
     return { ok: res.ok, data };
   };
 
-  const handleUploadDoc = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!docFileName.trim()) return;
-    await callApi(
-      `/api/drivers/${driver.userId}/documents`,
-      'POST',
-      { docType, fileName: docFileName.trim(), expiryDate: docExpiry },
-      `${docType.toUpperCase()} document uploaded & verified against expiration date.`
-    );
-    setDocFileName('');
-  };
-
   const handleRequestPasswordChange = async () => {
     setRequestingReset(true);
     try {
@@ -501,13 +537,33 @@ export const DriverView: React.FC<DriverViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className={phone.isPhone ? (phone.isLandscape ? 'space-y-3' : 'space-y-4') : 'space-y-6'}>
       {/* Driver Top Status & Shift Control Bar (NO "one ride at a time" icon, NO flash toggle, NO bank section!) */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+      <div
+        className={`rounded-2xl border border-slate-200 bg-white ${
+          phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-5'
+        }`}
+      >
+        <div
+          className={`flex flex-wrap items-center justify-between ${
+            phone.isPhone ? 'gap-3' : 'gap-4'
+          }`}
+        >
           <div>
+            {phone.isPhone && (
+              <div className="mb-1.5 inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-900">
+                <Smartphone className="h-3.5 w-3.5 text-blue-700 shrink-0" />
+                <span>
+                  {phone.platformLabel} View · {phone.isLandscape ? 'Landscape' : 'Portrait'}
+                </span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
+              <h1
+                className={`${
+                  phone.isPhone ? 'text-lg' : 'text-xl'
+                } font-extrabold tracking-tight text-slate-900`}
+              >
                 {driver.name}
               </h1>
               <span className="text-xs font-bold text-slate-500">·</span>
@@ -549,21 +605,11 @@ export const DriverView: React.FC<DriverViewProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* CarPlay / Android Play Mode Button with Blue Heart App Icon */}
-            <button
-              type="button"
-              onClick={onEnterCarPlay}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-slate-950 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800 cursor-pointer"
-            >
-              <img
-                src="/assets/aistudio/24.7.design_365311a0.jpg"
-                alt="24/7 Rides CarPlay / Android Play Icon"
-                className="h-6 w-6 rounded-md object-cover object-center bg-white"
-              />
-              CarPlay / Android Play
-            </button>
-
+          <div
+            className={`flex flex-wrap items-center gap-2 ${
+              phone.isPhone && phone.isPortrait ? 'w-full' : ''
+            }`}
+          >
             {/* Shift Controls: Online / Take Break / Return from Break / Log Off for Day */}
             {driver.status === 'offline' && !driver.docsExpiredLocked && (
               <button
@@ -590,7 +636,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 <Power className="h-4 w-4" />
                 {driver.dailySafetyChecklistCompletedToday
                   ? 'Go Online'
-                  : 'Complete Safety Check & Go Online'}
+                  : 'Complete 5-Point Inspection & Go Online'}
               </button>
             )}
 
@@ -707,44 +753,19 @@ export const DriverView: React.FC<DriverViewProps> = ({
           </div>
         </div>
 
-        {/* Default Navigation App Selector (Auto-Matched to Driver Phone OS: Apple Maps on iOS, Google Maps on Android) */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <Navigation className="h-4 w-4 text-blue-700" />
-            <span className="font-bold text-slate-700">
-              Free Mapping App ({driverOsName} Default: {driverOsDefaultMapLabel}):
+        {/* 100% Free Google Maps Status Bar (Auto CarPlay & Android Auto when attached) */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-slate-700">
+            <Navigation className="h-4 w-4 text-blue-700 shrink-0" />
+            <span className="font-bold text-slate-900">Free Google Maps Navigation:</span>
+            <span>
+              Directions launch automatically when you accept or start a ride (automatically shows on{' '}
+              <strong>Apple CarPlay</strong> or <strong>Android Auto</strong> if connected).
             </span>
-            {(['google_maps', 'apple_maps', 'waze'] as NavAppPreference[]).map((app) => (
-              <button
-                key={app}
-                type="button"
-                onClick={() => {
-                  try {
-                    window.localStorage.setItem(`247rides_driver_nav_manual_${driver.userId}`, '1');
-                  } catch {
-                    // ignore storage errors
-                  }
-                  callApi(
-                    `/api/drivers/${driver.userId}/nav-app`,
-                    'PATCH',
-                    { defaultNavApp: app },
-                    `Default navigation set to ${getNavAppLabel(app)}.`
-                  );
-                }}
-                className={`rounded-lg px-2.5 py-1 text-xs font-bold cursor-pointer ${
-                  driver.defaultNavApp === app
-                    ? 'bg-blue-700 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {getNavAppLabel(app)}
-                {app === driverOsDefaultNavApp ? ' (Phone OS)' : ''}
-              </button>
-            ))}
           </div>
         </div>
 
-        {/* Daily 5-Point Vehicle Safety & Cleanliness Inspection Strip */}
+        {/* 5-Point Vehicle Inspection Strip (Strictly Once Per Business Day) */}
         <div
           className={`mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
             driver.dailySafetyChecklistCompletedToday
@@ -760,11 +781,11 @@ export const DriverView: React.FC<DriverViewProps> = ({
             )}
             <div>
               <span className="font-extrabold">
-                Daily 5-Point Vehicle Safety &amp; Cleanliness Check ({state.businessDate}):{' '}
+                5-Point Vehicle Inspection (Once Per Business Day):{' '}
               </span>
               {driver.dailySafetyChecklistCompletedToday ? (
                 <span>
-                  Verified 5/5 at{' '}
+                  Passed 5/5 at{' '}
                   <span className="font-mono font-bold">
                     {driver.dailySafetyChecklistCompletedAt
                       ? new Date(driver.dailySafetyChecklistCompletedAt).toLocaleTimeString([], {
@@ -773,11 +794,11 @@ export const DriverView: React.FC<DriverViewProps> = ({
                         })
                       : 'today'}
                   </span>{' '}
-                  · Audit logged
+                  · Valid for all log-ons today ({state.businessDate}, until 11:59 PM Eastern)
                 </span>
               ) : (
                 <span>
-                  Required before switching your status to Available today.
+                  Required once per business day ({state.businessDate}) before going online.
                 </span>
               )}
             </div>
@@ -792,139 +813,56 @@ export const DriverView: React.FC<DriverViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-700 cursor-pointer"
             >
               <ClipboardCheck className="h-3.5 w-3.5" />
-              Complete 5-Point Checklist
+              Complete 5-Point Inspection
             </button>
           )}
         </div>
       </div>
 
-      {/* In-Vehicle Display Mode & Driver Safety Banner (Apple CarPlay / Android Play Auto-Launch OR Mounted Phone Warning) */}
-      <div className="rounded-2xl border-2 border-slate-200 bg-white p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="text-xs font-extrabold uppercase tracking-wide text-slate-900 flex items-center gap-1.5">
-              <Car className="h-4 w-4 text-blue-700" />
-              In-Car Screen &amp; Driving Safety Mode
+      {/* URGENT IN-MOTION RIDER CANCELLATION SAFETY ALERT MODAL */}
+      {activeInMotionCancel && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-red-950/85 p-4 backdrop-blur-xs"
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-2xl border-4 border-red-400 bg-red-700 p-6 text-white shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="h-10 w-10 shrink-0 text-amber-300 animate-pulse" />
+              <div className="space-y-1">
+                <div className="text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                  URGENT SAFETY NOTICE — RIDE CANCELLED IN MOTION
+                </div>
+                <h2 className="text-2xl font-extrabold leading-tight">
+                  STOP SAFELY &amp; LET RIDER OUT
+                </h2>
+              </div>
             </div>
-            <p className="text-[11px] text-slate-600 mt-0.5">
-              Select whether your vehicle has Apple CarPlay, Android Play, or uses your phone on a
-              mount.
+            <p className="text-sm font-bold leading-relaxed text-red-50">
+              <strong>{activeInMotionCancel.riderName}</strong> just cancelled the ride while the
+              vehicle was in motion. Please pull over safely as soon as possible and let the rider
+              exit the vehicle.
             </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: 'apple_carplay', label: 'Apple CarPlay' },
-                { id: 'android_play', label: 'Android Play' },
-                { id: 'phone_only', label: 'No CarPlay / Android Play (Phone)' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() =>
-                  onSelectInCarMode(opt.id, opt.id !== 'phone_only')
-                }
-                className={`rounded-xl px-3 py-2 text-xs font-bold cursor-pointer transition-colors ${
-                  inCarMode === opt.id
-                    ? opt.id === 'phone_only'
-                      ? 'bg-amber-600 text-white'
-                      : 'bg-slate-950 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+            {activeInMotionCancel.cancelFee > 0 && (
+              <div className="rounded-xl bg-red-900/70 border border-red-400/50 px-4 py-2.5 text-xs font-bold text-amber-200">
+                In-motion cancellation fee recorded: $
+                {activeInMotionCancel.cancelFee.toFixed(2)}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                iphoneAlarm.stop();
+                setLocalInMotionCancel(null);
+                onDismissInMotionCancel?.();
+              }}
+              className="w-full min-h-[48px] rounded-xl bg-white px-5 py-3 text-sm font-extrabold text-red-900 hover:bg-red-50 cursor-pointer"
+            >
+              I Have Stopped Safely &amp; Let Rider Out — Acknowledge
+            </button>
           </div>
         </div>
-
-        {inCarMode === 'phone_only' ? (
-          <div className="rounded-xl border-2 border-amber-500 bg-amber-50 p-4 space-y-2.5 text-amber-950">
-            <div className="flex items-start gap-3">
-              <ShieldAlert className="h-6 w-6 text-amber-700 shrink-0 mt-0.5" />
-              <div className="space-y-1 flex-1">
-                <div className="text-sm font-extrabold uppercase tracking-wide text-amber-950">
-                  SAFETY WARNING — PHONE MUST BE MOUNTED &amp; ON A CHARGER
-                </div>
-                <p className="text-xs font-semibold leading-relaxed">
-                  Because this vehicle does not have Apple CarPlay or Android Play, you are using
-                  24/7 Rides on your phone. For safety, your phone{' '}
-                  <strong className="underline">
-                    MUST be secured in a hands-free dashboard or windshield mount
-                  </strong>{' '}
-                  AND <strong className="underline">plugged into a charger</strong> at all times
-                  while driving. Never hold your phone in your hand while operating your vehicle.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-amber-300/70">
-              <label className="flex items-center gap-2 text-xs font-extrabold text-amber-950 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={phoneMountSafetyAck}
-                  onChange={(e) => setPhoneMountSafetyAck(e.target.checked)}
-                  className="h-4 w-4 rounded border-amber-600 text-amber-700"
-                />
-                Confirmed: My phone is securely mounted hands-free AND plugged into a charger.
-              </label>
-
-              <div className="flex items-center gap-2 text-xs font-mono font-bold">
-                {deviceSafety.charging === false ? (
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-white animate-pulse">
-                    <BatteryWarning className="h-3.5 w-3.5" />
-                    PLUG IN CHARGER NOW ({deviceSafety.batteryLevel}%)
-                  </span>
-                ) : deviceSafety.charging === true ? (
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-white">
-                    <BatteryCharging className="h-3.5 w-3.5" />
-                    Charger Connected ({deviceSafety.batteryLevel}%)
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-amber-200 px-2.5 py-1 text-amber-950">
-                    <BatteryCharging className="h-3.5 w-3.5" />
-                    Keep Phone On Charger
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-blue-950">
-            <div className="space-y-0.5 max-w-2xl">
-              <div className="font-extrabold flex items-center gap-1.5">
-                <ShieldCheck className="h-4 w-4 text-blue-700 shrink-0" />
-                {inCarMode === 'android_play' ? 'Android Play' : 'Apple CarPlay'} Auto-Launch
-                Configured
-              </div>
-              <p className="text-[11px] leading-relaxed">
-                When activated, 24/7 Rides automatically places the app onto your car&apos;s screen
-                so you can run everything hands-free on the dash. Remember: your phone{' '}
-                <strong>must stay plugged into a charger, always connected, and stationary without motion</strong>.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <label className="flex items-center gap-1.5 font-bold cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoLaunchCarScreen}
-                  onChange={(e) => onToggleAutoLaunchCarScreen(e.target.checked)}
-                  className="rounded border-blue-400 text-blue-700"
-                />
-                Auto-place on Car Screen
-              </label>
-              <button
-                type="button"
-                onClick={onEnterCarPlay}
-                className="rounded-xl bg-slate-950 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-slate-800 cursor-pointer"
-              >
-                Open {inCarMode === 'android_play' ? 'Android Play' : 'Apple CarPlay'} Screen Now
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      )}
 
       {/* Feedback Notices & Lockout Banners */}
       {!driver.isApproved && (
@@ -1100,14 +1038,19 @@ export const DriverView: React.FC<DriverViewProps> = ({
         </div>
       )}
 
-      {/* Compliance Document Upload Panel (Req 1) */}
+      {/* Read-Only Compliance Documents & Onboarding Info (Admin-Only Editing) */}
       {showDocsPanel && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-extrabold text-slate-900">
-              Driver Compliance Documents (Automated Expiration Check + Admin Verification)
-            </h2>
-            <span className="text-xs text-slate-500">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900">
+                Driver Compliance Documents (Read-Only · Managed by Admin Onboarding)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Profile settings, license, auto insurance, and registration records can only be updated by an Admin in the Onboarding Portal.
+              </p>
+            </div>
+            <span className="text-xs font-semibold text-slate-600">
               Approval Status: {driver.isApproved ? 'Admin Approved' : 'Awaiting Admin Approval'}
             </span>
           </div>
@@ -1149,7 +1092,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 >
                   {doc.status}
                 </div>
-                <div className="text-slate-600 truncate">{doc.file || 'No file uploaded'}</div>
+                <div className="text-slate-600 truncate">{doc.file || 'On file with Admin'}</div>
                 <div className="font-mono text-slate-500">
                   Exp: {doc.expiry || 'Not provided'}
                 </div>
@@ -1157,51 +1100,45 @@ export const DriverView: React.FC<DriverViewProps> = ({
             ))}
           </div>
 
-          <form onSubmit={handleUploadDoc} className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2">
-            <select
-              value={docType}
-              onChange={(e) =>
-                setDocType(e.target.value as 'license' | 'insurance' | 'registration')
-              }
-              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
-            >
-              <option value="license">Driver&apos;s License</option>
-              <option value="insurance">Auto Insurance</option>
-              <option value="registration">Vehicle Registration</option>
-            </select>
-            <input
-              type="text"
-              required
-              value={docFileName}
-              onChange={(e) => setDocFileName(e.target.value)}
-              placeholder="Document file name (e.g. OH_License_2028.pdf)"
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
-            />
-            <input
-              type="date"
-              required
-              value={docExpiry}
-              onChange={(e) => setDocExpiry(e.target.value)}
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-mono"
-            />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs">
+            <span className="font-semibold text-slate-800">
+              Need to update your insurance, license, registration, or vehicle details? Contact an Admin to update your Onboarding file.
+            </span>
             <button
-              type="submit"
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer"
+              type="button"
+              onClick={() => setShowSupervisorChatModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer shrink-0"
             >
-              <Upload className="h-3.5 w-3.5" />
-              Upload &amp; Verify
+              <MessageSquare className="h-3.5 w-3.5" />
+              Request Update via Supervisor Chat
             </button>
-          </form>
+          </div>
         </div>
       )}
 
       {/* Main 2-Column Driver Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div
+        className={
+          phone.isPhone && phone.isLandscape
+            ? 'grid grid-cols-12 gap-3 items-start'
+            : 'grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start'
+        }
+      >
         {/* LEFT COLUMN (7 cols): Active Ride + Queued Ride + Daily Log */}
-        <div className="lg:col-span-7 space-y-6">
+        <div
+          className={
+            phone.isPhone && phone.isLandscape
+              ? 'col-span-7 space-y-3'
+              : 'lg:col-span-7 space-y-4 lg:space-y-6'
+          }
+        >
           {/* Active Ride Control Card */}
           {activeRide ? (
-            <div className="rounded-2xl border-2 border-blue-700 bg-white p-5 space-y-4">
+            <div
+              className={`rounded-2xl border-2 border-blue-700 bg-white space-y-4 ${
+                phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-5'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="text-xs font-bold uppercase text-blue-700">
@@ -1247,6 +1184,51 @@ export const DriverView: React.FC<DriverViewProps> = ({
               </div>
 
               <RideProgressIndicator ride={activeRide} perspective="driver" />
+
+              {routeRerouteBanner && routeRerouteBanner.rideId === activeRide.id && (
+                <div className="rounded-xl border-2 border-amber-500 bg-amber-50 p-3.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="font-extrabold uppercase tracking-wide text-amber-900 flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+                      Rider Updated Route ({routeRerouteBanner.updatedAt}) — Fare &amp; GPS Rerouted
+                    </div>
+                    <div>
+                      New Destination: <strong>{routeRerouteBanner.dropoffAddress}</strong> · Stops:{' '}
+                      <strong>{routeRerouteBanner.stopsCount}</strong> · Updated Fare:{' '}
+                      <strong className="font-mono">${routeRerouteBanner.totalFare.toFixed(2)}</strong>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const remainingStops = activeRide.stops
+                          .filter((_, idx) => idx > activeRide.currentStopIndex)
+                          .map((s) => s.address);
+                        launchFreeGoogleMapsDirections({
+                          originLat: driver.lat,
+                          originLng: driver.lng,
+                          destinationAddress: activeRide.dropoffAddress,
+                          lat: activeRide.dropoffLat,
+                          lng: activeRide.dropoffLng,
+                          waypoints: remainingStops,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-blue-800 cursor-pointer"
+                    >
+                      <Navigation className="h-3.5 w-3.5" />
+                      Open Rerouted GPS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRouteRerouteBanner(null)}
+                      className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                    >
+                      OK
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2 text-sm">
                 <div className="flex items-start gap-2">
@@ -1308,7 +1290,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 </div>
               )}
 
-              {/* Installed Google Maps App Driving Directions: Step 1 Pickup → Step 2 Destination (iOS & Android URLs) */}
+              {/* 100% Free Google Maps Driving Directions (Auto-shows on Apple CarPlay & Android Auto when attached) */}
               {(() => {
                 const liveOriginLat = driverPhoneGps?.lat ?? driver.lat;
                 const liveOriginLng = driverPhoneGps?.lng ?? driver.lng;
@@ -1335,20 +1317,28 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 });
                 const isPickupPhase =
                   activeRide.status === 'accepted' || activeRide.status === 'arrived';
+                const pickupIsNative =
+                  pickupNav.primaryUrl.startsWith('comgooglemaps') ||
+                  pickupNav.primaryUrl.startsWith('google.navigation:') ||
+                  pickupNav.primaryUrl.startsWith('intent://');
+                const destIsNative =
+                  destNav.primaryUrl.startsWith('comgooglemaps') ||
+                  destNav.primaryUrl.startsWith('google.navigation:') ||
+                  destNav.primaryUrl.startsWith('intent://');
 
                 return (
                   <div className="rounded-xl border-2 border-blue-200 bg-blue-50/60 p-3.5 space-y-3 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="font-extrabold text-blue-950 flex items-center gap-1.5">
                         <Smartphone className="h-4 w-4 text-blue-700" />
-                        Free Google Maps &amp; Apple Maps GPS Navigation ($0 · iOS &amp; Android)
+                        Free Google Maps GPS Directions (Auto CarPlay &amp; Android Auto)
                       </div>
                       <button
                         type="button"
                         onClick={() => setShowNavUrls((v) => !v)}
                         className="text-[11px] font-bold text-blue-700 hover:underline cursor-pointer"
                       >
-                        {showNavUrls ? 'Hide App URLs' : 'View Free App URLs'}
+                        {showNavUrls ? 'Hide App URLs' : 'View Free Google Maps URLs'}
                       </button>
                     </div>
 
@@ -1374,35 +1364,28 @@ export const DriverView: React.FC<DriverViewProps> = ({
                         <div className="text-[11px] text-slate-600 truncate">
                           {activeRide.pickupAddress}
                         </div>
-                        {(() => {
-                          const pickupOsNav = resolveOsFreeMapLinks(
-                            pickupNav.universalUrl,
-                            pickupNav.appleMapsUrl,
-                            driver.defaultNavApp
-                          );
-                          return (
-                            <div className="flex flex-wrap gap-1.5">
-                              <a
-                                href={pickupOsNav.primaryUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-blue-700 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-blue-800"
-                              >
-                                <Navigation className="h-3.5 w-3.5" />
-                                {pickupOsNav.primaryAppName} (Free)
-                              </a>
-                              <a
-                                href={pickupOsNav.secondaryUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-900 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-slate-800"
-                              >
-                                <Navigation className="h-3.5 w-3.5" />
-                                {pickupOsNav.secondaryAppName} (Free)
-                              </a>
-                            </div>
-                          );
-                        })()}
+                        <div className="flex flex-wrap gap-1.5">
+                          <a
+                            href={pickupNav.primaryUrl}
+                            target={pickupIsNative ? undefined : '_blank'}
+                            rel="noopener noreferrer"
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-blue-700 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-blue-800"
+                          >
+                            <Navigation className="h-3.5 w-3.5" />
+                            Free Google Maps (Pickup)
+                          </a>
+                          {pickupIsNative && (
+                            <a
+                              href={pickupNav.universalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                            >
+                              Web
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
                       </div>
 
                       {/* Leg 2: Drive to Destination */}
@@ -1426,48 +1409,41 @@ export const DriverView: React.FC<DriverViewProps> = ({
                         <div className="text-[11px] text-slate-600 truncate">
                           {activeRide.dropoffAddress}
                         </div>
-                        {(() => {
-                          const destOsNav = resolveOsFreeMapLinks(
-                            destNav.universalUrl,
-                            destNav.appleMapsUrl,
-                            driver.defaultNavApp
-                          );
-                          return (
-                            <div className="flex flex-wrap gap-1.5">
-                              <a
-                                href={destOsNav.primaryUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-emerald-700"
-                              >
-                                <Navigation className="h-3.5 w-3.5" />
-                                {destOsNav.primaryAppName} (Free)
-                              </a>
-                              <a
-                                href={destOsNav.secondaryUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-900 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-slate-800"
-                              >
-                                <Navigation className="h-3.5 w-3.5" />
-                                {destOsNav.secondaryAppName} (Free)
-                              </a>
-                            </div>
-                          );
-                        })()}
+                        <div className="flex flex-wrap gap-1.5">
+                          <a
+                            href={destNav.primaryUrl}
+                            target={destIsNative ? undefined : '_blank'}
+                            rel="noopener noreferrer"
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-emerald-700"
+                          >
+                            <Navigation className="h-3.5 w-3.5" />
+                            Free Google Maps (Dropoff)
+                          </a>
+                          {destIsNative && (
+                            <a
+                              href={destNav.universalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                            >
+                              Web
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
                       </div>
                     </div>
 
                     {showNavUrls && (
                       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 text-[11px]">
                         <div className="font-extrabold text-slate-800">
-                          Free Rideshare-Standard Installed Google Maps App URLs ($0 No API Fees)
+                          Free Installed Google Maps App URLs (Auto CarPlay &amp; Android Auto · $0 API Fees)
                         </div>
                         {[
-                          { label: 'Pickup — iOS Return-to-App (comgooglemaps-x-callback://)', url: pickupNav.iosCallbackUrl },
-                          { label: 'Pickup — Android Turn-by-Turn GPS (google.navigation:)', url: pickupNav.androidUrl },
-                          { label: 'Destination — iOS Return-to-App (comgooglemaps-x-callback://)', url: destNav.iosCallbackUrl },
-                          { label: 'Destination — Android Turn-by-Turn GPS (google.navigation:)', url: destNav.androidUrl },
+                          { label: 'Pickup — iOS / Apple CarPlay (comgooglemaps-x-callback://)', url: pickupNav.iosCallbackUrl },
+                          { label: 'Pickup — Android / Android Auto (google.navigation:)', url: pickupNav.androidUrl },
+                          { label: 'Destination — iOS / Apple CarPlay (comgooglemaps-x-callback://)', url: destNav.iosCallbackUrl },
+                          { label: 'Destination — Android / Android Auto (google.navigation:)', url: destNav.androidUrl },
                         ].map((item) => (
                           <div key={item.label} className="space-y-0.5">
                             <div className="flex items-center justify-between gap-2 font-bold text-slate-700">
@@ -1494,25 +1470,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
               {/* Primary Trip Step Actions */}
               <div className="flex flex-wrap gap-2.5">
-                {navTarget && driver.defaultNavApp !== 'google_maps' && (
-                  <a
-                    href={buildNavigationUrl(
-                      driver.defaultNavApp,
-                      navTarget.address,
-                      navTarget.lat,
-                      navTarget.lng,
-                      driverPhoneGps?.lat ?? driver.lat,
-                      driverPhoneGps?.lng ?? driver.lng
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-4 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100"
-                  >
-                    <Navigation className="h-4 w-4" />
-                    Navigate ({getNavAppLabel(driver.defaultNavApp)})
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
 
                 {activeRide.status === 'accepted' && (
                   <button
@@ -1577,14 +1534,25 @@ export const DriverView: React.FC<DriverViewProps> = ({
                         ? 'Click the Cash Collected icon first before proceeding to the destination.'
                         : 'Proceed to destination'
                     }
-                    onClick={() =>
-                      callApi(
+                    onClick={async () => {
+                      const { ok } = await callApi(
                         `/api/rides/${activeRide.id}/start`,
                         'POST',
                         {},
-                        'Trip started — proceeding to destination.'
-                      )
-                    }
+                        'Trip started — opening Free Google Maps directions (auto CarPlay / Android Auto).'
+                      );
+                      if (ok) {
+                        const firstStop = activeRide.stops[0];
+                        launchFreeGoogleMapsDirections({
+                          originLat: driverPhoneGps?.lat ?? driver.lat,
+                          originLng: driverPhoneGps?.lng ?? driver.lng,
+                          destinationAddress: activeRide.dropoffAddress,
+                          lat: activeRide.dropoffLat,
+                          lng: activeRide.dropoffLng,
+                          waypoints: firstStop ? activeRide.stops.map((s) => s.address) : undefined,
+                        });
+                      }
+                    }}
                     className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <Car className="h-4 w-4" />
@@ -1615,14 +1583,27 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 {activeRide.status === 'at_stop' && (
                   <button
                     type="button"
-                    onClick={() =>
-                      callApi(
+                    onClick={async () => {
+                      const { ok } = await callApi(
                         `/api/rides/${activeRide.id}/stop-proceed`,
                         'POST',
                         {},
-                        'Departed stop — proceeding to next destination.'
-                      )
-                    }
+                        'Departed stop — opening Free Google Maps directions to next leg.'
+                      );
+                      if (ok) {
+                        const remainingStops = activeRide.stops
+                          .slice(activeRide.currentStopIndex + 1)
+                          .map((s) => s.address);
+                        launchFreeGoogleMapsDirections({
+                          originLat: driverPhoneGps?.lat ?? driver.lat,
+                          originLng: driverPhoneGps?.lng ?? driver.lng,
+                          destinationAddress: activeRide.dropoffAddress,
+                          lat: activeRide.dropoffLat,
+                          lng: activeRide.dropoffLng,
+                          waypoints: remainingStops.length > 0 ? remainingStops : undefined,
+                        });
+                      }
+                    }}
                     className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer"
                   >
                     <Navigation className="h-4 w-4" />
@@ -1871,6 +1852,17 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 Incoming rides flash full-screen with Classic Alarm audio until accepted, declined,
                 or claimed by another driver. First driver to tap Accept wins the dispatch.
               </p>
+              <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  disabled={refreshingDispatch}
+                  onClick={() => void handleRefreshDispatch(true)}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-blue-300 bg-blue-50 px-4 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-blue-700 ${refreshingDispatch ? 'animate-spin' : ''}`} />
+                  <span>{refreshingDispatch ? 'Refreshing Dispatch...' : 'Refresh Dispatch'}</span>
+                </button>
+              </div>
               {todayRides[0] && todayRides[0].status === 'completed' && (
                 <div className="pt-3 mt-3 border-t border-slate-200 text-left space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1923,154 +1915,47 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   Driver Daily Earnings Log ({state.businessDate} · 00:00–23:59)
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Card ride fares + 100% of tips = Credit to you · Cash collected = Debit owed ·
-                  Paid via Stripe Connect or settled directly with Admin.
+                  Card ride fares (processed via Square) + 100% of tips = Credit to you · Cash
+                  collected = Debit owed · Net driver pay is distributed manually by Admin.
                 </p>
               </div>
             </div>
 
-            {/* Stripe Connect Express Driver Payouts Card */}
-            <div className="border-b border-slate-200 bg-indigo-50/40 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            {/* Manual Driver Payouts & Square Card Processing Notice */}
+            <div className="border-b border-slate-200 bg-emerald-50/40 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-slate-900">
-                  <Landmark className="h-4 w-4 text-indigo-700" />
-                  <span>Stripe Connect Driver Payouts</span>
-                  {driver.stripePayoutsEnabled ? (
-                    <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
-                      Active · Payouts Enabled
-                    </span>
-                  ) : driver.stripeAccountId ? (
-                    <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
-                      Onboarding Pending
-                    </span>
-                  ) : (
-                    <span className="rounded bg-slate-200 px-2 py-0.5 text-[10px] font-extrabold text-slate-700">
-                      Not Connected
-                    </span>
-                  )}
+                  <Landmark className="h-4 w-4 text-emerald-700" />
+                  <span>Direct Manual Driver Payouts</span>
+                  <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                    Managed by Admin
+                  </span>
                 </div>
                 <p className="text-[11px] text-slate-600">
-                  {driver.stripePayoutsEnabled
-                    ? `Connected Express account (${driver.stripeAccountId}) is ready to receive direct Stripe Connect payouts.`
-                    : driver.stripeAccountId
-                      ? `Account ${driver.stripeAccountId} started — finish Stripe Express verification to enable direct bank payouts.`
-                      : 'Link your bank account or debit card securely through Stripe Express to receive direct card-earnings payouts.'}
+                  Rider credit cards are accepted through Square Up. Admin distributes your net
+                  daily driver pay manually via your agreed payout method (or in-person cash pickup
+                  below).
                 </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {!driver.stripePayoutsEnabled && (
-                  <button
-                    type="button"
-                    disabled={stripeConnectBusy}
-                    onClick={async () => {
-                      setStripeConnectBusy(true);
-                      try {
-                        const { ok, data } = await callApi(
-                          `/api/drivers/${driver.userId}/stripe/connect-onboarding`,
-                          'POST',
-                          {}
-                        );
-                        if (ok && isSafeStripeHostUrl(data.url)) {
-                          setStripeOnboardingUrl(data.url);
-                          showToast(
-                            'Stripe Connect onboarding link ready — tap "Open Stripe Onboarding" to continue.'
-                          );
-                        }
-                      } finally {
-                        setStripeConnectBusy(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-indigo-800 disabled:opacity-50 cursor-pointer"
-                  >
-                    <CreditCard className="h-3.5 w-3.5" />
-                    {driver.stripeAccountId ? 'Generate Onboarding Link' : 'Connect Stripe Payouts'}
-                  </button>
-                )}
-
-                {isSafeStripeHostUrl(stripeOnboardingUrl) && (
-                  <a
-                    href={stripeOnboardingUrl!}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-800"
-                  >
-                    Open Stripe Onboarding <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
-
-                {driver.stripeAccountId && (
-                  <button
-                    type="button"
-                    disabled={stripeConnectBusy}
-                    onClick={async () => {
-                      setStripeConnectBusy(true);
-                      try {
-                        const { ok, data } = await callApi(
-                          `/api/drivers/${driver.userId}/stripe/sync-status`,
-                          'POST',
-                          {}
-                        );
-                        if (ok) {
-                          showToast(
-                            data.payoutsEnabled
-                              ? 'Stripe Connect verified! Payouts are active.'
-                              : 'Synced Stripe status — verification still pending.'
-                          );
-                        }
-                      } finally {
-                        setStripeConnectBusy(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Sync Status
-                  </button>
-                )}
-
-                {driver.stripeOnboardingComplete && !isSafeStripeHostUrl(stripeDashboardUrl) && (
-                  <button
-                    type="button"
-                    disabled={stripeConnectBusy}
-                    onClick={async () => {
-                      setStripeConnectBusy(true);
-                      try {
-                        const { ok, data } = await callApi(
-                          `/api/drivers/${driver.userId}/stripe/dashboard-link`,
-                          'POST',
-                          {}
-                        );
-                        if (ok && isSafeStripeHostUrl(data.url)) {
-                          setStripeDashboardUrl(data.url);
-                        }
-                      } finally {
-                        setStripeConnectBusy(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-xl border border-indigo-300 bg-white px-3 py-2 text-xs font-bold text-indigo-800 hover:bg-indigo-50 cursor-pointer"
-                  >
-                    Express Dashboard Link
-                  </button>
-                )}
-
-                {isSafeStripeHostUrl(stripeDashboardUrl) && (
-                  <a
-                    href={stripeDashboardUrl!}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded-xl border border-indigo-300 bg-white px-3 py-2 text-xs font-extrabold text-indigo-800 hover:bg-indigo-50"
-                  >
-                    Open Stripe Dashboard <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
               </div>
             </div>
 
-            <div className="grid grid-cols-3 divide-x divide-slate-200 border-b border-slate-200 bg-slate-50 text-center">
+            {/* Daily Total Board Formula: Credit Cards + Tips - Cash = Net */}
+            <div className="border-b border-slate-200 bg-slate-100/80 px-5 py-2 text-[11px] font-bold text-slate-700 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Daily Total Board Formula:{' '}
+                <strong className="font-mono text-slate-900">
+                  Credit Cards + Tips − Cash = Net
+                </strong>
+              </span>
+              <span className="text-slate-600">
+                Positive (+) = Owed to Driver · Negative (−) = Cash Owed to Admins
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-slate-200 border-b border-slate-200 bg-slate-50 text-center">
               <div className="p-3.5">
                 <div className="text-[11px] font-semibold text-slate-500">
-                  Earned Credits (Driver Share)
+                  Credit Cards (+)
                 </div>
                 <div className="mt-0.5 font-mono text-lg font-extrabold text-emerald-700 tabular-nums">
                   +${driver.dailyCreditEarned.toFixed(2)}
@@ -2078,7 +1963,15 @@ export const DriverView: React.FC<DriverViewProps> = ({
               </div>
               <div className="p-3.5">
                 <div className="text-[11px] font-semibold text-slate-500">
-                  Cash Rides Collected (Debit)
+                  Tips (+)
+                </div>
+                <div className="mt-0.5 font-mono text-lg font-extrabold text-emerald-700 tabular-nums">
+                  +${driver.dailyTips.toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Cash (−)
                 </div>
                 <div className="mt-0.5 font-mono text-lg font-extrabold text-amber-700 tabular-nums">
                   -${driver.dailyCashCollected.toFixed(2)}
@@ -2086,7 +1979,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
               </div>
               <div className="p-3.5">
                 <div className="text-[11px] font-semibold text-slate-500">
-                  {netDailyBalance >= 0 ? 'Net Daily Balance' : 'Cash Owed (LOCKED)'}
+                  {netDailyBalance >= 0 ? 'Owed to Driver (Payout)' : 'Cash Owed to Admins'}
                 </div>
                 <div
                   className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${
@@ -2094,7 +1987,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   }`}
                 >
                   {netDailyBalance >= 0
-                    ? `$${netDailyBalance.toFixed(2)}`
+                    ? `+$${netDailyBalance.toFixed(2)}`
                     : `-$${Math.abs(netDailyBalance).toFixed(2)}`}
                 </div>
               </div>
@@ -2118,9 +2011,9 @@ export const DriverView: React.FC<DriverViewProps> = ({
               {netDailyBalance >= 0 && driver.status !== 'locked_cash_owed' ? (
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-slate-600">
-                    {driver.stripePayoutsEnabled
-                      ? `Admin settles net balances via Stripe Connect transfer or you can request an in-person Admin cash payout (-$${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM fee).`
-                      : `Admin settles balances directly (or connect Stripe payouts above) or you can request an in-person Admin cash payout (-$${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM fee).`}
+                    Admin distributes your net daily balance manually from their payout app, or you
+                    can request an in-person Admin cash payout (-${CASH_PAYOUT_ATM_FEE.toFixed(2)}{' '}
+                    ATM fee).
                   </div>
                   <button
                     type="button"
@@ -2150,7 +2043,11 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={driver.dailyCreditEarned === 0 && driver.dailyCashCollected === 0}
+                    disabled={
+                      driver.dailyCreditEarned === 0 &&
+                      driver.dailyTips === 0 &&
+                      driver.dailyCashCollected === 0
+                    }
                     onClick={async () => {
                       const { ok, data } = await callApi(
                         `/api/drivers/${driver.userId}/midday-settle`,
@@ -2229,8 +2126,18 @@ export const DriverView: React.FC<DriverViewProps> = ({
         </div>
 
         {/* RIGHT COLUMN (5 cols): Live Map + Admin Chat */}
-        <div className="lg:col-span-5 space-y-6">
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+        <div
+          className={
+            phone.isPhone && phone.isLandscape
+              ? 'col-span-5 space-y-3'
+              : 'lg:col-span-5 space-y-4 lg:space-y-6'
+          }
+        >
+          <div
+            className={`rounded-2xl border border-slate-200 bg-white space-y-3 ${
+              phone.isPhone && phone.isLandscape ? 'p-3' : 'p-4'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-extrabold text-slate-900">
                 Mansfield Ride Route Map
@@ -2258,7 +2165,9 @@ export const DriverView: React.FC<DriverViewProps> = ({
               }
               originPoint={null}
               navApp={driver.defaultNavApp}
-              heightClass="h-[300px]"
+              heightClass={
+                phone.isPhone ? (phone.isLandscape ? 'h-[210px]' : 'h-[230px]') : 'h-[300px]'
+              }
             />
           </div>
 
@@ -2390,7 +2299,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
           <button
             type="button"
             onClick={() => setShowSupervisorChatModal(true)}
-            className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2.5 rounded-full bg-blue-700 px-4 py-3 text-xs font-extrabold text-white shadow-lg shadow-blue-900/25 hover:bg-blue-800 active:scale-[0.98] transition-all cursor-pointer"
+            className="fixed safe-bottom-fab z-40 inline-flex items-center gap-2.5 rounded-full bg-blue-700 px-4 py-3 text-xs font-extrabold text-white shadow-lg shadow-blue-900/25 hover:bg-blue-800 active:scale-[0.98] transition-all cursor-pointer"
             aria-label="Supervisor Chat"
             title="Message available Supervisors with questions or concerns (accepted anytime for ASAP advice)"
           >

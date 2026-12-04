@@ -7,10 +7,10 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
-import Stripe from 'stripe';
 import {
   calculateRideQuote,
   calculateCancellationFee,
+  calculateDriverDailyNet,
   normalizeAddress,
   resolveAddressCoordinates,
   round2,
@@ -38,6 +38,14 @@ import {
   getScheduledDispatchOpenAt,
   isScheduledRideReadyForDispatch,
 } from './src/shared/pricing';
+import {
+  LIMITED_ADMIN_MAX_REFUND_DOLLARS,
+  canApproveCashOwedCheckout,
+  canApproveDriverPayoutCheckout,
+  isFullAdminAccount,
+  isLimitedChatRefundAdmin,
+  isMandiAdmin,
+} from './src/shared/adminPermissions';
 
 import {
   normalizePhoneDigits,
@@ -75,8 +83,181 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const db = new Database(path.join(DATA_DIR, 'rideshare.db'));
-db.pragma('journal_mode = WAL');
+const DB_PATH = path.join(DATA_DIR, 'rideshare.db');
+
+function rebuildCorruptDatabase(dbPath: string): void {
+  const rebuiltPath = `${dbPath}.rebuilt-${Date.now()}`;
+  const backupPath = `${dbPath}.corrupt-${Date.now()}`;
+  console.warn('[DB] Detected malformed SQLite disk image — starting automatic non-destructive salvage rebuild...');
+
+  let src: Database.Database | null = null;
+  let dst: Database.Database | null = null;
+
+  try {
+    src = new Database(dbPath, { readonly: true });
+    dst = new Database(rebuiltPath);
+    dst.pragma('journal_mode = DELETE');
+    dst.pragma('synchronous = FULL');
+
+    const tables = src
+      .prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
+      )
+      .all() as Array<{ name: string; sql: string }>;
+
+    for (const tbl of tables) {
+      try {
+        dst.exec(tbl.sql);
+      } catch (schemaErr) {
+        console.warn(`[DB] Skipping table DDL for ${tbl.name}:`, schemaErr);
+        continue;
+      }
+
+      let rows: Array<Record<string, unknown>> = [];
+      try {
+        rows = src.prepare(`SELECT * FROM "${tbl.name}"`).all() as Array<Record<string, unknown>>;
+      } catch {
+        // Fallback: scan rowid-by-rowid to salvage every intact row
+        try {
+          const idRows = src.prepare(`SELECT rowid FROM "${tbl.name}"`).all() as Array<{ rowid: number }>;
+          for (const { rowid } of idRows) {
+            try {
+              const r = src.prepare(`SELECT * FROM "${tbl.name}" WHERE rowid = ?`).get(rowid) as
+                | Record<string, unknown>
+                | undefined;
+              if (r) rows.push(r);
+            } catch {
+              // Skip unreadable corrupt row
+            }
+          }
+        } catch {
+          // Table completely unreadable; schema created empty above
+        }
+      }
+
+      if (rows.length > 0) {
+        const cols = Object.keys(rows[0]);
+        const colList = cols.map((c) => `"${c}"`).join(', ');
+        const placeholders = cols.map(() => '?').join(', ');
+        const insertStmt = dst.prepare(
+          `INSERT OR IGNORE INTO "${tbl.name}" (${colList}) VALUES (${placeholders})`
+        );
+        let salvagedCount = 0;
+        for (const row of rows) {
+          try {
+            insertStmt.run(...cols.map((c) => row[c] ?? null));
+            salvagedCount += 1;
+          } catch {
+            // Skip individual malformed row (e.g., corrupted NULL in NOT NULL column)
+          }
+        }
+        console.log(`[DB] Salvaged ${salvagedCount}/${rows.length} row(s) from table "${tbl.name}"`);
+      }
+    }
+
+    // Recreate non-auto indexes cleanly
+    const indexes = src
+      .prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
+      )
+      .all() as Array<{ name: string; sql: string }>;
+    for (const idx of indexes) {
+      try {
+        dst.exec(idx.sql);
+      } catch {
+        // Non-fatal; initSchema() ensures all required indexes exist
+      }
+    }
+
+    const verify = dst.pragma('integrity_check') as Array<{ integrity_check: string }>;
+    if (verify.length !== 1 || verify[0]?.integrity_check !== 'ok') {
+      throw new Error(`Rebuilt database failed integrity_check: ${JSON.stringify(verify)}`);
+    }
+  } finally {
+    try {
+      src?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      dst?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  // Archive corrupt file + remove stale WAL/SHM sidecar files, then atomically install rebuilt DB
+  try {
+    if (fs.existsSync(dbPath)) {
+      fs.renameSync(dbPath, backupPath);
+    }
+  } catch {
+    fs.copyFileSync(dbPath, backupPath);
+    fs.unlinkSync(dbPath);
+  }
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const sidecar = `${dbPath}${suffix}`;
+    if (fs.existsSync(sidecar)) {
+      try {
+        fs.unlinkSync(sidecar);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  fs.renameSync(rebuiltPath, dbPath);
+  console.log(`[DB] Successfully rebuilt healthy SQLite database (corrupt archive saved at ${path.basename(backupPath)}).`);
+}
+
+function openHealthyDatabase(dbPath: string): Database.Database {
+  let needsRebuild = false;
+  if (fs.existsSync(dbPath)) {
+    let checkDb: Database.Database | null = null;
+    try {
+      checkDb = new Database(dbPath);
+      checkDb.pragma('busy_timeout = 5000');
+      const result = checkDb.pragma('integrity_check') as Array<{ integrity_check: string }>;
+      if (result.length !== 1 || result[0]?.integrity_check !== 'ok') {
+        console.warn('[DB] integrity_check failed:', result.slice(0, 5));
+        needsRebuild = true;
+      }
+    } catch (err) {
+      console.warn('[DB] SQLite open/integrity check threw:', err);
+      needsRebuild = true;
+    } finally {
+      try {
+        checkDb?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (needsRebuild) {
+    rebuildCorruptDatabase(dbPath);
+  }
+
+  const healthyDb = new Database(dbPath);
+  healthyDb.pragma('busy_timeout = 5000');
+  // Use single-file atomic DELETE journal mode (no -wal/-shm sidecar files that can desync across container restarts)
+  healthyDb.pragma('journal_mode = DELETE');
+  healthyDb.pragma('synchronous = FULL');
+  return healthyDb;
+}
+
+const db = openHealthyDatabase(DB_PATH);
+
+// Ensure SQLite data is durably flushed to disk whenever Admin saves onboarding or account data
+function flushDatabaseToDisk(): void {
+  try {
+    const mode = db.pragma('journal_mode', { simple: true });
+    if (String(mode).toLowerCase() === 'wal') {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    }
+  } catch {
+    // Non-fatal; in DELETE + FULL synchronous mode every commit is already atomic on disk
+  }
+}
 
 function initSchema() {
   db.exec(`
@@ -355,6 +536,21 @@ function initSchema() {
   if (!userCols.includes('facePhoto')) {
     db.exec('ALTER TABLE users ADD COLUMN facePhoto TEXT');
   }
+  if (!userCols.includes('cardExpMonth')) {
+    db.exec('ALTER TABLE users ADD COLUMN cardExpMonth TEXT');
+  }
+  if (!userCols.includes('cardExpYear')) {
+    db.exec('ALTER TABLE users ADD COLUMN cardExpYear TEXT');
+  }
+  if (!userCols.includes('cardBillingAddress')) {
+    db.exec("ALTER TABLE users ADD COLUMN cardBillingAddress TEXT NOT NULL DEFAULT ''");
+  }
+  if (!userCols.includes('squareCustomerId')) {
+    db.exec('ALTER TABLE users ADD COLUMN squareCustomerId TEXT');
+  }
+  if (!userCols.includes('squareCardId')) {
+    db.exec('ALTER TABLE users ADD COLUMN squareCardId TEXT');
+  }
 
   const pwReqCols = (
     db.prepare('PRAGMA table_info(password_reset_requests)').all() as Array<{ name: string }>
@@ -363,17 +559,7 @@ function initSchema() {
     db.exec("ALTER TABLE password_reset_requests ADD COLUMN accountRole TEXT NOT NULL DEFAULT 'driver'");
   }
 
-  // Backfill seeded demo riders with valid verified ID metadata, billing address & card authorization if not set
-  db.exec(`
-    UPDATE users
-    SET cardAuthorized = CASE WHEN cardLast4 IS NOT NULL AND cardLast4 != '' THEN 1 ELSE cardAuthorized END,
-        billingAddress = CASE WHEN billingAddress IS NULL OR billingAddress = '' THEN homeAddress ELSE billingAddress END,
-        idType = COALESCE(idType, 'State Driver License'),
-        idDob = COALESCE(idDob, '1988-05-14'),
-        idExpirationDate = COALESCE(idExpirationDate, '2029-12-31'),
-        idVerified = 1
-    WHERE id IN ('rider-1', 'rider-2', 'rider-3')
-  `);
+  // Legacy demo rider backfill removed — production server contains zero pre-seeded demo riders.
 
   const driverCols = (
     db.prepare('PRAGMA table_info(drivers)').all() as Array<{ name: string }>
@@ -478,13 +664,7 @@ function initSchema() {
         cancelCompanyShare = 0
     WHERE discountType IN ('vip', 'senior', 'military')
   `);
-  // Scrub any stored card details from users (no payment info stored on platform)
-  db.exec(`
-    UPDATE users
-    SET cardLast4 = NULL,
-        cardBrand = NULL,
-        cardAuthorized = 0
-  `);
+  // Saved cards store ONLY PCI-safe masked metadata (last 4 digits, brand, expiry, billing address, or Square token) — never full card numbers or CVV.
 
   const driverColsQueue = (
     db.prepare('PRAGMA table_info(drivers)').all() as Array<{ name: string }>
@@ -514,56 +694,22 @@ function initSchema() {
   if (!rideCols.includes('paymentProvider')) {
     db.exec("ALTER TABLE rides ADD COLUMN paymentProvider TEXT NOT NULL DEFAULT 'card'");
   }
-  if (!rideCols.includes('stripePaymentIntentId')) {
-    db.exec('ALTER TABLE rides ADD COLUMN stripePaymentIntentId TEXT');
+  if (!rideCols.includes('squarePaymentId')) {
+    db.exec('ALTER TABLE rides ADD COLUMN squarePaymentId TEXT');
   }
-  if (!rideCols.includes('stripeChargeId')) {
-    db.exec('ALTER TABLE rides ADD COLUMN stripeChargeId TEXT');
+  if (!rideCols.includes('squareReceiptUrl')) {
+    db.exec('ALTER TABLE rides ADD COLUMN squareReceiptUrl TEXT');
   }
-  if (!rideCols.includes('stripeTransferId')) {
-    db.exec('ALTER TABLE rides ADD COLUMN stripeTransferId TEXT');
-  }
-  if (!rideCols.includes('stripeReceiptUrl')) {
-    db.exec('ALTER TABLE rides ADD COLUMN stripeReceiptUrl TEXT');
-  }
-  if (!rideCols.includes('stripeRefundId')) {
-    db.exec('ALTER TABLE rides ADD COLUMN stripeRefundId TEXT');
-  }
-
-  const driverColsStripe = (
-    db.prepare('PRAGMA table_info(drivers)').all() as Array<{ name: string }>
-  ).map((c) => c.name);
-  if (!driverColsStripe.includes('stripeAccountId')) {
-    db.exec('ALTER TABLE drivers ADD COLUMN stripeAccountId TEXT');
-  }
-  if (!driverColsStripe.includes('stripeOnboardingComplete')) {
-    db.exec('ALTER TABLE drivers ADD COLUMN stripeOnboardingComplete INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!driverColsStripe.includes('stripeChargesEnabled')) {
-    db.exec('ALTER TABLE drivers ADD COLUMN stripeChargesEnabled INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!driverColsStripe.includes('stripePayoutsEnabled')) {
-    db.exec('ALTER TABLE drivers ADD COLUMN stripePayoutsEnabled INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!driverColsStripe.includes('stripeAccountStatus')) {
-    db.exec("ALTER TABLE drivers ADD COLUMN stripeAccountStatus TEXT NOT NULL DEFAULT 'not_connected'");
-  }
-  if (!driverColsStripe.includes('stripeConnectedAt')) {
-    db.exec('ALTER TABLE drivers ADD COLUMN stripeConnectedAt TEXT');
-  }
-
-  const settlementColsStripe = (
-    db.prepare('PRAGMA table_info(settlements)').all() as Array<{ name: string }>
-  ).map((c) => c.name);
-  if (!settlementColsStripe.includes('stripeTransferId')) {
-    db.exec('ALTER TABLE settlements ADD COLUMN stripeTransferId TEXT');
+  if (!rideCols.includes('squareRefundId')) {
+    db.exec('ALTER TABLE rides ADD COLUMN squareRefundId TEXT');
   }
 
   db.exec(`
-    CREATE TABLE IF NOT EXISTS used_stripe_intents (
-      paymentIntentId TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS used_square_sources (
+      sourceHash TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       referenceId TEXT NOT NULL,
+      paymentId TEXT NOT NULL,
       amountCents INTEGER NOT NULL,
       createdAt TEXT NOT NULL
     );
@@ -668,114 +814,27 @@ function initSchema() {
 
     CREATE INDEX IF NOT EXISTS idx_safety_checklists_driver_date
       ON driver_safety_checklists(driverId, businessDate);
+
+    CREATE TABLE IF NOT EXISTS persistent_sessions (
+      tokenHash TEXT PRIMARY KEY,
+      sessionKind TEXT NOT NULL,
+      userId TEXT NOT NULL,
+      role TEXT NOT NULL,
+      mustChangePassword INTEGER NOT NULL DEFAULT 0,
+      createdAt INTEGER NOT NULL,
+      lastActiveAt INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_persistent_sessions_kind_user
+      ON persistent_sessions(sessionKind, userId);
+
+    CREATE TABLE IF NOT EXISTS revoked_sessions (
+      tokenHash TEXT PRIMARY KEY,
+      revokedAt INTEGER NOT NULL
+    );
   `);
-
-  const activityCount = (
-    db.prepare('SELECT COUNT(*) as c FROM admin_activity_logs').get() as { c: number }
-  ).c;
-  if (activityCount === 0) {
-    const t3 = new Date(Date.now() - 1000 * 60 * 95).toISOString();
-    const t2 = new Date(Date.now() - 1000 * 60 * 52).toISOString();
-    const t1 = new Date(Date.now() - 1000 * 60 * 18).toISOString();
-    const insertSeedLog = db.prepare(`
-      INSERT INTO admin_activity_logs (
-        id, adminId, adminName, adminRole, category, action, targetType, targetId, targetName, summary, reason, metadataJson, createdAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    insertSeedLog.run(
-      'act-seed-1',
-      'admin-2',
-      'Jack Hardy',
-      'admin',
-      'onboarding_docs',
-      'Driver Documents Verified',
-      'driver',
-      'driver-1',
-      'Marcus Cole',
-      "Verified Driver's License (OH-DL-482910), Progressive Auto Insurance, and Registration in Onboarding Portal.",
-      'In-person inspection completed at Mansfield office',
-      JSON.stringify({ licenseNumber: 'OH-DL-482910', insurancePolicy: 'PRG-OH-904821' }),
-      t3
-    );
-    insertSeedLog.run(
-      'act-seed-2',
-      'admin-2',
-      'Jack Hardy',
-      'admin',
-      'blocks_discounts',
-      'Rider 20% Discount Updated',
-      'rider',
-      'rider-2',
-      'Robert Miller',
-      'Enabled Admin-Only Veteran Discount ($10 flat first 30 miles — 100% to driver, 50% rate after 30 miles, $0 time/platform/card fees).',
-      'Verified military ID in person',
-      JSON.stringify({ seniorDiscount: false, militaryDiscount: true }),
-      t2
-    );
-    insertSeedLog.run(
-      'act-seed-3',
-      'admin-1',
-      'Mandi Bonnette',
-      'co_admin',
-      'queue_override',
-      'Driver Queue Verified',
-      'driver',
-      'driver-1',
-      'Marcus Cole',
-      'Confirmed priority #1 dispatch placement for Downtown Mansfield (30 N Diamond St) fleet rotation.',
-      'Morning rush coverage alignment',
-      JSON.stringify({ queuePosition: 1, status: 'available' }),
-      t1
-    );
-  }
-
-  // Ensure Main Admin Jack Hardy (6145124390) telephone number stays synced across users & drivers
-  db.prepare("UPDATE users SET phone = '614-512-4390', role = 'admin' WHERE id = 'admin-2'").run();
-  db.prepare("UPDATE drivers SET phone = '614-512-4390' WHERE userId = 'admin-2'").run();
-
-  // Backfill Admin-only Driver's License numbers, DOB, and Insurance Policy records on seeded drivers where missing
-  db.exec(`
-    UPDATE drivers
-    SET
-      driverLicenseNumber = CASE userId
-        WHEN 'admin-1' THEN 'OH-DL-863101'
-        WHEN 'admin-2' THEN 'OH-DL-419202'
-        WHEN 'driver-1' THEN 'OH-DL-482910'
-        WHEN 'driver-2' THEN 'OH-DL-739204'
-        WHEN 'driver-3' THEN 'OH-DL-615482'
-        ELSE COALESCE(driverLicenseNumber, 'OH-DL-PENDING')
-      END,
-      driverDob = COALESCE(NULLIF(driverDob, ''), CASE userId
-        WHEN 'admin-1' THEN '1984-04-18'
-        WHEN 'admin-2' THEN '1981-09-22'
-        WHEN 'driver-1' THEN '1988-03-14'
-        WHEN 'driver-2' THEN '1991-07-29'
-        WHEN 'driver-3' THEN '1986-11-05'
-        ELSE '1990-01-01'
-      END),
-      insuranceCompanyName = COALESCE(NULLIF(insuranceCompanyName, ''), CASE userId
-        WHEN 'admin-1' THEN 'Progressive Commercial'
-        WHEN 'admin-2' THEN 'State Farm Auto'
-        WHEN 'driver-1' THEN 'Progressive Auto'
-        WHEN 'driver-2' THEN 'State Farm Commercial'
-        WHEN 'driver-3' THEN 'GEICO Auto'
-        ELSE 'Progressive Auto'
-      END),
-      insurancePolicyNumber = COALESCE(NULLIF(insurancePolicyNumber, ''), CASE userId
-        WHEN 'admin-1' THEN 'PRG-OH-863001'
-        WHEN 'admin-2' THEN 'SFM-OH-419202'
-        WHEN 'driver-1' THEN 'PRG-OH-904821'
-        WHEN 'driver-2' THEN 'SFM-OH-773410'
-        WHEN 'driver-3' THEN 'GCO-OH-209155'
-        ELSE 'POL-OH-PENDING'
-      END),
-      insuranceCoverageStart = COALESCE(NULLIF(insuranceCoverageStart, ''), '2026-01-01')
-    WHERE driverLicenseNumber IS NULL OR driverLicenseNumber = ''
-       OR driverDob IS NULL OR driverDob = ''
-       OR insuranceCompanyName IS NULL OR insuranceCompanyName = ''
-       OR insurancePolicyNumber IS NULL OR insurancePolicyNumber = ''
-       OR insuranceCoverageStart IS NULL OR insuranceCoverageStart = ''
-  `);
+  // Never overwrite existing Driver or Admin profile, phone, DOB, license, vehicle, or insurance fields on startup.
+  // Onboarding & profile information is strictly modified only when an Admin saves changes.
 }
 
 function seedIfEmpty() {
@@ -794,7 +853,7 @@ function seedIfEmpty() {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  // Main Admin — Jack Hardy (614-512-4390); all other Admins (including Mandi) & Drivers are added via Onboarding Portal
+  // Main Admin — Jack Hardy (614-512-4390); Mandi Bonnette, Drivers, and real Riders are added cleanly (no sandbox demo accounts)
   insertUser.run(
     'admin-2',
     'Jack Hardy',
@@ -817,71 +876,6 @@ function seedIfEmpty() {
     iso
   );
 
-  // Riders
-  insertUser.run(
-    'rider-1',
-    'Maya Lin',
-    '419-555-0210',
-    'maya.lin@example.com',
-    'rider',
-    null,
-    0,
-    '335 Glessner Ave, Mansfield, OH 44903',
-    '4242',
-    'Visa',
-    0,
-    0,
-    'driver-1',
-    0,
-    0,
-    0,
-    'Elena Rodriguez',
-    'Elena Rodriguez',
-    iso
-  );
-  insertUser.run(
-    'rider-2',
-    'Robert Miller',
-    '419-555-0233',
-    'robert.miller@example.com',
-    'rider',
-    null,
-    0,
-    '100 Reformatory Rd, Mansfield, OH 44905',
-    '8819',
-    'Mastercard',
-    0,
-    1, // Admin-verified Military discount
-    null,
-    0,
-    0,
-    0,
-    'Jack Hardy',
-    'Jack Hardy',
-    iso
-  );
-  insertUser.run(
-    'rider-3',
-    'Derek Vance',
-    '419-555-0277',
-    'derek.v@example.com',
-    'rider',
-    null,
-    0,
-    '412 W 4th St, Mansfield, OH 44902',
-    null,
-    null,
-    0,
-    0,
-    null,
-    1, // Blocked for unpaid No Car Seat ($50.00 flat) cash cancellation balance
-    50.0,
-    0,
-    null,
-    null,
-    iso
-  );
-
   const insertDriver = db.prepare(`
     INSERT INTO drivers (
       userId, name, phone, isAdminDriver, adminTitle, vehicleMake, vehicleModel, vehicleYear,
@@ -894,7 +888,7 @@ function seedIfEmpty() {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  // Main Admin Jack Hardy driver profile (all other drivers & Mandi are added by Jack via Onboarding)
+  // Main Admin Jack Hardy driver profile (starts at $0.00 — all other drivers & Mandi are added via Onboarding)
   insertDriver.run(
     'admin-2',
     'Jack Hardy',
@@ -911,8 +905,8 @@ function seedIfEmpty() {
     40.7689,
     -82.5021,
     5.0,
-    64,
-    'apple_maps',
+    0,
+    'google_maps',
     1,
     'verified',
     '2029-05-01',
@@ -923,329 +917,14 @@ function seedIfEmpty() {
     'verified',
     '2028-03-31',
     'OH_Reg_247JACK.pdf',
-    54.2,
     0,
-    12.0,
     0,
-    21.8,
-    5.0,
+    0,
+    0,
+    0,
+    0,
     0,
     0
-  );
-
-  // Sample completed ride + sample No Child Seat cancelled ride + blocked address + pending settlement
-  const insertRide = db.prepare(`
-    INSERT INTO rides (
-      id, riderId, riderName, riderPhone, isGuest, guestAdminApproved,
-      driverId, driverName, requestedDriverId, isSpecialRequest,
-      isScheduled, scheduledFor, scheduledAccepted,
-      pickupAddress, pickupLat, pickupLng, pickupDistanceFromMansfield,
-      dropoffAddress, dropoffLat, dropoffLng, dropoffDistanceFromMansfield,
-      stopsJson, currentStopIndex, distanceMiles, durationMinutes,
-      driverPickupMinutes, driverPickupMiles, paymentMethod, cashPaidUpfront,
-      receiptPreference, cardLast4, squareTransactionId, status, cancelReason,
-      cancelledBy, childSeatAcknowledged, riderOnWayOut, declinedByJson,
-      acceptedAt, arrivedAt, startedAt, completedAt, waitMinutes, waitFee,
-      baseMileageFee, baseTimeFee, pickupDistanceFee, outOfRangeFee, outOfRangeLabel,
-      bookingFee, discountType, discountAmount, squareProcessingFee,
-      tipAmount, tipPercent, totalFare, driverShare, companyShare,
-      cancelFee, cancelDriverShare, cancelCompanyShare,
-      refundAmount, refundReason, adminAdjustedNote, rating, ratingComment,
-      businessDate, createdAt
-    ) VALUES (
-      ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      ?, ?
-    )
-  `);
-
-  const earlier1 = new Date(now.getTime() - 95 * 60000).toISOString();
-  const earlier2 = new Date(now.getTime() - 42 * 60000).toISOString();
-
-  // Ride 1: Completed Mansfield -> Columbus Airport (shows $25 out-of-range fee 100% driver)
-  insertRide.run(
-    'ride-seed-1',
-    'rider-1',
-    'Maya Lin',
-    '419-555-0210',
-    0,
-    1,
-    'driver-1',
-    'Marcus Cole',
-    'driver-1',
-    1,
-    0,
-    null,
-    0,
-    '335 Glessner Ave, Mansfield, OH 44903',
-    40.7486,
-    -82.5236,
-    0.8,
-    '4600 International Gateway, Columbus, OH 43219',
-    39.998,
-    -82.8919,
-    56.1,
-    '[]',
-    -1,
-    68.4,
-    74,
-    6,
-    1.9,
-    'card',
-    0,
-    'both',
-    null,
-    null,
-    'completed',
-    null,
-    null,
-    1,
-    1,
-    '[]',
-    earlier1,
-    earlier1,
-    earlier1,
-    earlier2,
-    0,
-    0,
-    102.6,
-    37.0,
-    0,
-    25.0,
-    'Destination Outside 30-Mi Pickup Zone Fee ($25 — 100% Driver)',
-    2.5,
-    null,
-    0,
-    5.66,
-    21.45,
-    15,
-    194.21,
-    144.17,
-    44.38,
-    0,
-    0,
-    0,
-    0,
-    null,
-    null,
-    5,
-    'Smooth airport trip, super punctual.',
-    today,
-    earlier1
-  );
-
-  // Ride 2: Driver cancelled for "No Car Seat" ($50 flat fee, 75% driver = $37.50 / 25% company = $12.50, unpaid cash -> blocked!)
-  insertRide.run(
-    'ride-seed-2',
-    'rider-3',
-    'Derek Vance',
-    '419-555-0277',
-    0,
-    1,
-    'driver-2',
-    'Elena Rodriguez',
-    null,
-    0,
-    0,
-    null,
-    0,
-    '412 W 4th St, Mansfield, OH 44902',
-    40.7615,
-    -82.5265,
-    0.6,
-    '2209 Richland Mall, Ontario, OH 44906',
-    40.7668,
-    -82.5762,
-    3.2,
-    '[]',
-    -1,
-    3.9,
-    10,
-    5,
-    1.5,
-    'cash',
-    0,
-    'text',
-    null,
-    null,
-    'cancelled_driver',
-    'no_child_seat',
-    'driver',
-    1,
-    0,
-    '[]',
-    earlier2,
-    earlier2,
-    null,
-    earlier2,
-    0,
-    0,
-    4.88,
-    5.0,
-    0,
-    0,
-    null,
-    2.5,
-    null,
-    0,
-    0,
-    0,
-    null,
-    12.38,
-    0,
-    0,
-    50.0,
-    37.5,
-    12.5,
-    0,
-    null,
-    null,
-    null,
-    null,
-    today,
-    earlier2
-  );
-
-  // Cancellation log for Ride 2
-  db.prepare(`
-    INSERT INTO cancellation_logs (
-      id, rideId, driverId, driverName, riderId, riderName, pickupAddress,
-      reason, childrenWithoutSeat, attemptedEntryWithoutSeat, isOutOfRange,
-      totalFee, driverShare, companyShare, paymentMethod,
-      unpaidBlocked, reviewedByAdminId, reviewedAt, adminNotes, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'cancel-log-1',
-    'ride-seed-2',
-    'driver-2',
-    'Elena Rodriguez',
-    'rider-3',
-    'Derek Vance',
-    '412 W 4th St, Mansfield, OH 44902',
-    'no_child_seat',
-    1,
-    1,
-    0,
-    50.0,
-    37.5,
-    12.5,
-    'cash',
-    1,
-    null,
-    null,
-    null,
-    earlier2
-  );
-
-  // Blocked Address record for 412 W 4th St, Mansfield, OH 44902
-  db.prepare(`
-    INSERT INTO blocked_addresses (
-      id, address, normalizedAddress, balanceOwed, reason, riderId, riderName,
-      rideId, isBannedCustomer, createdAt, clearedAt, clearedByAdminId
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'block-seed-1',
-    '412 W 4th St, Mansfield, OH 44902',
-    normalizeAddress('412 W 4th St, Mansfield, OH 44902'),
-    50.0,
-    'Unpaid $50.00 No Car Seat flat fee (1 child × $50.00 — attempted to enter vehicle without a car seat; cash ride)',
-    'rider-3',
-    'Derek Vance',
-    'ride-seed-2',
-    0,
-    earlier2,
-    null,
-    null
-  );
-
-  // Pending End-of-Day Cash Settlement for Devon Brooks (locked until Admin marks paid)
-  db.prepare(`
-    INSERT INTO settlements (
-      id, driverId, driverName, businessDate, type, creditEarned, cashCollected,
-      netAmount, payoutMethod, atmFee, status, markedPaidByAdminId, markedPaidAt, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'settle-seed-1',
-    'driver-3',
-    'Devon Brooks',
-    today,
-    'end_of_day',
-    18.5,
-    74.0,
-    -55.5, // Driver owes $55.50 cash to company
-    'cash_paid_to_admin',
-    0,
-    'pending',
-    null,
-    null,
-    earlier2
-  );
-
-  // Seed Admin Chat message
-  db.prepare(`
-    INSERT INTO chat_messages (
-      id, threadKey, senderId, senderName, senderRole, rideId, message, relayNumber, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'chat-seed-1',
-    'rider-1',
-    'rider-1',
-    'Maya Lin',
-    'rider',
-    'ride-seed-1',
-    'Hi Supervisor, thank you for the ride to CMH today! Just confirming my ride receipt went to my email.',
-    HIDDEN_ADMIN_CHAT_RELAY,
-    earlier2
-  );
-  db.prepare(`
-    INSERT INTO chat_messages (
-      id, threadKey, senderId, senderName, senderRole, rideId, message, relayNumber, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'chat-seed-2',
-    'rider-1',
-    'admin-2',
-    'Jack Hardy (Supervisor)',
-    'admin',
-    'ride-seed-1',
-    'Confirmed Maya! Both your SMS and email ride receipts were sent.',
-    JACK_HARDY_PHONE,
-    iso
-  );
-
-  // Seed completed historical chat session for Maya Lin so queue starts clean
-  db.prepare(`
-    INSERT OR IGNORE INTO chat_sessions (
-      threadKey, customerId, customerName, customerRole, rideId, lastMessage,
-      status, assignedAdminId, assignedAdminName, linkedAdminPhone, queuedAt, acceptedAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    'rider-1',
-    'rider-1',
-    'Maya Lin',
-    'rider',
-    'ride-seed-1',
-    'Confirmed Maya! Both your SMS and email ride receipts were sent.',
-    'closed',
-    'admin-2',
-    'Jack Hardy',
-    JACK_HARDY_PHONE,
-    earlier2,
-    earlier2,
-    iso
   );
 }
 
@@ -1337,33 +1016,16 @@ backfillMissingReceiptNumbers();
   if (!rideCols.includes('cardBrand')) {
     db.exec('ALTER TABLE rides ADD COLUMN cardBrand TEXT');
   }
-  // Normalize paymentProvider to card, cash, or stripe and clear any legacy Square links/tokens
-  const clearParts = ["paymentProvider = CASE WHEN paymentMethod = 'cash' THEN 'cash' ELSE 'card' END"];
-  const whereParts = ["paymentProvider NOT IN ('card', 'cash', 'stripe')"];
-  if (rideCols.includes('squareTransactionId')) {
-    clearParts.push('squareTransactionId = NULL');
-    whereParts.push('squareTransactionId IS NOT NULL');
-  }
-  if (rideCols.includes('squareReceiptUrl')) {
-    clearParts.push('squareReceiptUrl = NULL');
-    whereParts.push('squareReceiptUrl IS NOT NULL');
-  }
+  // Normalize paymentProvider to card, cash, or square
   db.prepare(
-    `UPDATE rides SET ${clearParts.join(', ')} WHERE ${whereParts.join(' OR ')}`
+    "UPDATE rides SET paymentProvider = CASE WHEN paymentMethod = 'cash' THEN 'cash' ELSE 'card' END WHERE paymentProvider NOT IN ('card', 'cash', 'square')"
   ).run();
 }
-db.prepare("DELETE FROM app_settings WHERE LOWER(key) LIKE '%square%'").run();
 db.prepare(
-  "UPDATE settlements SET payoutMethod = 'direct_settlement' WHERE payoutMethod NOT IN ('direct_settlement', 'cash_pickup', 'cash_paid_to_admin', 'stripe_connect')"
+  "UPDATE settlements SET payoutMethod = 'direct_settlement' WHERE payoutMethod NOT IN ('direct_settlement', 'cash_pickup', 'cash_paid_to_admin')"
 ).run();
 
-// Ensure Main Admin Jack Hardy (admin-2) retains admin role & Supervisor title without overwriting custom personal info changes
-db.prepare(
-  "UPDATE users SET role = 'admin', adminTitle = COALESCE(NULLIF(adminTitle, ''), 'Supervisor') WHERE id = 'admin-2'"
-).run();
-db.prepare(
-  "UPDATE drivers SET adminTitle = COALESCE(NULLIF(adminTitle, ''), 'Supervisor') WHERE userId = 'admin-2'"
-).run();
+// Preserve all Admin & Driver onboarding/profile fields exactly as saved by Admins (never overwrite on startup)
 db.prepare(
   "UPDATE chat_messages SET senderName = 'Jack Hardy (Supervisor)', senderRole = 'admin' WHERE id = 'chat-seed-2'"
 ).run();
@@ -1401,23 +1063,29 @@ db.prepare(
 db.prepare(
   "UPDATE admin_activity_logs SET adminRole = 'co_admin' WHERE id = 'act-seed-3' AND adminId = 'admin-1'"
 ).run();
-db.prepare(
-  "UPDATE users SET referredByName = 'Mandi Bonnette' WHERE referredByName IN ('Sarah Vance', 'Mandi')"
-).run();
-db.prepare(
-  "UPDATE users SET referredByEmployee = 'Mandi Bonnette' WHERE referredByEmployee IN ('Sarah Vance', 'Mandi')"
-).run();
-db.prepare(
-  "UPDATE drivers SET inPersonVerifiedByAdmin = 'Mandi Bonnette' WHERE inPersonVerifiedByAdmin IN ('Sarah Vance', 'Mandi')"
-).run();
-db.prepare(
-  "UPDATE password_reset_requests SET handledByAdminName = 'Mandi Bonnette' WHERE handledByAdminName IN ('Sarah Vance', 'Mandi')"
-).run();
-
 const DEFAULT_RIDER_RESET_PASSWORD = '247RidesGuest';
 const FORGOTTEN_STAFF_RESET_PASSWORD = 'Driver247';
 const MAIN_ADMIN_DEFAULT_SCRYPT_HASH =
-  '94d169a58947d1ff21f27220ba2bcf8c:244f81f0f31f19bf175cb84fee905485e9bbd09593ce4fec24c112e985c37d4f3be3d4f72b4bc7323546b5646492e48344cc9ab6d9d046d21782bb9574778075';
+  'd70438c479034af25efffc4b5c8e666a:600879626476af7ae4f0d26f5ff52212503bae940b92bdea691ff399e44249d9ddacdfe44d659cef1c8ef8332b384c60375505998ae82135f786c4cc8a2a06d7';
+
+const LEGACY_SANDBOX_RIDER_IDS = new Set(['rider-1', 'rider-2', 'rider-3']);
+const LEGACY_SANDBOX_RIDER_PHONES = new Set(['4195550210', '4195550233', '4195550277']);
+
+function isLegacySandboxRiderRecord(
+  id: string | null | undefined,
+  email?: string | null,
+  phone?: string | null
+): boolean {
+  const cleanId = String(id || '').trim();
+  if (!LEGACY_SANDBOX_RIDER_IDS.has(cleanId)) return false;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const normPhone = normalizePhoneDigits(String(phone || ''));
+  return (
+    cleanEmail.endsWith('@example.com') ||
+    LEGACY_SANDBOX_RIDER_PHONES.has(normPhone) ||
+    (!cleanEmail && !normPhone)
+  );
+}
 
 // ---- PASSWORD HASHING (scrypt + random salt + timing-safe compare) ----
 function hashPassword(plain: string): string {
@@ -1440,49 +1108,92 @@ function verifyPassword(plain: string, stored: string | null | undefined): boole
   }
 }
 
-// One-time migration: Set Main Admin Jack Hardy's (6145124390) stored password hash without overwriting future personal updates
+// One-time permanent removal of ONLY the 3 legacy demo seed riders (Maya Lin, Robert Miller, Derek Vance)
+// and their seed rides/logs/chats. Never touches any real rider, driver, or admin account.
 {
-  const jackPwdMigrated = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'jack_password_v1'")
+  const purgedLegacyRiders = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'purged_legacy_sandbox_riders_v1'")
     .get() as { value?: string } | undefined;
-  if (jackPwdMigrated?.value !== '1') {
-    const envInitial = (process.env.MAIN_ADMIN_INITIAL_PASSWORD || '').trim();
-    const initialHash = envInitial ? hashPassword(envInitial) : MAIN_ADMIN_DEFAULT_SCRYPT_HASH;
-    db.prepare(
-      "UPDATE users SET phone = '614-512-4390', role = 'admin', passwordHash = ?, mustChangePassword = 0 WHERE id = 'admin-2'"
-    ).run(initialHash);
-    db.prepare(
-      "INSERT INTO app_settings (key, value, updatedAt) VALUES ('jack_password_v1', '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
-    ).run(new Date().toISOString());
+  if (purgedLegacyRiders?.value !== '1') {
+    const purgeTx = db.transaction(() => {
+      const legacyCandidates = db
+        .prepare("SELECT id, email, phone FROM users WHERE id IN ('rider-1', 'rider-2', 'rider-3') AND role = 'rider'")
+        .all() as Array<{ id: string; email: string | null; phone: string | null }>;
+      const confirmedIds = legacyCandidates
+        .filter((r) => isLegacySandboxRiderRecord(r.id, r.email, r.phone))
+        .map((r) => r.id);
+
+      for (const rid of confirmedIds) {
+        db.prepare('DELETE FROM persistent_sessions WHERE userId = ?').run(rid);
+        db.prepare('DELETE FROM password_reset_requests WHERE driverId = ?').run(rid);
+        db.prepare('DELETE FROM blocked_addresses WHERE riderId = ?').run(rid);
+        db.prepare('DELETE FROM chat_messages WHERE threadKey = ? OR threadKey = ? OR senderId = ?').run(
+          rid,
+          `pwreset-${rid}`,
+          rid
+        );
+        db.prepare('DELETE FROM chat_sessions WHERE customerId = ? OR threadKey = ? OR threadKey = ?').run(
+          rid,
+          rid,
+          `pwreset-${rid}`
+        );
+        db.prepare('DELETE FROM cancellation_logs WHERE riderId = ?').run(rid);
+        db.prepare('DELETE FROM rides WHERE riderId = ?').run(rid);
+        db.prepare("DELETE FROM users WHERE id = ? AND role = 'rider'").run(rid);
+      }
+
+      // Clean any orphaned legacy seed records tied to those 3 demo riders
+      db.prepare("DELETE FROM blocked_addresses WHERE id = 'block-seed-1' AND riderId IN ('rider-1', 'rider-2', 'rider-3')").run();
+      db.prepare("DELETE FROM cancellation_logs WHERE id = 'cancel-log-1' AND riderId IN ('rider-1', 'rider-2', 'rider-3')").run();
+      db.prepare("DELETE FROM rides WHERE id IN ('ride-seed-1', 'ride-seed-2') AND riderId IN ('rider-1', 'rider-2', 'rider-3')").run();
+
+      db.prepare(
+        "INSERT INTO app_settings (key, value, updatedAt) VALUES ('purged_legacy_sandbox_riders_v1', '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
+      ).run(new Date().toISOString());
+    });
+    purgeTx();
+    flushDatabaseToDisk();
   }
 }
 
-// One-time migration: Remove pre-seeded sample drivers & pre-seeded admin-1 so Main Admin Jack adds all drivers & Mandi via Onboarding
+// One-time startup cleanup: remove any orphaned "Dual Staff Test" chat records so Supervisor Chat runs cleanly in LIVE mode
 {
-  const rosterCleaned = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'clean_staff_roster_v1'")
+  const dualStaffCleaned = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'cleanup_dual_staff_test_chat_v1'")
     .get() as { value?: string } | undefined;
-  if (rosterCleaned?.value !== '1') {
-    const legacyIds = [
-      'admin-1',
-      'driver-1',
-      'driver-2',
-      'driver-3',
-      'driver-4',
-      'driver-1795759125403-qdsmo',
-      'driver-1795997769543-0ge4s',
-      'rider-1795997769179-vkq9n',
-    ];
-    for (const lid of legacyIds) {
-      db.prepare('DELETE FROM driver_safety_checklists WHERE driverId = ?').run(lid);
-      db.prepare('DELETE FROM driver_status_logs WHERE driverId = ?').run(lid);
-      db.prepare('DELETE FROM driver_doc_reminders WHERE driverId = ?').run(lid);
-      db.prepare('DELETE FROM drivers WHERE userId = ?').run(lid);
-      db.prepare('DELETE FROM users WHERE id = ?').run(lid);
-    }
+  if (dualStaffCleaned?.value !== '1') {
     db.prepare(
-      "INSERT INTO app_settings (key, value, updatedAt) VALUES ('clean_staff_roster_v1', '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
+      "DELETE FROM chat_messages WHERE threadKey = 'driver-1795997769543-0ge4s' OR senderId = 'driver-1795997769543-0ge4s' OR LOWER(senderName) = 'dual staff test'"
+    ).run();
+    db.prepare(
+      "DELETE FROM chat_sessions WHERE threadKey = 'driver-1795997769543-0ge4s' OR customerId = 'driver-1795997769543-0ge4s' OR LOWER(customerName) = 'dual staff test'"
+    ).run();
+    db.prepare(
+      "INSERT INTO app_settings (key, value, updatedAt) VALUES ('cleanup_dual_staff_test_chat_v1', '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
     ).run(new Date().toISOString());
+    flushDatabaseToDisk();
+  }
+}
+
+// One-time migration to apply Main Admin Jack Hardy's updated Admin & Driver password hash (both portals share admin-2's hash)
+{
+  const jackPwdMigrated = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'jack_password_v4'")
+    .get() as { value?: string } | undefined;
+  if (jackPwdMigrated?.value !== '1') {
+    db.prepare(
+      "UPDATE users SET passwordHash = ?, phone = ?, mustChangePassword = 0, oneTimeResetPending = 0, isBanned = 0, isBlocked = 0 WHERE id = 'admin-2'"
+    ).run(MAIN_ADMIN_DEFAULT_SCRYPT_HASH, JACK_HARDY_PHONE);
+    db.prepare(
+      "UPDATE drivers SET phone = ?, isApproved = 1, blockedFromAllApps = 0, employmentStatus = 'active', docsExpiredLocked = 0 WHERE userId = 'admin-2'"
+    ).run(JACK_HARDY_PHONE);
+    const nowIso = new Date().toISOString();
+    for (const key of ['jack_password_v4', 'jack_password_v3', 'jack_password_v2', 'jack_password_v1']) {
+      db.prepare(
+        "INSERT INTO app_settings (key, value, updatedAt) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
+      ).run(key, nowIso);
+    }
+    flushDatabaseToDisk();
   }
 }
 
@@ -1502,19 +1213,408 @@ interface DriverSession {
   role: UserRole;
   mustChangePassword: boolean;
   createdAt: number;
+  lastActiveAt: number;
 }
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // Used for Rider sessions; Driver & Admin online sessions stay active until explicit sign-out
+const DRIVER_SESSION_COOKIE = 'rides247_driver_sid';
+const ADMIN_SESSION_COOKIE = 'rides247_admin_sid';
+const DAILY_SAFETY_COOKIE = 'rides247_daily_safety';
+const PERSISTENT_COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 365; // 1 year (only cleared on explicit Sign Out or Admin revocation)
+const DAILY_SAFETY_COOKIE_MAX_AGE_SEC = 60 * 60 * 48; // 48h transport TTL (strictly validated against Mansfield, Ohio businessDate)
+const DAILY_SAFETY_HMAC_SECRET =
+  process.env.SESSION_SECRET ||
+  process.env.GOOGLE_CLOUD_PROJECT ||
+  '247rides-mansfield-daily-safety-receipt-v1';
+
 const driverSessions = new Map<string, DriverSession>();
 
-function createDriverSession(userId: string, role: UserRole, mustChangePassword: boolean): string {
-  const token = crypto.randomBytes(32).toString('hex');
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function isEmbeddedIframeRequest(req?: express.Request): boolean {
+  if (!req) return false;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (secFetchDest === 'iframe' || secFetchSite === 'cross-site') return true;
+  if (host.includes('ais-dev-') || host.includes('ais-pre-')) return true;
+  return false;
+}
+
+function buildCookieAttributes(maxAgeSec: number, req?: express.Request): string {
+  // Top-level live mobile PWAs (https://247rides.ai.studio) use SameSite=Lax so iOS Safari & Android Chrome
+  // never drop session cookies when the phone locks or sleeps. Embedded preview iframes use SameSite=None; Partitioned.
+  if (isEmbeddedIframeRequest(req)) {
+    return `Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  }
+  return `Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function setPersistentSessionCookie(
+  res: express.Response | undefined,
+  name: string,
+  token: string,
+  req?: express.Request
+) {
+  if (!res) return;
+  res.append(
+    'Set-Cookie',
+    `${name}=${encodeURIComponent(token)}; ${buildCookieAttributes(PERSISTENT_COOKIE_MAX_AGE_SEC, req)}`
+  );
+}
+
+function clearPersistentSessionCookie(
+  res: express.Response | undefined,
+  name: string,
+  req?: express.Request
+) {
+  if (!res) return;
+  res.append(
+    'Set-Cookie',
+    `${name}=; ${buildCookieAttributes(0, req)}`
+  );
+}
+
+type DailySafetyCookieMap = Record<string, { b: string; t: string }>;
+
+function signDailySafetyPayload(payloadB64: string): string {
+  return crypto
+    .createHmac('sha256', DAILY_SAFETY_HMAC_SECRET)
+    .update(payloadB64)
+    .digest('hex');
+}
+
+function parseSignedDailySafetyCookie(req: express.Request | undefined): DailySafetyCookieMap {
+  if (!req) return {};
+  const raw = parseCookies(req)[DAILY_SAFETY_COOKIE];
+  if (!raw || !raw.includes('.')) return {};
+  const dotIdx = raw.lastIndexOf('.');
+  const payloadB64 = raw.slice(0, dotIdx);
+  const sigHex = raw.slice(dotIdx + 1);
+  if (!payloadB64 || !sigHex) return {};
+  try {
+    const expectedHex = signDailySafetyPayload(payloadB64);
+    const sigBuf = Buffer.from(sigHex, 'hex');
+    const expBuf = Buffer.from(expectedHex, 'hex');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return {};
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const today = getBusinessDateString();
+    const cleaned: DailySafetyCookieMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        v &&
+        typeof v === 'object' &&
+        typeof (v as { b?: unknown }).b === 'string' &&
+        typeof (v as { t?: unknown }).t === 'string' &&
+        (v as { b: string }).b === today
+      ) {
+        cleaned[k] = {
+          b: (v as { b: string }).b,
+          t: (v as { t: string }).t,
+        };
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function setSignedDailySafetyCookie(
+  req: express.Request | undefined,
+  res: express.Response | undefined,
+  driverId: string,
+  businessDate: string,
+  completedAt: string
+) {
+  if (!res) return;
+  const existing = parseSignedDailySafetyCookie(req);
+  const nextMap: DailySafetyCookieMap = {};
+  const today = getBusinessDateString();
+  for (const [k, v] of Object.entries(existing)) {
+    if (v.b === today) nextMap[k] = v;
+  }
+  if (businessDate === today) {
+    nextMap[driverId] = { b: businessDate, t: completedAt };
+  }
+  const trimmedEntries = Object.entries(nextMap).slice(-6);
+  const payloadB64 = Buffer.from(JSON.stringify(Object.fromEntries(trimmedEntries)), 'utf8').toString(
+    'base64url'
+  );
+  const sigHex = signDailySafetyPayload(payloadB64);
+  res.append(
+    'Set-Cookie',
+    `${DAILY_SAFETY_COOKIE}=${encodeURIComponent(`${payloadB64}.${sigHex}`)}; ${buildCookieAttributes(DAILY_SAFETY_COOKIE_MAX_AGE_SEC, req)}`
+  );
+}
+
+/**
+ * Checks whether a driver has completed today's 5-point vehicle inspection (once per Mansfield, Ohio business day).
+ * If the container restarted or republished mid-day and SQLite lost today's row, automatically restores it
+ * from the tamper-proof HMAC-signed HttpOnly cookie so drivers NEVER get re-prompted on the same business day.
+ */
+function getDriverTodaySafetyChecklist(
+  driverId: string,
+  req?: express.Request,
+  res?: express.Response
+): Record<string, unknown> | undefined {
+  const businessDate = getBusinessDateString();
+  let row = db
+    .prepare(
+      'SELECT * FROM driver_safety_checklists WHERE driverId = ? AND allPassed = 1 AND businessDate = ? ORDER BY completedAt DESC LIMIT 1'
+    )
+    .get(driverId, businessDate) as Record<string, unknown> | undefined;
+
+  if (row) {
+    if (res) {
+      setSignedDailySafetyCookie(
+        req,
+        res,
+        driverId,
+        String(row.businessDate || businessDate),
+        String(row.completedAt)
+      );
+    }
+    return row;
+  }
+
+  if (req) {
+    const cookieEntry = parseSignedDailySafetyCookie(req)[driverId];
+    if (cookieEntry && cookieEntry.b === businessDate) {
+      const driver = db.prepare('SELECT * FROM drivers WHERE userId = ?').get(driverId) as
+        | Record<string, unknown>
+        | undefined;
+      if (driver) {
+        const checklistId = makeId('safety');
+        const vehicleSummary = `${String(driver.vehicleColor || '').trim()} ${String(
+          driver.vehicleYear || ''
+        ).trim()} ${String(driver.vehicleMake || '').trim()} ${String(
+          driver.vehicleModel || ''
+        ).trim()}`.trim();
+        const completedAt = cookieEntry.t || new Date().toISOString();
+        db.prepare(`
+          INSERT OR IGNORE INTO driver_safety_checklists (
+            id, driverId, driverName, vehicleSummary, licensePlate, businessDate,
+            tiresAndBrakesOk, lightsAndSignalsOk, seatbeltsAndRestraintsOk,
+            mirrorsAndWindshieldOk, interiorCleanAndOdorFreeOk, allPassed, notes, completedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 1, 1, 1, NULL, ?)
+        `).run(
+          checklistId,
+          driverId,
+          String(driver.name || '').trim(),
+          vehicleSummary,
+          String(driver.licensePlate || '').trim(),
+          businessDate,
+          completedAt
+        );
+        flushDatabaseToDisk();
+        row = db
+          .prepare(
+            'SELECT * FROM driver_safety_checklists WHERE driverId = ? AND allPassed = 1 AND businessDate = ? ORDER BY completedAt DESC LIMIT 1'
+          )
+          .get(driverId, businessDate) as Record<string, unknown> | undefined;
+      }
+    }
+  }
+
+  return row;
+}
+
+function hydrateAllTodaySafetyChecklistsFromCookie(req: express.Request): void {
+  const map = parseSignedDailySafetyCookie(req);
+  for (const driverId of Object.keys(map)) {
+    getDriverTodaySafetyChecklist(driverId, req);
+  }
+}
+
+const SESSION_SIGNING_SECRET =
+  process.env.SESSION_SECRET ||
+  process.env.GOOGLE_CLOUD_PROJECT ||
+  '247rides-mansfield-persistent-session-hmac-v2';
+
+const revokedDriverBefore = new Map<string, number>();
+const revokedAdminBefore = new Map<string, number>();
+
+interface SignedSessionPayload {
+  k: 'driver' | 'admin';
+  u: string;
+  r: UserRole;
+  p: string;
+  m: 0 | 1;
+  iat: number;
+  jti: string;
+}
+
+function getUserPasswordBindingPrefix(userId: string): string {
+  const row = db
+    .prepare('SELECT passwordHash FROM users WHERE id = ?')
+    .get(userId) as { passwordHash?: string | null } | undefined;
+  return String(row?.passwordHash || '').slice(0, 16);
+}
+
+function createSignedSessionToken(
+  sessionKind: 'driver' | 'admin',
+  userId: string,
+  role: UserRole,
+  mustChangePassword: boolean,
+  now: number
+): string {
+  const payload: SignedSessionPayload = {
+    k: sessionKind,
+    u: userId,
+    r: role,
+    p: getUserPasswordBindingPrefix(userId),
+    m: mustChangePassword ? 1 : 0,
+    iat: now,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigHex = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(`v2.${payloadB64}`)
+    .digest('hex');
+  return `v2.${payloadB64}.${sigHex}`;
+}
+
+function verifySignedSessionToken(
+  token: string,
+  expectedKind: 'driver' | 'admin'
+): SignedSessionPayload | null {
+  if (!token.startsWith('v2.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigHex] = parts;
+  if (!payloadB64 || !sigHex) return null;
+  try {
+    const expectedHex = crypto
+      .createHmac('sha256', SESSION_SIGNING_SECRET)
+      .update(`v2.${payloadB64}`)
+      .digest('hex');
+    const sigBuf = Buffer.from(sigHex, 'hex');
+    const expBuf = Buffer.from(expectedHex, 'hex');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<SignedSessionPayload>;
+    if (
+      !parsed ||
+      parsed.k !== expectedKind ||
+      typeof parsed.u !== 'string' ||
+      !parsed.u ||
+      typeof parsed.r !== 'string' ||
+      typeof parsed.iat !== 'number'
+    ) {
+      return null;
+    }
+    // Check explicit revocation table
+    const isRevoked = db
+      .prepare('SELECT 1 FROM revoked_sessions WHERE tokenHash = ? LIMIT 1')
+      .get(hashSessionToken(token));
+    if (isRevoked) return null;
+
+    const revokedCutoff =
+      expectedKind === 'driver'
+        ? revokedDriverBefore.get(parsed.u) || 0
+        : revokedAdminBefore.get(parsed.u) || 0;
+    if (parsed.iat < revokedCutoff) return null;
+
+    return {
+      k: expectedKind,
+      u: parsed.u,
+      r: parsed.r as UserRole,
+      p: typeof parsed.p === 'string' ? parsed.p : '',
+      m: parsed.m === 1 ? 1 : 0,
+      iat: parsed.iat,
+      jti: typeof parsed.jti === 'string' ? parsed.jti : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistSessionRow(
+  token: string,
+  sessionKind: 'driver' | 'admin',
+  userId: string,
+  role: string,
+  mustChangePassword: boolean,
+  now: number
+) {
+  db.prepare(`
+    INSERT INTO persistent_sessions (tokenHash, sessionKind, userId, role, mustChangePassword, createdAt, lastActiveAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(tokenHash) DO UPDATE SET
+      mustChangePassword = excluded.mustChangePassword,
+      lastActiveAt = excluded.lastActiveAt
+  `).run(hashSessionToken(token), sessionKind, userId, role, mustChangePassword ? 1 : 0, now, now);
+}
+
+function deletePersistentSessionToken(token: string) {
+  const tokenHash = hashSessionToken(token);
+  db.prepare('DELETE FROM persistent_sessions WHERE tokenHash = ?').run(tokenHash);
+  db.prepare(
+    'INSERT OR REPLACE INTO revoked_sessions (tokenHash, revokedAt) VALUES (?, ?)'
+  ).run(tokenHash, Date.now());
+}
+
+function updatePersistentSessionPasswordFlag(token: string, mustChangePassword: boolean) {
+  db.prepare('UPDATE persistent_sessions SET mustChangePassword = ?, lastActiveAt = ? WHERE tokenHash = ?').run(
+    mustChangePassword ? 1 : 0,
+    Date.now(),
+    hashSessionToken(token)
+  );
+}
+
+function touchPersistentSession(token: string, now: number) {
+  db.prepare('UPDATE persistent_sessions SET lastActiveAt = ? WHERE tokenHash = ?').run(
+    now,
+    hashSessionToken(token)
+  );
+}
+
+function createDriverSession(
+  userId: string,
+  role: UserRole,
+  mustChangePassword: boolean,
+  res?: express.Response,
+  req?: express.Request
+): string {
+  const now = Date.now();
+  const token = createSignedSessionToken('driver', userId, role, mustChangePassword, now);
   driverSessions.set(token, {
     userId,
     role,
     mustChangePassword,
-    createdAt: Date.now(),
+    createdAt: now,
+    lastActiveAt: now,
   });
+  persistSessionRow(token, 'driver', userId, role, mustChangePassword, now);
+  setPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, token, req);
   return token;
 }
 
@@ -1525,38 +1625,113 @@ function extractBearerToken(req: express.Request): string | null {
   return token.length > 0 ? token : null;
 }
 
-function getBearerSession(req: express.Request): { token: string; session: DriverSession } | null {
-  const token = extractBearerToken(req);
-  if (!token) return null;
-  const session = driverSessions.get(token);
-  if (!session) return null;
-  if (Date.now() - session.createdAt > SESSION_TTL_MS) {
+function lookupDriverSessionByToken(token: string): DriverSession | null {
+  const now = Date.now();
+  const tokenHash = hashSessionToken(token);
+  const explicitlyRevoked = db
+    .prepare('SELECT 1 FROM revoked_sessions WHERE tokenHash = ? LIMIT 1')
+    .get(tokenHash);
+  if (explicitlyRevoked) {
     driverSessions.delete(token);
     return null;
   }
+
+  let session = driverSessions.get(token);
+  if (!session) {
+    const row = db
+      .prepare(
+        "SELECT userId, role, mustChangePassword, createdAt, lastActiveAt FROM persistent_sessions WHERE tokenHash = ? AND sessionKind = 'driver'"
+      )
+      .get(tokenHash) as
+      | { userId: string; role: string; mustChangePassword: number; createdAt: number; lastActiveAt: number }
+      | undefined;
+    if (row) {
+      session = {
+        userId: row.userId,
+        role: row.role as UserRole,
+        mustChangePassword: Boolean(row.mustChangePassword),
+        createdAt: row.createdAt,
+        lastActiveAt: now,
+      };
+      driverSessions.set(token, session);
+      touchPersistentSession(token, now);
+      return session;
+    }
+
+    // Self-healing fallback: if container scaled down / restarted / republished, verify signed v2 token against live DB
+    const verified = verifySignedSessionToken(token, 'driver');
+    if (!verified) return null;
+    const userRow = db
+      .prepare('SELECT id, role, isBanned, passwordHash, mustChangePassword FROM users WHERE id = ?')
+      .get(verified.u) as
+      | { id: string; role: string; isBanned?: number; passwordHash?: string | null; mustChangePassword?: number }
+      | undefined;
+    const drvRow = db
+      .prepare('SELECT userId, blockedFromAllApps, employmentStatus FROM drivers WHERE userId = ?')
+      .get(verified.u) as
+      | { userId: string; blockedFromAllApps?: number; employmentStatus?: string }
+      | undefined;
+    if (
+      !userRow ||
+      !drvRow ||
+      Boolean(userRow.isBanned) ||
+      Boolean(drvRow.blockedFromAllApps) ||
+      drvRow.employmentStatus === 'terminated'
+    ) {
+      return null;
+    }
+    const currentPwdPrefix = String(userRow.passwordHash || '').slice(0, 16);
+    if (verified.p && currentPwdPrefix && verified.p !== currentPwdPrefix) {
+      return null;
+    }
+    session = {
+      userId: userRow.id,
+      role: userRow.role as UserRole,
+      mustChangePassword: Boolean(userRow.mustChangePassword),
+      createdAt: verified.iat,
+      lastActiveAt: now,
+    };
+    driverSessions.set(token, session);
+    persistSessionRow(token, 'driver', session.userId, session.role, session.mustChangePassword, now);
+    return session;
+  }
+  // Never expire Driver sessions while online — slide lastActiveAt forward
+  if (now - session.lastActiveAt > 60_000) {
+    session.lastActiveAt = now;
+    touchPersistentSession(token, now);
+  }
+  return session;
+}
+
+function getBearerSession(req: express.Request): { token: string; session: DriverSession } | null {
+  const token = extractBearerToken(req) || parseCookies(req)[DRIVER_SESSION_COOKIE] || null;
+  if (!token) return null;
+  const session = lookupDriverSessionByToken(token);
+  if (!session) return null;
   return { token, session };
 }
 
 function revokeSessionsForUser(userId: string) {
+  const now = Date.now();
+  revokedDriverBefore.set(userId, now);
   for (const [tok, sess] of driverSessions.entries()) {
     if (sess.userId === userId) {
       driverSessions.delete(tok);
     }
   }
+  db.prepare("DELETE FROM persistent_sessions WHERE sessionKind = 'driver' AND userId = ?").run(userId);
 }
 
 function hasActiveDriverSessionForUser(userId: string): boolean {
-  const now = Date.now();
-  for (const [tok, sess] of driverSessions.entries()) {
-    if (now - sess.createdAt > SESSION_TTL_MS) {
-      driverSessions.delete(tok);
-      continue;
-    }
+  for (const sess of driverSessions.values()) {
     if (sess.userId === userId) {
       return true;
     }
   }
-  return false;
+  const row = db
+    .prepare("SELECT 1 FROM persistent_sessions WHERE sessionKind = 'driver' AND userId = ? LIMIT 1")
+    .get(userId);
+  return Boolean(row);
 }
 
 function requireDriverSession(
@@ -1604,6 +1779,7 @@ interface AdminSession {
   role: 'admin' | 'co_admin';
   mustChangePassword: boolean;
   createdAt: number;
+  lastActiveAt: number;
 }
 
 const adminSessions = new Map<string, AdminSession>();
@@ -1611,47 +1787,115 @@ const adminSessions = new Map<string, AdminSession>();
 function createAdminSession(
   userId: string,
   role: 'admin' | 'co_admin',
-  mustChangePassword = false
+  mustChangePassword = false,
+  res?: express.Response,
+  req?: express.Request
 ): string {
-  const token = crypto.randomBytes(32).toString('hex');
-  adminSessions.set(token, { userId, role, mustChangePassword, createdAt: Date.now() });
+  const now = Date.now();
+  const token = createSignedSessionToken('admin', userId, role, mustChangePassword, now);
+  adminSessions.set(token, { userId, role, mustChangePassword, createdAt: now, lastActiveAt: now });
+  persistSessionRow(token, 'admin', userId, role, mustChangePassword, now);
+  setPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, token, req);
   return token;
+}
+
+function lookupAdminSessionByToken(token: string): AdminSession | null {
+  const now = Date.now();
+  const tokenHash = hashSessionToken(token);
+  const explicitlyRevoked = db
+    .prepare('SELECT 1 FROM revoked_sessions WHERE tokenHash = ? LIMIT 1')
+    .get(tokenHash);
+  if (explicitlyRevoked) {
+    adminSessions.delete(token);
+    return null;
+  }
+
+  let session = adminSessions.get(token);
+  if (!session) {
+    const row = db
+      .prepare(
+        "SELECT userId, role, mustChangePassword, createdAt, lastActiveAt FROM persistent_sessions WHERE tokenHash = ? AND sessionKind = 'admin'"
+      )
+      .get(tokenHash) as
+      | { userId: string; role: string; mustChangePassword: number; createdAt: number; lastActiveAt: number }
+      | undefined;
+    if (row) {
+      session = {
+        userId: row.userId,
+        role: row.role === 'co_admin' ? 'co_admin' : 'admin',
+        mustChangePassword: Boolean(row.mustChangePassword),
+        createdAt: row.createdAt,
+        lastActiveAt: now,
+      };
+      adminSessions.set(token, session);
+      touchPersistentSession(token, now);
+      return session;
+    }
+
+    // Self-healing fallback: verify signed v2 Admin token against live DB across restarts/republishes
+    const verified = verifySignedSessionToken(token, 'admin');
+    if (!verified) return null;
+    const userRow = db
+      .prepare("SELECT id, role, isBanned, passwordHash, mustChangePassword FROM users WHERE id = ? AND role IN ('admin', 'co_admin')")
+      .get(verified.u) as
+      | { id: string; role: string; isBanned?: number; passwordHash?: string | null; mustChangePassword?: number }
+      | undefined;
+    if (!userRow || Boolean(userRow.isBanned)) {
+      return null;
+    }
+    const currentPwdPrefix = String(userRow.passwordHash || '').slice(0, 16);
+    if (verified.p && currentPwdPrefix && verified.p !== currentPwdPrefix) {
+      return null;
+    }
+    session = {
+      userId: userRow.id,
+      role: userRow.role === 'co_admin' ? 'co_admin' : 'admin',
+      mustChangePassword: Boolean(userRow.mustChangePassword),
+      createdAt: verified.iat,
+      lastActiveAt: now,
+    };
+    adminSessions.set(token, session);
+    persistSessionRow(token, 'admin', session.userId, session.role, session.mustChangePassword, now);
+    return session;
+  }
+  // Never expire Admin sessions while online — slide lastActiveAt forward
+  if (now - session.lastActiveAt > 60_000) {
+    session.lastActiveAt = now;
+    touchPersistentSession(token, now);
+  }
+  return session;
 }
 
 function getAdminBearerSession(
   req: express.Request
 ): { token: string; session: AdminSession } | null {
-  const token = extractBearerToken(req);
+  const token = extractBearerToken(req) || parseCookies(req)[ADMIN_SESSION_COOKIE] || null;
   if (!token) return null;
-  const session = adminSessions.get(token);
+  const session = lookupAdminSessionByToken(token);
   if (!session) return null;
-  if (Date.now() - session.createdAt > SESSION_TTL_MS) {
-    adminSessions.delete(token);
-    return null;
-  }
   return { token, session };
 }
 
 function revokeAdminSessionsForUser(userId: string) {
+  revokedAdminBefore.set(userId, Date.now());
   for (const [tok, sess] of adminSessions.entries()) {
     if (sess.userId === userId) {
       adminSessions.delete(tok);
     }
   }
+  db.prepare("DELETE FROM persistent_sessions WHERE sessionKind = 'admin' AND userId = ?").run(userId);
 }
 
 function hasActiveAdminSessionForUser(userId: string): boolean {
-  const now = Date.now();
-  for (const [tok, sess] of adminSessions.entries()) {
-    if (now - sess.createdAt > SESSION_TTL_MS) {
-      adminSessions.delete(tok);
-      continue;
-    }
+  for (const sess of adminSessions.values()) {
     if (sess.userId === userId) {
       return true;
     }
   }
-  return false;
+  const row = db
+    .prepare("SELECT 1 FROM persistent_sessions WHERE sessionKind = 'admin' AND userId = ? LIMIT 1")
+    .get(userId);
+  return Boolean(row);
 }
 
 function sanitizeFacePhotoDataUrl(value: unknown): string | null {
@@ -1683,100 +1927,126 @@ function requireAdminSession(req: express.Request, res: express.Response): UserA
   const admin = isAdminUser(found.session.userId);
   if (!admin) {
     adminSessions.delete(found.token);
+    deletePersistentSessionToken(found.token);
     res.status(403).json({ error: 'Admin authorization required.' });
     return null;
   }
   return admin;
 }
 
-// Strict Main Supervisor Guard: Only Main Admin Jack Hardy (admin-2, role === 'admin')
-// Protects Driver/Admin Onboarding, Activity Log, and 12-Month Archives
-function requireMainAdminSession(req: express.Request, res: express.Response): UserAccount | null {
+// Full Admin Guard: Main Admin Jack Hardy AND Mandi (plus any non-limited Full Admin).
+// Strictly blocks Gage & Alex (who are limited to Live Fleet / Queue Moving, Riders, and refunds up to $25.00).
+function requireFullAdminSession(req: express.Request, res: express.Response): UserAccount | null {
   const admin = requireAdminSession(req, res);
   if (!admin) return null;
-  if (admin.role !== 'admin' || admin.id !== 'admin-2') {
+  if (isLimitedChatRefundAdmin(admin) || !isFullAdminAccount(admin)) {
     res.status(403).json({
       error:
-        'Access restricted: This Admin Portal section is limited to Main Admin Jack Hardy.',
+        'Admin Only Access: Admin Only accounts are limited to Live Fleet (Drivers Available & Queue Moving), Riders, and refunds up to $25.00. Contact Mandi or Jack for full Admin actions.',
     });
     return null;
   }
   return admin;
 }
 
-// Supervisor Chat Guard: Any authorized Admin (Main Admin Jack Hardy and onboarded Co-Admins such as Mandi Bonnette)
+// Full Supervisor Guard: Main Admin Jack Hardy & Mandi (full Admin responsibilities across Onboarding, Activity Log, 12-Month Archives, Fleet, Compliance)
+function requireMainAdminSession(req: express.Request, res: express.Response): UserAccount | null {
+  return requireFullAdminSession(req, res);
+}
+
+// Supervisor Chat Guard: Full Admins Only (Jack Hardy & Mandi Bonnette)
 function requireSupervisorChatSession(
   req: express.Request,
   res: express.Response
 ): UserAccount | null {
-  const admin = requireAdminSession(req, res);
-  if (!admin) return null;
-  if (admin.role !== 'admin' && admin.role !== 'co_admin') {
-    res.status(403).json({
-      error: 'Access restricted: Supervisor Chat requires an authorized Admin account.',
-    });
-    return null;
-  }
-  return admin;
+  return requireFullAdminSession(req, res);
 }
 
-function getStripeClient(): Stripe | null {
-  const secret = (process.env.STRIPE_SECRET_KEY || '').trim();
-  if (!secret) return null;
-  return new Stripe(secret);
+const SQUARE_API_VERSION = '2024-10-17';
+
+interface SquareLocationCache {
+  cacheKey: string;
+  locationId: string;
+  locationName: string;
+  businessName: string;
+  currency: string;
+  country: string;
+  fetchedAt: number;
 }
 
-function getStripePublicConfig(): {
+let squareLocationCache: SquareLocationCache | null = null;
+
+function getSquareEnvConfig(): {
+  accessToken: string;
+  applicationId: string;
+  explicitLocationId: string;
+  environment: 'sandbox' | 'production' | 'unconfigured';
+  apiBaseUrl: string;
+  hasAccessToken: boolean;
+  hasApplicationId: boolean;
   configured: boolean;
-  publishableKey: string | null;
-  mode: 'test' | 'live' | 'unconfigured';
-  connectEnabled: boolean;
 } {
-  const secret = (process.env.STRIPE_SECRET_KEY || '').trim();
-  const pub = (
-    process.env.STRIPE_PUBLISHABLE_KEY ||
-    process.env.VITE_STRIPE_PUBLISHABLE_KEY ||
-    ''
-  ).trim();
-  const mode: 'test' | 'live' | 'unconfigured' = secret.startsWith('sk_live_')
-    ? 'live'
-    : secret.startsWith('sk_test_') || secret.startsWith('rk_')
-      ? 'test'
-      : 'unconfigured';
-  const configured = Boolean(secret && pub);
+  const accessToken = (process.env.SQUARE_ACCESS_TOKEN || '').trim();
+  const applicationId = (process.env.SQUARE_APPLICATION_ID || '').trim();
+  const rawLocationId = (process.env.SQUARE_LOCATION_ID || '').trim();
+  // Guard against accidentally pasting an Application ID or Access Token into SQUARE_LOCATION_ID
+  const explicitLocationId =
+    rawLocationId &&
+    rawLocationId !== applicationId &&
+    !/^(sq0idp-|sandbox-sq0idb-|sq0csp-|EAAA)/i.test(rawLocationId)
+      ? rawLocationId
+      : '';
+  const envRaw = (process.env.SQUARE_ENVIRONMENT || '').trim().toLowerCase();
+
+  let environment: 'sandbox' | 'production' | 'unconfigured' = 'unconfigured';
+  if (accessToken || applicationId) {
+    if (envRaw === 'production' || envRaw === 'live') {
+      environment = 'production';
+    } else if (envRaw === 'sandbox' || envRaw === 'test') {
+      environment = 'sandbox';
+    } else if (applicationId.startsWith('sandbox-')) {
+      environment = 'sandbox';
+    } else {
+      environment = 'production';
+    }
+  }
+
+  const apiBaseUrl =
+    environment === 'production'
+      ? 'https://connect.squareup.com'
+      : 'https://connect.squareupsandbox.com';
+
   return {
-    configured,
-    publishableKey: configured ? pub : null,
-    mode,
-    connectEnabled: configured,
+    accessToken,
+    applicationId,
+    explicitLocationId,
+    environment,
+    apiBaseUrl,
+    hasAccessToken: Boolean(accessToken),
+    hasApplicationId: Boolean(applicationId),
+    configured: Boolean(accessToken && applicationId),
   };
 }
 
-function isSafeStripeUrl(urlStr: string | null | undefined): boolean {
+function isSafeSquareReceiptUrl(urlStr: string | null | undefined): boolean {
   if (!urlStr) return false;
   try {
     const u = new URL(urlStr);
     return (
       u.protocol === 'https:' &&
-      (u.hostname.endsWith('.stripe.com') || u.hostname === 'stripe.com')
+      (u.hostname === 'squareup.com' ||
+        u.hostname.endsWith('.squareup.com') ||
+        u.hostname === 'squareupsandbox.com' ||
+        u.hostname.endsWith('.squareupsandbox.com'))
     );
   } catch {
     return false;
   }
 }
 
-function resolveSafeAppOrigin(req: express.Request): string {
-  const configuredAppUrl = (process.env.APP_URL || '').trim();
-  if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
-    try {
-      const parsed = new URL(configuredAppUrl);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.origin;
-      }
-    } catch {
-      // fallback to request host
-    }
-  }
+const DEFAULT_PUBLIC_APP_URL = 'https://247rides.ai.studio';
+
+function resolveRequestHostOrigin(req: express.Request): string {
   const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
     .split(',')[0]
     .trim();
@@ -1787,155 +2057,409 @@ function resolveSafeAppOrigin(req: express.Request): string {
   return `${proto}://${host}`;
 }
 
-function deriveStripeAccountStatus(acct: Stripe.Account): {
-  status: 'pending' | 'active' | 'restricted';
-  onboardingComplete: boolean;
-  chargesEnabled: boolean;
-  payoutsEnabled: boolean;
-} {
-  const chargesEnabled = Boolean(acct.charges_enabled);
-  const payoutsEnabled = Boolean(acct.payouts_enabled);
-  const onboardingComplete = Boolean(acct.details_submitted && payoutsEnabled);
-  const disabledReason = acct.requirements?.disabled_reason;
-  const status: 'pending' | 'active' | 'restricted' =
-    chargesEnabled && payoutsEnabled
-      ? 'active'
-      : disabledReason
-        ? 'restricted'
-        : 'pending';
-  return { status, onboardingComplete, chargesEnabled, payoutsEnabled };
-}
-
-function syncStripeAccountFields(driverId: string, acct: Stripe.Account) {
-  const derived = deriveStripeAccountStatus(acct);
-  const nowIso = new Date().toISOString();
-  db.prepare(`
-    UPDATE drivers
-    SET stripeAccountId = ?,
-        stripeOnboardingComplete = ?,
-        stripeChargesEnabled = ?,
-        stripePayoutsEnabled = ?,
-        stripeAccountStatus = ?,
-        stripeConnectedAt = COALESCE(stripeConnectedAt, ?)
-    WHERE userId = ?
-  `).run(
-    acct.id,
-    derived.onboardingComplete ? 1 : 0,
-    derived.chargesEnabled ? 1 : 0,
-    derived.payoutsEnabled ? 1 : 0,
-    derived.status,
-    nowIso,
-    driverId
-  );
-  return derived;
-}
-
-function requireAdminOrMatchingDriverSession(
-  req: express.Request,
-  res: express.Response,
-  targetDriverId: string
-): { actorId: string; actorName: string; isAdmin: boolean } | null {
-  const adminFound = getAdminBearerSession(req);
-  if (adminFound && !adminFound.session.mustChangePassword) {
-    const adminUser = isAdminUser(adminFound.session.userId);
-    if (adminUser) {
-      return { actorId: adminUser.id, actorName: adminUser.name, isAdmin: true };
+function resolveSafeAppOrigin(req: express.Request): string {
+  try {
+    const savedRow = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'website_url'")
+      .get() as { value?: string } | undefined;
+    const savedUrl = String(savedRow?.value || '').trim();
+    if (savedUrl) {
+      const parsed = new URL(savedUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    }
+  } catch {
+    // ignore invalid saved URL
+  }
+  const configuredAppUrl = (process.env.APP_URL || '').trim();
+  if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(configuredAppUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // fallback to default public domain or request host
     }
   }
-  const drvFound = getBearerSession(req);
-  if (drvFound && !drvFound.session.mustChangePassword && drvFound.session.userId === targetDriverId) {
-    const drvUser = db
-      .prepare('SELECT id, name FROM users WHERE id = ?')
-      .get(drvFound.session.userId) as { id: string; name?: string } | undefined;
-    return {
-      actorId: drvFound.session.userId,
-      actorName: drvUser?.name || 'Driver',
-      isAdmin: false,
-    };
-  }
-  res.status(401).json({ error: 'Driver or Admin sign-in required for Stripe Connect operations.' });
-  return null;
+  return DEFAULT_PUBLIC_APP_URL || resolveRequestHostOrigin(req);
 }
 
-async function verifyAndConsumeStripePaymentIntent(params: {
-  stripe: Stripe;
-  paymentIntentId: string;
-  expectedAmountDollars: number;
+async function squareApiRequest<T>(
+  method: 'GET' | 'POST',
+  apiPath: string,
+  body?: Record<string, unknown>
+): Promise<T> {
+  const cfg = getSquareEnvConfig();
+  if (!cfg.accessToken) {
+    throw new Error('Square is not configured yet. Add SQUARE_ACCESS_TOKEN in Settings → Secrets.');
+  }
+  const response = await fetch(`${cfg.apiBaseUrl}${apiPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${cfg.accessToken}`,
+      'Square-Version': SQUARE_API_VERSION,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    const errors = Array.isArray(payload.errors)
+      ? (payload.errors as Array<{ detail?: string; code?: string }>)
+      : [];
+    const detail = errors[0]?.detail || errors[0]?.code || `Square API error (${response.status})`;
+    throw new Error(detail);
+  }
+  return payload as T;
+}
+
+async function resolveSquareLocation(forceRefresh = false): Promise<{
+  locationId: string;
+  locationName: string;
+  businessName: string;
+  currency: string;
+  country: string;
+} | null> {
+  const cfg = getSquareEnvConfig();
+  if (!cfg.configured) return null;
+
+  const cacheKey = `${cfg.environment}:${cfg.applicationId}:${cfg.explicitLocationId}`;
+  if (
+    !forceRefresh &&
+    squareLocationCache &&
+    squareLocationCache.cacheKey === cacheKey &&
+    Date.now() - squareLocationCache.fetchedAt < 10 * 60 * 1000
+  ) {
+    return {
+      locationId: squareLocationCache.locationId,
+      locationName: squareLocationCache.locationName,
+      businessName: squareLocationCache.businessName,
+      currency: squareLocationCache.currency,
+      country: squareLocationCache.country,
+    };
+  }
+
+  try {
+    const data = await squareApiRequest<{
+      locations?: Array<{
+        id?: string;
+        name?: string;
+        business_name?: string;
+        status?: string;
+        currency?: string;
+        country?: string;
+        capabilities?: string[];
+      }>;
+    }>('GET', '/v2/locations');
+    const locations = Array.isArray(data.locations) ? data.locations : [];
+    const activeCardLocation =
+      locations.find(
+        (l) =>
+          l.status === 'ACTIVE' &&
+          Array.isArray(l.capabilities) &&
+          l.capabilities.includes('CREDIT_CARD_PROCESSING')
+      ) ||
+      locations.find((l) => l.status === 'ACTIVE') ||
+      locations[0];
+    const matched =
+      (cfg.explicitLocationId ? locations.find((l) => l.id === cfg.explicitLocationId) : undefined) ||
+      activeCardLocation;
+
+    const resolvedId = matched?.id || cfg.explicitLocationId;
+    if (!resolvedId) return null;
+
+    const result = {
+      locationId: resolvedId,
+      locationName: matched?.name || 'Primary Square Location',
+      businessName: matched?.business_name || matched?.name || '24/7 Rides Mansfield',
+      currency: matched?.currency || 'USD',
+      country: matched?.country || 'US',
+    };
+    squareLocationCache = {
+      cacheKey,
+      ...result,
+      fetchedAt: Date.now(),
+    };
+    return result;
+  } catch (err) {
+    if (cfg.explicitLocationId) {
+      return {
+        locationId: cfg.explicitLocationId,
+        locationName: 'Configured Location',
+        businessName: '24/7 Rides Mansfield',
+        currency: 'USD',
+        country: 'US',
+      };
+    }
+    throw err;
+  }
+}
+
+const ALLOWED_SAVED_CARD_BRANDS = new Set([
+  'Visa',
+  'Mastercard',
+  'American Express',
+  'Discover',
+  'Debit / Credit',
+  'VISA',
+  'MASTERCARD',
+  'AMERICAN_EXPRESS',
+  'DISCOVER',
+  'CARD',
+]);
+
+function sanitizeSavedCardMeta(input: {
+  cardLast4?: unknown;
+  cardBrand?: unknown;
+  cardExpMonth?: unknown;
+  cardExpYear?: unknown;
+  cardBillingAddress?: unknown;
+}): {
+  cardLast4: string;
+  cardBrand: string;
+  cardExpMonth: string | null;
+  cardExpYear: string | null;
+  cardBillingAddress: string;
+} | null {
+  const digits4 = String(input.cardLast4 ?? '').replace(/\D/g, '');
+  if (digits4.length !== 4) return null;
+  const rawBrand = typeof input.cardBrand === 'string' ? input.cardBrand.trim() : '';
+  const cardBrand = ALLOWED_SAVED_CARD_BRANDS.has(rawBrand) ? rawBrand : 'Debit / Credit';
+  const rawMonth = String(input.cardExpMonth ?? '').replace(/\D/g, '');
+  const monthNum = Number.parseInt(rawMonth, 10);
+  const cardExpMonth =
+    Number.isFinite(monthNum) && monthNum >= 1 && monthNum <= 12
+      ? String(monthNum).padStart(2, '0')
+      : null;
+  const rawYear = String(input.cardExpYear ?? '').replace(/\D/g, '');
+  const yearNum = rawYear.length === 2 ? 2000 + Number.parseInt(rawYear, 10) : Number.parseInt(rawYear, 10);
+  const cardExpYear =
+    Number.isFinite(yearNum) && yearNum >= 2024 && yearNum <= 2050 ? String(yearNum) : null;
+  const cardBillingAddress =
+    typeof input.cardBillingAddress === 'string'
+      ? input.cardBillingAddress.trim().slice(0, 240)
+      : '';
+  return {
+    cardLast4: digits4,
+    cardBrand,
+    cardExpMonth,
+    cardExpYear,
+    cardBillingAddress,
+  };
+}
+
+async function createSquareCardPayment(params: {
+  sourceId: string;
+  customerId?: string | null;
+  isCardOnFile?: boolean;
+  amountDollars: number;
   kind: 'ride_fare' | 'ride_tip' | 'unpaid_balance';
   referenceId: string;
+  note: string;
 }): Promise<{
-  paymentIntentId: string;
-  chargeId: string | null;
+  paymentId: string;
   receiptUrl: string | null;
   cardLast4: string | null;
   cardBrand: string | null;
+  expMonth: string | null;
+  expYear: string | null;
   amountCents: number;
 }> {
-  const cleanId = params.paymentIntentId.trim();
-  if (!cleanId.startsWith('pi_')) {
-    throw new Error('Invalid Stripe PaymentIntent identifier.');
+  const cleanSource = params.sourceId.trim();
+  if (!cleanSource || cleanSource.length < 6 || cleanSource.length > 255) {
+    throw new Error('Invalid Square card payment token.');
   }
 
-  const alreadyUsedIntent = db
-    .prepare('SELECT paymentIntentId FROM used_stripe_intents WHERE paymentIntentId = ?')
-    .get(cleanId) as { paymentIntentId: string } | undefined;
-  if (alreadyUsedIntent) {
-    throw new Error('This Stripe payment has already been applied to another transaction.');
-  }
-  const alreadyUsedRide = db
-    .prepare('SELECT id FROM rides WHERE stripePaymentIntentId = ?')
-    .get(cleanId) as { id: string } | undefined;
-  if (alreadyUsedRide) {
-    throw new Error('This Stripe payment has already been used for another ride.');
+  const sourceHash = crypto.createHash('sha256').update(cleanSource).digest('hex');
+  if (!params.isCardOnFile) {
+    const existingUse = db
+      .prepare('SELECT paymentId FROM used_square_sources WHERE sourceHash = ?')
+      .get(sourceHash) as { paymentId: string } | undefined;
+    if (existingUse) {
+      throw new Error('This card authorization token was already processed.');
+    }
   }
 
-  const pi = await params.stripe.paymentIntents.retrieve(cleanId, {
-    expand: ['latest_charge'],
-  });
-  if (pi.status !== 'succeeded') {
-    throw new Error(`Stripe payment is not complete (status: ${pi.status}).`);
-  }
-  if (pi.currency !== 'usd') {
-    throw new Error('Only USD Stripe payments are accepted.');
-  }
-
-  const expectedCents = Math.round(params.expectedAmountDollars * 100);
-  if (expectedCents > 0 && pi.amount_received < expectedCents) {
+  const loc = await resolveSquareLocation();
+  if (!loc?.locationId) {
     throw new Error(
-      `Stripe payment amount ($${(pi.amount_received / 100).toFixed(2)}) does not cover the required total ($${(expectedCents / 100).toFixed(2)}).`
+      'Unable to resolve Square Location ID. Add SQUARE_LOCATION_ID in Settings → Secrets or verify your Square Access Token.'
     );
   }
 
-  let chargeId: string | null = null;
-  let receiptUrl: string | null = null;
-  let cardLast4: string | null = null;
-  let cardBrand: string | null = null;
+  const amountCents = Math.max(100, Math.round(params.amountDollars * 100));
+  const idempotencyKey = crypto.randomUUID();
 
-  const latestCharge = pi.latest_charge;
-  if (latestCharge && typeof latestCharge !== 'string') {
-    chargeId = latestCharge.id || null;
-    receiptUrl = isSafeStripeUrl(latestCharge.receipt_url) ? latestCharge.receipt_url || null : null;
-    const cardDetails = latestCharge.payment_method_details?.card;
-    if (cardDetails) {
-      cardLast4 = cardDetails.last4 || null;
-      cardBrand = cardDetails.brand ? String(cardDetails.brand).toUpperCase() : null;
-    }
-  } else if (typeof latestCharge === 'string') {
-    chargeId = latestCharge;
+  const paymentPayload: Record<string, unknown> = {
+    idempotency_key: idempotencyKey,
+    source_id: cleanSource,
+    location_id: loc.locationId,
+    autocomplete: true,
+    amount_money: {
+      amount: amountCents,
+      currency: 'USD',
+    },
+    reference_id: params.referenceId.slice(0, 40),
+    note: params.note.slice(0, 480),
+  };
+  if (params.customerId && params.customerId.trim()) {
+    paymentPayload.customer_id = params.customerId.trim();
   }
 
-  db.prepare(`
-    INSERT INTO used_stripe_intents (paymentIntentId, kind, referenceId, amountCents, createdAt)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(cleanId, params.kind, params.referenceId, pi.amount_received || expectedCents, new Date().toISOString());
+  const data = await squareApiRequest<{
+    payment?: {
+      id?: string;
+      status?: string;
+      receipt_url?: string;
+      card_details?: {
+        card?: {
+          last_4?: string;
+          card_brand?: string;
+          exp_month?: number;
+          exp_year?: number;
+        };
+      };
+    };
+  }>('POST', '/v2/payments', paymentPayload);
+
+  const payment = data.payment;
+  if (!payment?.id) {
+    throw new Error('Square did not return a payment confirmation.');
+  }
+  if (payment.status !== 'COMPLETED' && payment.status !== 'APPROVED') {
+    throw new Error(`Square payment was not completed (status: ${payment.status || 'UNKNOWN'}).`);
+  }
+
+  const receiptUrl = isSafeSquareReceiptUrl(payment.receipt_url)
+    ? payment.receipt_url || null
+    : null;
+  const cardLast4 = payment.card_details?.card?.last_4 || null;
+  const cardBrand = payment.card_details?.card?.card_brand
+    ? String(payment.card_details.card.card_brand).toUpperCase()
+    : null;
+  const expMonth = payment.card_details?.card?.exp_month
+    ? String(payment.card_details.card.exp_month).padStart(2, '0')
+    : null;
+  const expYear = payment.card_details?.card?.exp_year
+    ? String(payment.card_details.card.exp_year)
+    : null;
+
+  if (!params.isCardOnFile) {
+    db.prepare(`
+      INSERT INTO used_square_sources (sourceHash, kind, referenceId, paymentId, amountCents, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(sourceHash, params.kind, params.referenceId, payment.id, amountCents, new Date().toISOString());
+  }
 
   return {
-    paymentIntentId: cleanId,
-    chargeId,
+    paymentId: payment.id,
     receiptUrl,
     cardLast4,
     cardBrand,
-    amountCents: pi.amount_received || expectedCents,
+    expMonth,
+    expYear,
+    amountCents,
+  };
+}
+
+async function saveSquareCardOnFileForRider(params: {
+  riderId: string;
+  riderName: string;
+  riderEmail: string;
+  existingCustomerId?: string | null;
+  paymentId?: string;
+  sourceId?: string;
+  billingAddress?: string;
+}): Promise<{
+  squareCustomerId: string;
+  squareCardId: string;
+  cardLast4: string | null;
+  cardBrand: string | null;
+  expMonth: string | null;
+  expYear: string | null;
+} | null> {
+  try {
+    const cleanSource = String(params.sourceId || params.paymentId || '').trim();
+    if (!cleanSource) return null;
+
+    let customerId = (params.existingCustomerId || '').trim();
+    if (!customerId) {
+      const custResp = await squareApiRequest<{ customer?: { id?: string } }>('POST', '/v2/customers', {
+        idempotency_key: crypto.randomUUID(),
+        given_name: params.riderName.slice(0, 60),
+        email_address: params.riderEmail.slice(0, 120),
+        reference_id: params.riderId.slice(0, 60),
+      });
+      customerId = String(custResp.customer?.id || '').trim();
+    }
+    if (!customerId) return null;
+
+    const cardBody: Record<string, unknown> = {
+      customer_id: customerId,
+    };
+    if (params.billingAddress && params.billingAddress.trim()) {
+      cardBody.billing_address = {
+        address_line_1: params.billingAddress.trim().slice(0, 160),
+      };
+    }
+
+    const cardResp = await squareApiRequest<{
+      card?: {
+        id?: string;
+        last_4?: string;
+        card_brand?: string;
+        exp_month?: number;
+        exp_year?: number;
+      };
+    }>('POST', '/v2/cards', {
+      idempotency_key: crypto.randomUUID(),
+      source_id: cleanSource,
+      card: cardBody,
+    });
+    const cardId = String(cardResp.card?.id || '').trim();
+    if (!cardId) return null;
+    return {
+      squareCustomerId: customerId,
+      squareCardId: cardId,
+      cardLast4: cardResp.card?.last_4 ? String(cardResp.card.last_4).replace(/\D/g, '').slice(-4) : null,
+      cardBrand: cardResp.card?.card_brand ? String(cardResp.card.card_brand).toUpperCase() : null,
+      expMonth: cardResp.card?.exp_month ? String(cardResp.card.exp_month).padStart(2, '0') : null,
+      expYear: cardResp.card?.exp_year ? String(cardResp.card.exp_year) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function createSquareRefund(params: {
+  paymentId: string;
+  amountDollars: number;
+  reason: string;
+}): Promise<{ refundId: string; status: string }> {
+  const amountCents = Math.max(1, Math.round(params.amountDollars * 100));
+  const data = await squareApiRequest<{
+    refund?: {
+      id?: string;
+      status?: string;
+    };
+  }>('POST', '/v2/refunds', {
+    idempotency_key: crypto.randomUUID(),
+    payment_id: params.paymentId,
+    amount_money: {
+      amount: amountCents,
+      currency: 'USD',
+    },
+    reason: params.reason.slice(0, 190),
+  });
+  if (!data.refund?.id) {
+    throw new Error('Square did not return a refund confirmation.');
+  }
+  return {
+    refundId: data.refund.id,
+    status: data.refund.status || 'PENDING',
   };
 }
 
@@ -2170,7 +2694,8 @@ function isAdminUser(userId: string | undefined): UserAccount | null {
 function mapUser(
   r: Record<string, unknown>,
   includeAdminReferral = true,
-  viewerUserId: string | null = null
+  viewerUserId: string | null = null,
+  includeAdminCardLast4 = includeAdminReferral
 ): UserAccount {
   const role = r.role as UserRole;
   const userIdStr = String(r.id);
@@ -2178,6 +2703,7 @@ function mapUser(
   const rawIsVip = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
   // Expose VIP status to Admins (for backend VIP icon & checkbox) and to the rider's own session solely for accurate live fare quoting
   const canReceiveVipPricingFlag = includeAdminReferral || viewerUserId === userIdStr;
+  const canSeeCardLast4 = includeAdminCardLast4 || viewerUserId === userIdStr;
   return {
     id: userIdStr,
     name: String(r.name),
@@ -2189,10 +2715,31 @@ function mapUser(
     homeAddress: String(r.homeAddress || ''),
     billingAddress: String(r.billingAddress || r.homeAddress || ''),
     facePhoto: r.facePhoto ? String(r.facePhoto) : null,
-    cardLast4: null,
-    cardBrand: null,
-    cardAuthorized: false,
-    cardEncrypted: false,
+    // Strictly masked saved-card metadata:
+    // - Rider sees ONLY their own masked last 4, brand, expiry & billing address (NEVER full card number or CVV).
+    // - Admins see ONLY the last 4 digits & brand for security purposes (staff/drivers cannot see any card info).
+    cardLast4:
+      canSeeCardLast4 && r.cardLast4
+        ? String(r.cardLast4).replace(/\D/g, '').slice(-4) || null
+        : null,
+    cardBrand:
+      canSeeCardLast4 && r.cardLast4 && r.cardBrand
+        ? String(r.cardBrand)
+        : null,
+    cardExpMonth:
+      viewerUserId === userIdStr && r.cardLast4 && r.cardExpMonth ? String(r.cardExpMonth) : null,
+    cardExpYear:
+      viewerUserId === userIdStr && r.cardLast4 && r.cardExpYear ? String(r.cardExpYear) : null,
+    cardBillingAddress:
+      viewerUserId === userIdStr && r.cardLast4
+        ? String(r.cardBillingAddress || r.billingAddress || r.homeAddress || '')
+        : null,
+    cardAuthorized:
+      canSeeCardLast4 &&
+      Boolean(r.cardAuthorized) &&
+      Boolean(r.cardLast4),
+    cardEncrypted:
+      canSeeCardLast4 && Boolean(r.cardLast4),
     hasPasswordSet: Boolean(r.passwordHash),
     idType: null,
     idDob: null,
@@ -2262,15 +2809,14 @@ function mapRide(r: Record<string, unknown>): RideRecord {
     paymentProvider:
       r.paymentMethod === 'cash'
         ? 'cash'
-        : r.paymentProvider === 'stripe' || Boolean(r.stripePaymentIntentId)
-          ? 'stripe'
+        : r.paymentProvider === 'square' || Boolean(r.squarePaymentId)
+          ? 'square'
           : 'card',
-    stripePaymentIntentId: r.stripePaymentIntentId ? String(r.stripePaymentIntentId) : null,
-    stripeReceiptUrl: isSafeStripeUrl(r.stripeReceiptUrl ? String(r.stripeReceiptUrl) : null)
-      ? String(r.stripeReceiptUrl)
+    squarePaymentId: r.squarePaymentId ? String(r.squarePaymentId) : null,
+    squareReceiptUrl: isSafeSquareReceiptUrl(r.squareReceiptUrl ? String(r.squareReceiptUrl) : null)
+      ? String(r.squareReceiptUrl)
       : null,
-    stripeTransferId: r.stripeTransferId ? String(r.stripeTransferId) : null,
-    stripeRefundId: r.stripeRefundId ? String(r.stripeRefundId) : null,
+    squareRefundId: r.squareRefundId ? String(r.squareRefundId) : null,
     status: r.status as RideRecord['status'],
     cancelReason: (r.cancelReason as RideRecord['cancelReason']) || null,
     cancelledBy: r.cancelledBy ? String(r.cancelledBy) : null,
@@ -2374,13 +2920,26 @@ function buildStateSnapshot(
 ): AppStateSnapshot {
   const { remindersByDriver } = evaluateAndEnforceDriverDocuments();
   const isAdminView = viewerRole === 'admin' || viewerRole === 'co_admin';
-  const isMainAdminView = viewerRole === 'admin' && viewerUserId === 'admin-2';
-  const isSupervisorChatAdmin = isAdminView;
   const rawUsers = db.prepare('SELECT * FROM users ORDER BY createdAt ASC').all() as Record<
     string,
     unknown
   >[];
-  const users = rawUsers.map((r) => mapUser(r, isAdminView, viewerUserId));
+  const viewerRow = viewerUserId
+    ? rawUsers.find((r) => String(r.id) === viewerUserId)
+    : undefined;
+  const isMainAdminView =
+    isAdminView &&
+    Boolean(
+      viewerRow &&
+        isFullAdminAccount({
+          id: String(viewerRow.id),
+          name: String(viewerRow.name || ''),
+          role: String(viewerRow.role || ''),
+          adminTitle: viewerRow.adminTitle ? String(viewerRow.adminTitle) : null,
+        })
+    );
+  const isSupervisorChatAdmin = isAdminView;
+  const users = rawUsers.map((r) => mapUser(r, isMainAdminView, viewerUserId, isAdminView));
 
   const ninetyDaysCutoffIso = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
   const rawRides = (
@@ -2441,11 +3000,14 @@ function buildStateSnapshot(
   const todayChecklistByDriver = new Map<string, string>();
   const rawTodayChecklists = db
     .prepare(
-      'SELECT driverId, completedAt FROM driver_safety_checklists WHERE businessDate = ? AND allPassed = 1'
+      'SELECT driverId, completedAt FROM driver_safety_checklists WHERE allPassed = 1 AND businessDate = ? ORDER BY completedAt DESC'
     )
     .all(currentBusinessDate) as Array<{ driverId: string; completedAt: string }>;
   for (const row of rawTodayChecklists) {
-    todayChecklistByDriver.set(String(row.driverId), String(row.completedAt));
+    const dId = String(row.driverId);
+    if (!todayChecklistByDriver.has(dId)) {
+      todayChecklistByDriver.set(dId, String(row.completedAt));
+    }
   }
 
   const drivers: DriverProfile[] = rawDrivers.map((d) => {
@@ -2548,17 +3110,6 @@ function buildStateSnapshot(
       queuedRideId: queuedByDriver[String(d.userId)] || null,
       dailySafetyChecklistCompletedToday: Boolean(checklistCompletedAt),
       dailySafetyChecklistCompletedAt: checklistCompletedAt,
-      stripeAccountId:
-        isAdminView || (viewerRole === 'driver' && viewerUserId === driverIdStr)
-          ? d.stripeAccountId
-            ? String(d.stripeAccountId)
-            : null
-          : null,
-      stripeOnboardingComplete: Boolean(d.stripeOnboardingComplete),
-      stripeChargesEnabled: Boolean(d.stripeChargesEnabled),
-      stripePayoutsEnabled: Boolean(d.stripePayoutsEnabled),
-      stripeAccountStatus: (d.stripeAccountStatus ||
-        (d.stripeAccountId ? 'pending' : 'not_connected')) as DriverProfile['stripeAccountStatus'],
     };
   });
 
@@ -2741,15 +3292,12 @@ function buildStateSnapshot(
     cashCollected: round2(Number(s.cashCollected || 0)),
     netAmount: round2(Number(s.netAmount || 0)),
     payoutMethod:
-      s.payoutMethod === 'cash_pickup' ||
-      s.payoutMethod === 'cash_paid_to_admin' ||
-      s.payoutMethod === 'stripe_connect'
+      s.payoutMethod === 'cash_pickup' || s.payoutMethod === 'cash_paid_to_admin'
         ? (s.payoutMethod as SettlementRecord['payoutMethod'])
         : 'direct_settlement',
     atmFee: round2(Number(s.atmFee || 0)),
     status: s.status as 'pending' | 'paid',
     payoutDestinationLabel: s.payoutDestinationLabel ? String(s.payoutDestinationLabel) : null,
-    stripeTransferId: s.stripeTransferId ? String(s.stripeTransferId) : null,
     selfCheckout: Boolean(s.selfCheckout),
     markedPaidByAdminId: s.markedPaidByAdminId ? String(s.markedPaidByAdminId) : null,
     markedPaidAt: s.markedPaidAt ? String(s.markedPaidAt) : null,
@@ -2892,16 +3440,9 @@ function buildStateSnapshot(
   };
 }
 
+// Sandbox Mode is permanently deactivated — Live Mode is always enforced.
 function isSandboxModeActive(): boolean {
-  try {
-    const row = db
-      .prepare("SELECT value FROM app_settings WHERE key = 'sandbox_mode'")
-      .get() as { value?: string } | undefined;
-    if (row?.value === '0') return false;
-  } catch {
-    // Table may not exist before initSchema completes
-  }
-  return true;
+  return false;
 }
 
 function makeId(prefix: string): string {
@@ -2941,46 +3482,42 @@ function logAdminActivity(entry: {
   );
 }
 
+function computeCurrentAppVersion(): string {
+  const hash = crypto.createHash('sha256');
+  if (process.env.K_REVISION) {
+    hash.update(`rev:${process.env.K_REVISION}|`);
+  }
+  const distIndexPath = path.join(__dirname, 'dist', 'index.html');
+  if (fs.existsSync(distIndexPath)) {
+    try {
+      hash.update(fs.readFileSync(distIndexPath));
+    } catch {
+      // Ignore transient read during build
+    }
+  }
+  const watchedFiles = [
+    'server.ts',
+    'index.html',
+    'package.json',
+    'src/App.tsx',
+    'src/components/DriverView.tsx',
+    'src/components/AdminPortal.tsx',
+    'src/components/RiderView.tsx',
+  ];
+  for (const rel of watchedFiles) {
+    const full = path.join(__dirname, rel);
+    try {
+      const stat = fs.statSync(full);
+      hash.update(`${rel}:${stat.size}:${Math.floor(stat.mtimeMs)}|`);
+    } catch {
+      // File may not exist in production bundle
+    }
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
 async function createServer() {
   const app = express();
-
-  // Stripe Webhook must receive raw unparsed request body before express.json()
-  app.post(
-    '/api/payments/stripe/webhook',
-    express.raw({ type: 'application/json' }),
-    (req, res) => {
-      const stripe = getStripeClient();
-      const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-      if (!stripe || !webhookSecret) {
-        return res.status(400).json({ error: 'Stripe webhook is not configured.' });
-      }
-      const sig = req.headers['stripe-signature'];
-      if (typeof sig !== 'string' || !sig) {
-        return res.status(400).json({ error: 'Missing Stripe signature header.' });
-      }
-      let event: Stripe.Event;
-      try {
-        event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
-      } catch (err) {
-        return res.status(400).json({
-          error: `Webhook signature verification failed: ${err instanceof Error ? err.message : 'invalid signature'}`,
-        });
-      }
-
-      if (event.type === 'account.updated') {
-        const acct = event.data.object as Stripe.Account;
-        const matchedDriver = db
-          .prepare('SELECT userId FROM drivers WHERE stripeAccountId = ?')
-          .get(acct.id) as { userId: string } | undefined;
-        if (matchedDriver) {
-          syncStripeAccountFields(matchedDriver.userId, acct);
-          broadcastUpdate('driver:stripe_updated');
-        }
-      }
-
-      return res.json({ received: true });
-    }
-  );
 
   app.use(express.json({ limit: '6mb' }));
 
@@ -2995,8 +3532,48 @@ async function createServer() {
     }
   });
 
+  let activeAppVersion = computeCurrentAppVersion();
+  let activeAppVersionDeployedAt = new Date().toISOString();
+
+  function refreshAppVersionIfChanged(): {
+    version: string;
+    deployedAt: string;
+    changed: boolean;
+  } {
+    const latest = computeCurrentAppVersion();
+    if (latest !== activeAppVersion) {
+      activeAppVersion = latest;
+      activeAppVersionDeployedAt = new Date().toISOString();
+      const payload = JSON.stringify({
+        type: 'app:update_available',
+        appVersion: activeAppVersion,
+        deployedAt: activeAppVersionDeployedAt,
+        timestamp: activeAppVersionDeployedAt,
+      });
+      wss.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(payload);
+        }
+      });
+      return {
+        version: activeAppVersion,
+        deployedAt: activeAppVersionDeployedAt,
+        changed: true,
+      };
+    }
+    return {
+      version: activeAppVersion,
+      deployedAt: activeAppVersionDeployedAt,
+      changed: false,
+    };
+  }
+
   function broadcastUpdate(eventType: string) {
-    const payload = JSON.stringify({ type: eventType, timestamp: new Date().toISOString() });
+    const payload = JSON.stringify({
+      type: eventType,
+      appVersion: activeAppVersion,
+      timestamp: new Date().toISOString(),
+    });
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload);
@@ -3005,7 +3582,77 @@ async function createServer() {
   }
 
   wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() }));
+    const currentVer = refreshAppVersionIfChanged();
+    ws.send(
+      JSON.stringify({
+        type: 'connected',
+        appVersion: currentVer.version,
+        deployedAt: currentVer.deployedAt,
+        timestamp: new Date().toISOString(),
+      })
+    );
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(String(raw));
+        if (msg && msg.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'pong',
+              appVersion: activeAppVersion,
+              deployedAt: activeAppVersionDeployedAt,
+              timestamp: new Date().toISOString(),
+            })
+          );
+        }
+      } catch {
+        // Ignore non-JSON frames
+      }
+    });
+  });
+
+  // Server-side WebSocket heartbeat every 25s + passive build-version watcher so online Drivers & Admins
+  // stay connected seamlessly and receive a safe-refresh notice whenever an update is published.
+  setInterval(() => {
+    refreshAppVersionIfChanged();
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping();
+        } catch {
+          // Ignore closing sockets
+        }
+      }
+    });
+  }, 25_000);
+
+  // Active 10-minute server-to-driver phone keep-alive ping so mobile browsers/PWAs never time out or drop sessions
+  setInterval(() => {
+    const pingPayload = JSON.stringify({
+      type: 'driver:keepalive_ping',
+      intervalMinutes: 10,
+      appVersion: activeAppVersion,
+      deployedAt: activeAppVersionDeployedAt,
+      timestamp: new Date().toISOString(),
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.send(pingPayload);
+        } catch {
+          // Ignore closing sockets
+        }
+      }
+    });
+  }, 10 * 60 * 1000);
+
+  // Public read-only build version endpoint so clients detect republishes without forced reloads
+  app.get('/api/app-version', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const latest = refreshAppVersionIfChanged();
+    res.json({
+      version: latest.version,
+      deployedAt: latest.deployedAt,
+    });
   });
 
   // Automatically check driver documentation expiration & send 45/35/25/15/5-day reminders and 0-day immediate lock
@@ -3048,6 +3695,10 @@ async function createServer() {
         viewerUserId = drvSess.session.userId;
       }
     }
+    hydrateAllTodaySafetyChecklistsFromCookie(req);
+    if (viewerUserId && (safeRole === 'driver' || safeRole === 'admin' || safeRole === 'co_admin')) {
+      getDriverTodaySafetyChecklist(viewerUserId, req, res);
+    }
     res.json(buildStateSnapshot(safeRole, viewerUserId));
   });
 
@@ -3076,9 +3727,41 @@ async function createServer() {
     }
   };
 
+  // Ensure the primary public live domain defaults to https://247rides.ai.studio
+  // and migrate any older temporary *.run.app URL saved prior to the custom domain launch.
+  {
+    const existingWebsiteUrl = readAppSetting('website_url').trim();
+    const migratedFlag = readAppSetting('update_qr_domain_247rides_v1').trim();
+    const isLegacyTempUrl =
+      !existingWebsiteUrl ||
+      /\.run\.app\b/i.test(existingWebsiteUrl) ||
+      /localhost|127\.0\.0\.1/i.test(existingWebsiteUrl);
+    if (!existingWebsiteUrl || (migratedFlag !== '1' && isLegacyTempUrl)) {
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO app_settings (key, value, updatedAt)
+        VALUES ('website_url', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt
+      `).run(DEFAULT_PUBLIC_APP_URL, nowIso);
+      db.prepare(`
+        INSERT INTO app_settings (key, value, updatedAt)
+        VALUES ('update_qr_domain_247rides_v1', '1', ?)
+        ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt
+      `).run(nowIso);
+      flushDatabaseToDisk();
+    } else if (migratedFlag !== '1') {
+      db.prepare(`
+        INSERT INTO app_settings (key, value, updatedAt)
+        VALUES ('update_qr_domain_247rides_v1', '1', ?)
+        ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt
+      `).run(new Date().toISOString());
+      flushDatabaseToDisk();
+    }
+  }
+
   app.get('/api/public/share-links', (_req, res) => {
     res.json({
-      websiteUrl: readAppSetting('website_url'),
+      websiteUrl: readAppSetting('website_url') || DEFAULT_PUBLIC_APP_URL,
       firebaseWebUrl: readAppSetting('firebase_web_url'),
       iosAppStoreUrl: readAppSetting('ios_app_store_url'),
       androidPlayStoreUrl: readAppSetting('android_play_store_url'),
@@ -3086,7 +3769,7 @@ async function createServer() {
   });
 
   app.put('/api/admin/share-links', (req, res) => {
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
     const body = req.body || {};
     const nextWebsiteUrl =
@@ -3137,15 +3820,16 @@ async function createServer() {
   });
 
   // ---- SMART OS-DETECTING QR REDIRECT (/get-app) ----
-  // Mobile iOS -> Apple App Store link (or iOS install flow)
-  // Mobile Android -> Google Play Store link (or Android install flow)
-  // Computer / Desktop OS (Windows, macOS, Linux, ChromeOS) -> 24/7 Rides Website
+  // Supports ?app=rider, ?app=driver, and ?app=admin
+  // Mobile iOS -> Apple App Store link (Rider, if configured) or iOS install flow
+  // Mobile Android -> Google Play Store link (Rider, if configured) or Android install flow
+  // Computer / Desktop OS -> Direct 24/7 Rides workspace on primary website domain
   app.get('/get-app', (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('Vary', 'User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile');
 
     const rawApp = typeof req.query.app === 'string' ? req.query.app.trim().toLowerCase() : 'rider';
-    const targetApp = rawApp === 'driver' ? 'driver' : 'rider';
+    const targetApp = rawApp === 'driver' ? 'driver' : rawApp === 'admin' ? 'admin' : 'rider';
 
     const ua = String(req.headers['user-agent'] || '');
     const chPlatform = String(req.headers['sec-ch-ua-platform'] || '').replace(/"/g, '');
@@ -3153,29 +3837,39 @@ async function createServer() {
     const isIOS = /iPhone|iPad|iPod|CriOS|FxiOS/i.test(ua) || /^iOS$/i.test(chPlatform);
     const isAndroid = !isIOS && (/Android/i.test(ua) || /^Android$/i.test(chPlatform));
 
-    const safeWebsiteUrl = sanitizeHttpUrl(readAppSetting('website_url')) || '';
+    const safeWebsiteUrl = (sanitizeHttpUrl(readAppSetting('website_url')) || '').replace(/\/$/, '');
     const safeIosStoreUrl = sanitizeHttpUrl(readAppSetting('ios_app_store_url')) || '';
     const safeAndroidStoreUrl = sanitizeHttpUrl(readAppSetting('android_play_store_url')) || '';
 
+    if (targetApp === 'admin') {
+      if (isIOS) {
+        return res.redirect(302, '/?app=admin&mobile=1&install=ios');
+      }
+      if (isAndroid) {
+        return res.redirect(302, '/?app=admin&mobile=1&install=android');
+      }
+      return res.redirect(302, safeWebsiteUrl ? `${safeWebsiteUrl}/?app=admin` : '/?app=admin');
+    }
+
     if (isIOS) {
-      if (safeIosStoreUrl) {
+      if (targetApp === 'rider' && safeIosStoreUrl) {
         return res.redirect(302, safeIosStoreUrl);
       }
-      return res.redirect(302, `/?app=${targetApp}&install=ios&signup=1`);
+      return res.redirect(302, `/?app=${targetApp}&mobile=1&install=ios&signup=1`);
     }
 
     if (isAndroid) {
-      if (safeAndroidStoreUrl) {
+      if (targetApp === 'rider' && safeAndroidStoreUrl) {
         return res.redirect(302, safeAndroidStoreUrl);
       }
-      return res.redirect(302, `/?app=${targetApp}&install=android&signup=1`);
+      return res.redirect(302, `/?app=${targetApp}&mobile=1&install=android&signup=1`);
     }
 
-    // Computer OS (Windows, macOS, Linux, ChromeOS, etc.) -> 24/7 Rides Website
+    // Computer OS (Windows, macOS, Linux, ChromeOS, etc.) -> 24/7 Rides Website targeting the requested app
     if (safeWebsiteUrl) {
-      return res.redirect(302, safeWebsiteUrl);
+      return res.redirect(302, `${safeWebsiteUrl}/?app=${targetApp}`);
     }
-    return res.redirect(302, '/');
+    return res.redirect(302, `/?app=${targetApp}`);
   });
 
   // ---- ADMIN AUTHENTICATION (Phone + Password; Equal Reset Privileges for Mandi & Jack; Zero Password Visibility; Must Request on Login Screen) ----
@@ -3196,118 +3890,12 @@ async function createServer() {
     });
   });
 
-  // All sign-in protocols are bypassed ONLY while temporary Sandbox Mode is active;
-  // when Live Mode is active (!isSandboxModeActive()), all sign-in protocols are strictly enforced.
-  const LOGIN_SCREENS_DISABLED = process.env.DISABLE_LOGIN_SCREENS === 'true';
-
-  app.post('/api/auth/open-session', (req, res) => {
-    if (!isSandboxModeActive() && !LOGIN_SCREENS_DISABLED) {
-      return res.status(403).json({
-        error: 'Live Mode is active — all sign-in protocols are enforced. Please sign in with your credentials.',
-      });
-    }
-    const { role, userId } = req.body || {};
-    const requestedId = typeof userId === 'string' ? userId.trim() : '';
-
-    if (role === 'admin') {
-      const adminRow = (
-        requestedId
-          ? db
-              .prepare("SELECT * FROM users WHERE id = ? AND role IN ('admin', 'co_admin')")
-              .get(requestedId)
-          : db
-              .prepare(
-                "SELECT * FROM users WHERE role IN ('admin', 'co_admin') ORDER BY CASE WHEN id = 'admin-2' THEN 0 ELSE 1 END, createdAt ASC LIMIT 1"
-              )
-              .get()
-      ) as Record<string, unknown> | undefined;
-      if (!adminRow) {
-        return res.status(404).json({ error: 'No admin account available.' });
-      }
-      const adminId = String(adminRow.id);
-      const adminRole: 'admin' | 'co_admin' =
-        adminRow.role === 'admin' ? 'admin' : 'co_admin';
-      const isMainAdminJack = adminId === 'admin-2';
-      if (isMainAdminJack && !hasActiveAdminSessionForUser(adminId)) {
-        // Both Supervisor Chat and Driver start unselected until Jack explicitly selects them
-        const alreadyInDriver = hasActiveDriverSessionForUser(adminId);
-        db.prepare('UPDATE users SET adminOnline = 0, isAlsoDriver = ? WHERE id = ?').run(
-          alreadyInDriver ? 1 : 0,
-          adminId
-        );
-        if (!alreadyInDriver) {
-          db.prepare("UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ?").run(
-            adminId
-          );
-          normalizeQueueOrdering();
-        }
-      }
-      const token = createAdminSession(adminId, adminRole, false);
-      return res.json({
-        token,
-        adminId,
-        adminName: String(adminRow.name),
-        adminTitle: adminRow.adminTitle ? String(adminRow.adminTitle) : 'Admin',
-        role: adminRole,
-        isAlsoDriver: Boolean(adminRow.isAlsoDriver),
-        mustChangePassword: false,
-        sandboxSession: true,
-        requiresModeSelection: isMainAdminJack,
-      });
-    }
-
-    if (role === 'driver') {
-      const driverRow = (
-        requestedId
-          ? db
-              .prepare(
-                "SELECT d.userId, d.name, u.role FROM drivers d JOIN users u ON u.id = d.userId WHERE d.userId = ? AND d.blockedFromAllApps = 0 AND d.employmentStatus != 'terminated'"
-              )
-              .get(requestedId)
-          : db
-              .prepare(
-                "SELECT d.userId, d.name, u.role FROM drivers d JOIN users u ON u.id = d.userId WHERE d.blockedFromAllApps = 0 AND d.employmentStatus != 'terminated' ORDER BY CASE WHEN d.userId = 'admin-2' THEN 1 ELSE 0 END, d.queuePosition ASC LIMIT 1"
-              )
-              .get()
-      ) as { userId: string; name: string; role: UserRole } | undefined;
-      if (!driverRow) {
-        return res.status(404).json({ error: 'No active driver account available.' });
-      }
-      const token = createDriverSession(driverRow.userId, driverRow.role, false);
-      return res.json({
-        token,
-        driverId: driverRow.userId,
-        driverName: driverRow.name,
-        mustChangePassword: false,
-        sandboxSession: true,
-      });
-    }
-
-    if (role === 'rider') {
-      const riderRow = (
-        requestedId
-          ? db.prepare("SELECT * FROM users WHERE id = ? AND role = 'rider'").get(requestedId)
-          : db
-              .prepare(
-                "SELECT * FROM users WHERE role = 'rider' ORDER BY CASE WHEN id = 'rider-1' THEN 0 ELSE 1 END, createdAt ASC LIMIT 1"
-              )
-              .get()
-      ) as Record<string, unknown> | undefined;
-      if (!riderRow) {
-        return res.status(404).json({ error: 'No rider account available.' });
-      }
-      const token = createRiderSession(String(riderRow.id), false);
-      return res.json({
-        token,
-        riderId: String(riderRow.id),
-        riderName: String(riderRow.name),
-        email: String(riderRow.email || ''),
-        mustChangePassword: false,
-        sandboxSession: true,
-      });
-    }
-
-    return res.status(400).json({ error: 'Invalid session role.' });
+  // Sandbox Mode & sign-in bypass are permanently deactivated; all sign-in protocols are always enforced.
+  app.post('/api/auth/open-session', (_req, res) => {
+    return res.status(403).json({
+      error:
+        'Sandbox Mode is permanently deactivated. Live Mode is always active — please sign in with your account credentials.',
+    });
   });
 
   // Step 1 of Admin First-Time Login & Password Setup: verify telephone number & return profile info for confirmation
@@ -3469,7 +4057,7 @@ async function createServer() {
         normalizeQueueOrdering();
       }
     }
-    const token = createAdminSession(adminId, role, false);
+    const token = createAdminSession(adminId, role, false, res, req);
     broadcastUpdate('admin:password_initialized');
     res.json({
       ok: true,
@@ -3483,11 +4071,20 @@ async function createServer() {
   });
 
   app.post('/api/auth/admin-login', (req, res) => {
-    const { phone, password } = req.body || {};
-    const phoneDigits = normalizePhoneDigits(typeof phone === 'string' ? phone : '');
+    const { phone, identifier, password } = req.body || {};
+    const rawId =
+      typeof phone === 'string' && phone.trim()
+        ? phone.trim()
+        : typeof identifier === 'string'
+          ? identifier.trim()
+          : '';
+    const phoneDigits = normalizePhoneDigits(rawId);
+    const lowerId = rawId.toLowerCase();
+    const isJackEmailLookup =
+      lowerId === 'jshardy72@outlook.com' || lowerId === 'jack.hardy@247ridesmansfield.com';
     const rawPwd = typeof password === 'string' ? password : '';
 
-    if (phoneDigits.length < 7 || !rawPwd) {
+    if ((!isJackEmailLookup && phoneDigits.length < 7) || !rawPwd) {
       return res
         .status(400)
         .json({ error: 'Admin phone number and password are required.' });
@@ -3496,8 +4093,10 @@ async function createServer() {
     const admins = db
       .prepare("SELECT * FROM users WHERE role IN ('admin', 'co_admin')")
       .all() as Record<string, unknown>[];
-    const matched = admins.find(
-      (u) => normalizePhoneDigits(String(u.phone || '')) === phoneDigits
+    const matched = admins.find((u) =>
+      isJackEmailLookup
+        ? String(u.id) === 'admin-2'
+        : normalizePhoneDigits(String(u.phone || '')) === phoneDigits
     );
 
     if (!matched) {
@@ -3515,7 +4114,11 @@ async function createServer() {
           'No password has been set for this Admin account yet. Tap "First-Time Log In & Set Up Password" to verify your info and create your 8–16 character password.',
       });
     }
-    if (!verifyPassword(rawPwd, String(matched.passwordHash))) {
+    const storedHash = String(matched.passwordHash);
+    const pwdMatches =
+      verifyPassword(rawPwd, storedHash) ||
+      (rawPwd !== rawPwd.trim() && verifyPassword(rawPwd.trim(), storedHash));
+    if (!pwdMatches) {
       return res.status(401).json({ error: 'Invalid Admin phone number or password.' });
     }
 
@@ -3549,7 +4152,8 @@ async function createServer() {
 
     const role = matched.role === 'co_admin' ? 'co_admin' : 'admin';
     const mustChangePassword = Boolean(matched.mustChangePassword);
-    const token = createAdminSession(adminId, role, mustChangePassword);
+    const token = createAdminSession(adminId, role, mustChangePassword, res, req);
+    getDriverTodaySafetyChecklist(adminId, req, res);
     res.json({
       ok: true,
       token,
@@ -3558,6 +4162,122 @@ async function createServer() {
       role,
       mustChangePassword,
       requiresModeSelection: isMainAdminJack,
+    });
+  });
+
+  // Cryptographically verified Main Admin Google Sign-In (strictly restricted to verified jshardy72@outlook.com)
+  // Verifies the Firebase ID token directly with Google Identity Toolkit so Main Admin Jack can never be locked out
+  // across container restarts or republishes, and can optionally reset his phone+password securely.
+  app.post('/api/auth/admin-google-login', async (req, res) => {
+    const { idToken, resetPassword } = req.body || {};
+    const rawIdToken = typeof idToken === 'string' ? idToken.trim() : '';
+    if (!rawIdToken || rawIdToken.length > 8192) {
+      return res.status(400).json({ error: 'Valid Google verification token is required.' });
+    }
+
+    let firebaseApiKey = '';
+    try {
+      const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { apiKey?: string };
+        firebaseApiKey = String(parsed.apiKey || '').trim();
+      }
+    } catch {
+      // handled below
+    }
+    if (!firebaseApiKey) {
+      return res.status(503).json({ error: 'Firebase verification is not configured on this server.' });
+    }
+
+    let verifiedEmail = '';
+    let emailVerified = false;
+    try {
+      const verifyResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: rawIdToken }),
+        }
+      );
+      if (!verifyResp.ok) {
+        return res.status(401).json({ error: 'Google sign-in verification failed. Please try again.' });
+      }
+      const verifyData = (await verifyResp.json()) as {
+        users?: Array<{ email?: string; emailVerified?: boolean; disabled?: boolean }>;
+      };
+      const fbUser = verifyData.users?.[0];
+      if (!fbUser || fbUser.disabled) {
+        return res.status(401).json({ error: 'Google account could not be verified.' });
+      }
+      verifiedEmail = String(fbUser.email || '').trim().toLowerCase();
+      emailVerified = fbUser.emailVerified === true;
+    } catch {
+      return res.status(502).json({ error: 'Unable to reach Google verification service. Please try again.' });
+    }
+
+    if (!emailVerified || verifiedEmail !== 'jshardy72@outlook.com') {
+      return res.status(403).json({
+        error: 'Only verified Main Admin Jack Hardy (jshardy72@outlook.com) may use Main Admin Google Sign-In.',
+      });
+    }
+
+    const jackRow = db.prepare("SELECT * FROM users WHERE id = 'admin-2'").get() as
+      | Record<string, unknown>
+      | undefined;
+    if (!jackRow) {
+      return res.status(404).json({ error: 'Main Admin account not found.' });
+    }
+
+    if (resetPassword === true) {
+      db.prepare("UPDATE users SET passwordHash = NULL, mustChangePassword = 0 WHERE id = 'admin-2'").run();
+      flushDatabaseToDisk();
+      logAdminActivity({
+        admin: { id: 'admin-2', name: String(jackRow.name || 'Jack Hardy'), role: 'admin' },
+        category: 'security_auth',
+        action: 'Main Admin Password Reset via Verified Google Account',
+        targetType: 'admin',
+        targetId: 'admin-2',
+        targetName: String(jackRow.name || 'Jack Hardy'),
+        summary: 'Jack Hardy verified with jshardy72@outlook.com via Google and unlocked First-Time Password Setup for 614-512-4390.',
+      });
+      return res.json({
+        ok: true,
+        passwordCleared: true,
+        phone: String(jackRow.phone || JACK_HARDY_PHONE),
+      });
+    }
+
+    const alreadyInDriver = hasActiveDriverSessionForUser('admin-2');
+    db.prepare("UPDATE users SET adminOnline = 0, isAlsoDriver = ? WHERE id = 'admin-2'").run(
+      alreadyInDriver ? 1 : 0
+    );
+    if (!alreadyInDriver) {
+      db.prepare("UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = 'admin-2'").run();
+      normalizeQueueOrdering();
+    }
+    broadcastUpdate('admin:login_mode_reset');
+
+    const token = createAdminSession('admin-2', 'admin', false, res, req);
+    logAdminActivity({
+      admin: { id: 'admin-2', name: String(jackRow.name || 'Jack Hardy'), role: 'admin' },
+      category: 'security_auth',
+      action: 'Main Admin Signed In via Verified Google Account',
+      targetType: 'admin',
+      targetId: 'admin-2',
+      targetName: String(jackRow.name || 'Jack Hardy'),
+      summary: 'Jack Hardy signed in via cryptographically verified Google account (jshardy72@outlook.com).',
+    });
+    flushDatabaseToDisk();
+
+    return res.json({
+      ok: true,
+      token,
+      adminId: 'admin-2',
+      adminName: String(jackRow.name || 'Jack Hardy'),
+      role: 'admin' as const,
+      mustChangePassword: false,
+      requiresModeSelection: true,
     });
   });
 
@@ -3599,6 +4319,7 @@ async function createServer() {
       "UPDATE chat_messages SET message = '[Temporary password redeemed and cleared after password change]' WHERE threadKey = ? AND message LIKE 'Temporary Password Issued by %'"
     ).run(`pwreset-${found.session.userId}`);
     found.session.mustChangePassword = false;
+    updatePersistentSessionPasswordFlag(found.token, false);
     broadcastUpdate('admin:password_changed');
     res.json({ ok: true, mustChangePassword: false });
   });
@@ -3656,10 +4377,12 @@ async function createServer() {
   });
 
   app.post('/api/auth/admin-logout', (req, res) => {
-    const token = extractBearerToken(req);
+    const cookies = parseCookies(req);
+    const token = extractBearerToken(req) || cookies[ADMIN_SESSION_COOKIE] || null;
     if (token) {
-      const existing = adminSessions.get(token);
+      const existing = lookupAdminSessionByToken(token);
       adminSessions.delete(token);
+      deletePersistentSessionToken(token);
       if (existing) {
         // Turn Supervisor Chat offline for this Admin on logout and requeue any active chats held by them
         const nowIso = new Date().toISOString();
@@ -3678,7 +4401,168 @@ async function createServer() {
         broadcastUpdate('admin:logout');
       }
     }
+    clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
     res.json({ ok: true });
+  });
+
+  // ---- ONLINE KEEP-ALIVE HEARTBEAT & SESSION RESTORE (Never go idle or log out Driver/Admin while online) ----
+  app.post('/api/auth/keep-alive', (req, res) => {
+    const cookies = parseCookies(req);
+    const token =
+      extractBearerToken(req) ||
+      cookies[DRIVER_SESSION_COOKIE] ||
+      cookies[ADMIN_SESSION_COOKIE] ||
+      null;
+    if (!token) {
+      return res.status(401).json({ ok: false, error: 'Authorization Bearer token required.' });
+    }
+    const now = Date.now();
+    const adminSess = lookupAdminSessionByToken(token);
+    if (adminSess) {
+      const admin = isAdminUser(adminSess.userId);
+      if (!admin) {
+        adminSessions.delete(token);
+        deletePersistentSessionToken(token);
+        clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
+        return res.status(401).json({ ok: false, error: 'Admin session no longer active.' });
+      }
+      adminSess.lastActiveAt = now;
+      touchPersistentSession(token, now);
+      setPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, token, req);
+      const verInfo = refreshAppVersionIfChanged();
+      return res.json({
+        ok: true,
+        active: true,
+        kind: 'admin',
+        userId: admin.id,
+        token,
+        appVersion: verInfo.version,
+        deployedAt: verInfo.deployedAt,
+        serverTime: new Date(now).toISOString(),
+      });
+    }
+
+    const driverSess = lookupDriverSessionByToken(token);
+    if (driverSess) {
+      const drvBlock = db
+        .prepare('SELECT blockedFromAllApps, employmentStatus FROM drivers WHERE userId = ?')
+        .get(driverSess.userId) as { blockedFromAllApps?: number; employmentStatus?: string } | undefined;
+      if (drvBlock && (Boolean(drvBlock.blockedFromAllApps) || drvBlock.employmentStatus === 'terminated')) {
+        revokeSessionsForUser(driverSess.userId);
+        clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
+        return res.status(403).json({ ok: false, error: 'Driver account access revoked.' });
+      }
+      driverSess.lastActiveAt = now;
+      touchPersistentSession(token, now);
+      setPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, token, req);
+      const verInfo = refreshAppVersionIfChanged();
+      return res.json({
+        ok: true,
+        active: true,
+        kind: 'driver',
+        userId: driverSess.userId,
+        token,
+        appVersion: verInfo.version,
+        deployedAt: verInfo.deployedAt,
+        serverTime: new Date(now).toISOString(),
+      });
+    }
+
+    return res.status(401).json({ ok: false, error: 'Session not found.' });
+  });
+
+  app.get('/api/auth/restore-session', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      return res.status(403).json({ error: 'Cross-site session restore blocked.' });
+    }
+    const origin = req.headers.origin;
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (origin && expectedHost) {
+      try {
+        if (new URL(origin).host !== expectedHost) {
+          return res.status(403).json({ error: 'Origin mismatch.' });
+        }
+      } catch {
+        return res.status(403).json({ error: 'Invalid origin.' });
+      }
+    }
+
+    const cookies = parseCookies(req);
+    let restoredDriver: {
+      token: string;
+      driverId: string;
+      driverName: string;
+      mustChangePassword: boolean;
+    } | null = null;
+    let restoredAdmin: {
+      token: string;
+      adminId: string;
+      adminName: string;
+      role: 'admin' | 'co_admin';
+      mustChangePassword: boolean;
+      requiresModeSelection: boolean;
+    } | null = null;
+
+    const driverCookieToken = cookies[DRIVER_SESSION_COOKIE];
+    if (driverCookieToken) {
+      const sess = lookupDriverSessionByToken(driverCookieToken);
+      if (sess) {
+        const drvRow = db
+          .prepare('SELECT userId, name, blockedFromAllApps, employmentStatus FROM drivers WHERE userId = ?')
+          .get(sess.userId) as
+          | { userId: string; name: string; blockedFromAllApps?: number; employmentStatus?: string }
+          | undefined;
+        if (drvRow && !drvRow.blockedFromAllApps && drvRow.employmentStatus !== 'terminated') {
+          setPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, driverCookieToken, req);
+          getDriverTodaySafetyChecklist(drvRow.userId, req, res);
+          restoredDriver = {
+            token: driverCookieToken,
+            driverId: drvRow.userId,
+            driverName: drvRow.name,
+            mustChangePassword: sess.mustChangePassword,
+          };
+        } else {
+          driverSessions.delete(driverCookieToken);
+          deletePersistentSessionToken(driverCookieToken);
+          clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
+        }
+      } else {
+        clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
+      }
+    }
+
+    const adminCookieToken = cookies[ADMIN_SESSION_COOKIE];
+    if (adminCookieToken) {
+      const sess = lookupAdminSessionByToken(adminCookieToken);
+      if (sess) {
+        const adminUser = isAdminUser(sess.userId);
+        if (adminUser) {
+          setPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, adminCookieToken, req);
+          getDriverTodaySafetyChecklist(adminUser.id, req, res);
+          restoredAdmin = {
+            token: adminCookieToken,
+            adminId: adminUser.id,
+            adminName: adminUser.name,
+            role: adminUser.role === 'co_admin' ? 'co_admin' : 'admin',
+            mustChangePassword: sess.mustChangePassword,
+            requiresModeSelection: false,
+          };
+        } else {
+          adminSessions.delete(adminCookieToken);
+          deletePersistentSessionToken(adminCookieToken);
+          clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
+        }
+      } else {
+        clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
+      }
+    }
+
+    res.json({
+      driver: restoredDriver,
+      admin: restoredAdmin,
+    });
   });
 
   function generateSecureTempPassword(): string {
@@ -3785,7 +4669,7 @@ async function createServer() {
 
   // Either Admin (Main Admin Jack or Co-Admin such as Mandi) may authorize a forgotten Admin password reset -> resets to Driver247
   app.post('/api/admin/change-admin-password', (req, res) => {
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const { targetAdminId, newPassword, generateTempPassword, sendToSupportChat, useStandardReset } =
@@ -3884,8 +4768,8 @@ async function createServer() {
     });
   });
 
-  // ---- NEW ACCOUNT REGISTRATION (Riders ONLY — ONLY stores Name, Home/Billing Address, Phone, Email & Face Photo) ----
-  app.post('/api/users/register', (req, res) => {
+  // ---- NEW ACCOUNT REGISTRATION (Riders ONLY — ONLY stores Name, Home/Billing Address, Phone, Email, Face Photo & Optional Masked Card) ----
+  app.post('/api/users/register', async (req, res) => {
     const {
       name,
       phone,
@@ -3896,6 +4780,13 @@ async function createServer() {
       billingAddress,
       facePhoto,
       disclaimerAcknowledged,
+      saveCard,
+      squareSourceId,
+      cardLast4,
+      cardBrand,
+      cardExpMonth,
+      cardExpYear,
+      cardBillingAddress,
     } = req.body || {};
 
     if (role === 'driver') {
@@ -3965,30 +4856,115 @@ async function createServer() {
     const now = new Date().toISOString();
     const pwdHash = hashPassword(rawPwd);
 
-    // STRICT DATA MINIMIZATION: Only store Name, Home/Billing Address, Phone Number, Email, Face Photo & hashed password
+    // Optional saved card at sign-up: store ONLY PCI-safe masked last 4, brand, expiry, billing address, and Square vault token (NEVER full card number or CVV)
+    const cleanCardBilling =
+      typeof cardBillingAddress === 'string' && cardBillingAddress.trim()
+        ? cardBillingAddress.trim().slice(0, 240)
+        : cleanBilling;
+    let savedCardLast4: string | null = null;
+    let savedCardBrand: string | null = null;
+    let savedCardExpMonth: string | null = null;
+    let savedCardExpYear: string | null = null;
+    let savedSquareCustomerId: string | null = null;
+    let savedSquareCardId: string | null = null;
+
+    if (saveCard === true) {
+      const sqCfg = getSquareEnvConfig();
+      const rawSqSource = typeof squareSourceId === 'string' ? squareSourceId.trim() : '';
+      if (sqCfg.configured && rawSqSource) {
+        const vaulted = await saveSquareCardOnFileForRider({
+          riderId: id,
+          riderName: cleanName,
+          riderEmail: cleanEmail,
+          sourceId: rawSqSource,
+          billingAddress: cleanCardBilling,
+        });
+        if (!vaulted || !vaulted.cardLast4) {
+          return res.status(400).json({
+            error:
+              'Unable to save your debit/credit card via Square. Please double-check your card details or uncheck Save Card to finish creating your account.',
+          });
+        }
+        savedSquareCustomerId = vaulted.squareCustomerId;
+        savedSquareCardId = vaulted.squareCardId;
+        savedCardLast4 = vaulted.cardLast4;
+        savedCardBrand = vaulted.cardBrand || 'Debit / Credit';
+        savedCardExpMonth = vaulted.expMonth;
+        savedCardExpYear = vaulted.expYear;
+      } else {
+        const savedCardMeta = sanitizeSavedCardMeta({
+          cardLast4,
+          cardBrand,
+          cardExpMonth,
+          cardExpYear,
+          cardBillingAddress: cleanCardBilling,
+        });
+        if (savedCardMeta) {
+          savedCardLast4 = savedCardMeta.cardLast4;
+          savedCardBrand = savedCardMeta.cardBrand;
+          savedCardExpMonth = savedCardMeta.cardExpMonth;
+          savedCardExpYear = savedCardMeta.cardExpYear;
+        }
+      }
+    }
+
+    const hasAuthorizedCard = Boolean(savedCardLast4);
+
     db.prepare(`
       INSERT INTO users (
         id, name, phone, email, role, adminTitle, isAlsoDriver, homeAddress, billingAddress, facePhoto,
-        cardLast4, cardBrand, cardAuthorized, passwordHash, mustChangePassword,
+        cardLast4, cardBrand, cardExpMonth, cardExpYear, cardBillingAddress, squareCustomerId, squareCardId, cardAuthorized, passwordHash, mustChangePassword,
         idType, idDob, idExpirationDate, idVerified, idRedactedImage,
         seniorDiscount, militaryDiscount, preferredDriverId,
         isBlocked, unpaidBalance, isBanned, referredByName, referredByEmployee, createdAt
-      ) VALUES (?, ?, ?, ?, 'rider', NULL, 0, ?, ?, ?, NULL, NULL, 0, ?, 0, NULL, NULL, NULL, 0, NULL, 0, 0, NULL, 0, 0, 0, NULL, NULL, ?)
+      ) VALUES (?, ?, ?, ?, 'rider', NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, 0, NULL, 0, 0, NULL, 0, 0, 0, NULL, NULL, ?)
     `).run(
       id,
       cleanName,
       cleanPhone,
       cleanEmail,
       cleanHome,
-      cleanBilling,
+      hasAuthorizedCard ? cleanCardBilling : cleanBilling,
       cleanFacePhoto,
+      savedCardLast4,
+      savedCardBrand,
+      savedCardExpMonth,
+      savedCardExpYear,
+      hasAuthorizedCard ? cleanCardBilling : '',
+      savedSquareCustomerId,
+      savedSquareCardId,
+      hasAuthorizedCard ? 1 : 0,
       pwdHash,
       now
     );
 
+    flushDatabaseToDisk();
     const token = createRiderSession(id, false);
     broadcastUpdate('user:created');
     res.json({ ok: true, id, token, riderName: cleanName });
+  });
+
+  // Rider Only: Remove saved card from their own account
+  app.delete('/api/riders/me/saved-card', (req, res) => {
+    const found = getRiderBearerSession(req);
+    if (!found) {
+      return res.status(401).json({ error: 'Rider sign-in required to manage saved payment methods.' });
+    }
+    db.prepare(`
+      UPDATE users
+      SET cardLast4 = NULL,
+          cardBrand = NULL,
+          cardExpMonth = NULL,
+          cardExpYear = NULL,
+          cardBillingAddress = '',
+          squareCustomerId = NULL,
+          squareCardId = NULL,
+          cardAuthorized = 0
+      WHERE id = ? AND role = 'rider'
+    `).run(found.session.userId);
+    flushDatabaseToDisk();
+    broadcastUpdate('user:card_removed');
+    return res.json({ ok: true });
   });
 
   // ---- RIDER FORGOTTEN PASSWORD: Mandatory Supervisor Chat + Admin Verification of Last 4 Digits of Last Accepted Payment ----
@@ -4181,10 +5157,10 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // ---- RIDER SELF-PAY UNPAID CANCELLATION BALANCE (Unblocks Rider & Pickup Address) ----
+  // ---- RIDER SELF-PAY UNPAID CANCELLATION BALANCE (Square Up Card Charge -> Unblocks Rider & Address) ----
   app.post('/api/riders/:id/pay-balance', async (req, res) => {
     const { id } = req.params;
-    const { stripePaymentIntentId } = req.body || {};
+    const { squareSourceId } = req.body || {};
 
     const riderSess = getRiderBearerSession(req);
     const adminSess = getAdminBearerSession(req);
@@ -4210,46 +5186,45 @@ async function createServer() {
       return res.status(400).json({ error: 'Your account has no unpaid balance due.' });
     }
 
-    const stripe = getStripeClient();
-    const stripeConfig = getStripePublicConfig();
-    if (!stripe || !stripeConfig.configured) {
+    const sqCfg = getSquareEnvConfig();
+    if (!sqCfg.configured) {
       return res.status(400).json({
         error:
-          'Stripe Connect is awaiting API keys in Settings → Secrets. Please add STRIPE_SECRET_KEY and STRIPE_PUBLISHABLE_KEY or contact Supervisor Chat.',
+          'Square is awaiting API credentials in Settings → Secrets. Please add SQUARE_ACCESS_TOKEN and SQUARE_APPLICATION_ID or contact Supervisor Chat.',
       });
     }
 
-    if (typeof stripePaymentIntentId !== 'string' || !stripePaymentIntentId.trim()) {
+    if (typeof squareSourceId !== 'string' || !squareSourceId.trim()) {
       return res.status(400).json({
-        error: 'Card payment confirmation via Stripe is required to clear your balance.',
+        error: 'Card payment via Square is required to clear your unpaid balance.',
       });
     }
 
     try {
-      const verified = await verifyAndConsumeStripePaymentIntent({
-        stripe,
-        paymentIntentId: stripePaymentIntentId,
-        expectedAmountDollars: balanceOwed,
+      const charged = await createSquareCardPayment({
+        sourceId: squareSourceId,
+        amountDollars: balanceOwed,
         kind: 'unpaid_balance',
         referenceId: id,
+        note: `24/7 Rides Unpaid Cancellation Balance (${String(rider.name)})`,
       });
 
       const nowIso = new Date().toISOString();
       db.prepare('UPDATE users SET unpaidBalance = 0, isBlocked = 0 WHERE id = ?').run(id);
       db.prepare(
         'UPDATE blocked_addresses SET clearedAt = ?, clearedByAdminId = ? WHERE riderId = ? AND clearedAt IS NULL AND isBannedCustomer = 0'
-      ).run(nowIso, 'stripe-self-pay', id);
+      ).run(nowIso, 'square-self-pay', id);
 
       broadcastUpdate('rider:balance_paid');
       return res.json({
         ok: true,
         paidAmount: balanceOwed,
-        paymentIntentId: verified.paymentIntentId,
-        receiptUrl: verified.receiptUrl,
+        squarePaymentId: charged.paymentId,
+        receiptUrl: charged.receiptUrl,
       });
     } catch (err) {
       return res.status(400).json({
-        error: err instanceof Error ? err.message : 'Unable to verify Stripe payment.',
+        error: err instanceof Error ? err.message : 'Unable to process Square balance payment.',
       });
     }
   });
@@ -4432,7 +5407,7 @@ async function createServer() {
       driverId
     );
 
-    const token = createDriverSession(driverId, matchedUser.role as UserRole, false);
+    const token = createDriverSession(driverId, matchedUser.role as UserRole, false, res, req);
     broadcastUpdate('driver:password_initialized');
 
     res.json({
@@ -4462,7 +5437,10 @@ async function createServer() {
     }
 
     const idDigits = normalizePhoneDigits(rawId);
-    if (idDigits.length < 7) {
+    const lowerId = rawId.toLowerCase();
+    const isJackEmailLookup =
+      lowerId === 'jshardy72@outlook.com' || lowerId === 'jack.hardy@247ridesmansfield.com';
+    if (!isJackEmailLookup && idDigits.length < 7) {
       return res
         .status(400)
         .json({ error: 'Please sign in using your telephone number on file and password.' });
@@ -4476,8 +5454,10 @@ async function createServer() {
       `)
       .all() as Record<string, unknown>[];
 
-    const matchedUser = candidateRows.find(
-      (u) => normalizePhoneDigits(String(u.phone || '')) === idDigits
+    const matchedUser = candidateRows.find((u) =>
+      isJackEmailLookup
+        ? String(u.id) === 'admin-2'
+        : normalizePhoneDigits(String(u.phone || '')) === idDigits
     );
 
     if (!matchedUser) {
@@ -4509,7 +5489,10 @@ async function createServer() {
       });
     }
 
-    const valid = verifyPassword(rawPwd, String(matchedUser.passwordHash));
+    const storedDriverHash = String(matchedUser.passwordHash);
+    const valid =
+      verifyPassword(rawPwd, storedDriverHash) ||
+      (rawPwd !== rawPwd.trim() && verifyPassword(rawPwd.trim(), storedDriverHash));
     if (!valid) {
       return res
         .status(401)
@@ -4529,8 +5512,11 @@ async function createServer() {
     const token = createDriverSession(
       driverId,
       matchedUser.role as UserRole,
-      mustChangePassword
+      mustChangePassword,
+      res,
+      req
     );
+    const todayChecklist = getDriverTodaySafetyChecklist(driverId, req, res);
 
     res.json({
       ok: true,
@@ -4538,6 +5524,7 @@ async function createServer() {
       driverId,
       driverName: String(matchedUser.name),
       mustChangePassword,
+      dailySafetyChecklistCompletedToday: Boolean(todayChecklist),
     });
   });
 
@@ -4587,6 +5574,7 @@ async function createServer() {
       "UPDATE chat_messages SET message = '[Temporary password redeemed and cleared after password change]' WHERE threadKey = ? AND message LIKE 'Temporary Password Issued by %'"
     ).run(`pwreset-${found.session.userId}`);
     found.session.mustChangePassword = false;
+    updatePersistentSessionPasswordFlag(found.token, false);
 
     broadcastUpdate('driver:password_changed');
     res.json({ ok: true, mustChangePassword: false });
@@ -4852,8 +5840,9 @@ async function createServer() {
     }
 
     const creditEarned = round2(Number(driver.dailyCreditEarned || 0));
+    const dailyTips = round2(Number(driver.dailyTips || 0));
     const cashCollected = round2(Number(driver.dailyCashCollected || 0));
-    const netAmount = round2(creditEarned - cashCollected);
+    const netAmount = calculateDriverDailyNet(creditEarned, dailyTips, cashCollected);
     const owesCash = netAmount < 0;
 
     const nextStatus: DriverStatus = owesCash ? 'locked_cash_owed' : 'offline';
@@ -4961,19 +5950,23 @@ async function createServer() {
   }
 
   app.post('/api/auth/driver-logout', (req, res) => {
-    const token = extractBearerToken(req);
-    const sess = token ? driverSessions.get(token) : undefined;
+    const cookies = parseCookies(req);
+    const token = extractBearerToken(req) || cookies[DRIVER_SESSION_COOKIE] || null;
+    const sess = token ? lookupDriverSessionByToken(token) : null;
     let autoPayResult: ReturnType<typeof executeDriverLogOffAutoPay> | null = null;
-    if (sess) {
+    if (sess && token) {
       autoPayResult = executeDriverLogOffAutoPay(sess.userId);
       if (!autoPayResult.ok) {
         return res.status(400).json({ error: autoPayResult.error });
       }
-      driverSessions.delete(token!);
+      driverSessions.delete(token);
+      deletePersistentSessionToken(token);
       broadcastUpdate('driver:logoff_autopay');
     } else if (token) {
       driverSessions.delete(token);
+      deletePersistentSessionToken(token);
     }
+    clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
     res.json({
       ok: true,
       autoPaySettlement: autoPayResult?.autoPaySettlement || null,
@@ -5110,513 +6103,224 @@ async function createServer() {
     });
   });
 
-  // ---- STRIPE CONNECT CONFIGURATION, PAYMENT INTENTS & DRIVER ONBOARDING ----
-  app.get('/api/payments/stripe/config', (_req, res) => {
-    res.json(getStripePublicConfig());
+  // ---- SQUARE UP CREDIT CARD PROCESSOR & APPLE PAY CONFIGURATION ----
+  const APPLE_PAY_DOMAIN_FILE_NAME = 'apple-developer-merchantid-domain-association';
+  const APPLE_PAY_PRIMARY_DOMAIN = '247rides.ai.studio';
+  const APPLE_PAY_VERIFICATION_URL = `https://${APPLE_PAY_PRIMARY_DOMAIN}/.well-known/${APPLE_PAY_DOMAIN_FILE_NAME}`;
+
+  const resolveApplePayAssociationFilePath = (): string | null => {
+    const candidates = [
+      path.join(__dirname, 'public', '.well-known', APPLE_PAY_DOMAIN_FILE_NAME),
+      path.join(__dirname, 'dist', '.well-known', APPLE_PAY_DOMAIN_FILE_NAME),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  app.get('/.well-known/apple-developer-merchantid-domain-association', (_req, res) => {
+    const filePath = resolveApplePayAssociationFilePath();
+    if (!filePath) {
+      return res.status(404).type('text/plain').send('Apple Pay domain association file not found.');
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    return res.sendFile(filePath);
   });
 
-  app.get('/api/admin/payments/stripe/status', async (req, res) => {
-    const admin = requireAdminSession(req, res);
-    if (!admin) return;
-    const cfg = getStripePublicConfig();
-    const stripe = getStripeClient();
-    const webhookConfigured = Boolean((process.env.STRIPE_WEBHOOK_SECRET || '').trim());
+  app.get('/api/payments/square/config', async (_req, res) => {
+    const cfg = getSquareEnvConfig();
+    const applePayDomainVerifiedHosted = Boolean(resolveApplePayAssociationFilePath());
+    if (!cfg.configured) {
+      return res.json({
+        configured: false,
+        applicationId: null,
+        locationId: null,
+        environment: 'unconfigured',
+        locationName: null,
+        applePayEnabled: false,
+        applePayDomainVerificationUrl: APPLE_PAY_VERIFICATION_URL,
+        applePayDomainFileHosted: applePayDomainVerifiedHosted,
+      });
+    }
+    try {
+      const loc = await resolveSquareLocation();
+      return res.json({
+        configured: Boolean(loc?.locationId),
+        applicationId: loc?.locationId ? cfg.applicationId : null,
+        locationId: loc?.locationId || null,
+        environment: cfg.environment,
+        locationName: loc?.locationName || null,
+        applePayEnabled: Boolean(loc?.locationId && applePayDomainVerifiedHosted),
+        applePayDomainVerificationUrl: APPLE_PAY_VERIFICATION_URL,
+        applePayDomainFileHosted: applePayDomainVerifiedHosted,
+      });
+    } catch {
+      return res.json({
+        configured: false,
+        applicationId: null,
+        locationId: null,
+        environment: cfg.environment,
+        locationName: null,
+        applePayEnabled: false,
+        applePayDomainVerificationUrl: APPLE_PAY_VERIFICATION_URL,
+        applePayDomainFileHosted: applePayDomainVerifiedHosted,
+      });
+    }
+  });
 
-    if (!stripe || !cfg.configured) {
+  app.post('/api/admin/payments/square/register-apple-pay-domain', async (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const cfg = getSquareEnvConfig();
+    if (!cfg.configured) {
+      return res.status(400).json({
+        error:
+          'Add SQUARE_ACCESS_TOKEN, SQUARE_APPLICATION_ID, and SQUARE_ENVIRONMENT=production in Settings → Secrets first.',
+      });
+    }
+
+    const requestedDomain = String((req.body as { domainName?: unknown })?.domainName || APPLE_PAY_PRIMARY_DOMAIN)
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '');
+    const allowedDomains = new Set([APPLE_PAY_PRIMARY_DOMAIN]);
+    for (const candidateUrl of [
+      readAppSetting('website_url') || DEFAULT_PUBLIC_APP_URL,
+      (process.env.APP_URL || '').trim(),
+    ]) {
+      if (!candidateUrl || candidateUrl === 'MY_APP_URL') continue;
+      try {
+        const parsed = new URL(candidateUrl);
+        if (parsed.hostname) allowedDomains.add(parsed.hostname.toLowerCase());
+      } catch {
+        // ignore invalid URL
+      }
+    }
+    if (!requestedDomain || !allowedDomains.has(requestedDomain)) {
+      return res.status(400).json({
+        error: `Domain must match your configured live domain (${APPLE_PAY_PRIMARY_DOMAIN}).`,
+      });
+    }
+
+    try {
+      const sqRes = await fetch(`${cfg.apiBaseUrl}/v2/apple-pay/domains`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          'Square-Version': SQUARE_API_VERSION,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ domain_name: requestedDomain }),
+      });
+      const sqJson = (await sqRes.json().catch(() => ({}))) as {
+        status?: string;
+        errors?: Array<{ detail?: string; code?: string }>;
+      };
+      if (!sqRes.ok) {
+        const msg =
+          sqJson.errors?.[0]?.detail || `Square Apple Pay domain registration failed (${sqRes.status}).`;
+        return res.status(502).json({ error: msg, domainName: requestedDomain });
+      }
+      return res.json({
+        ok: true,
+        domainName: requestedDomain,
+        status: sqJson.status || 'VERIFIED',
+        verificationUrl: `https://${requestedDomain}/.well-known/${APPLE_PAY_DOMAIN_FILE_NAME}`,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to reach Square Apple Pay API.',
+      });
+    }
+  });
+
+  app.get('/api/admin/payments/square/status', async (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const cfg = getSquareEnvConfig();
+    if (!cfg.configured) {
       return res.json({
         ok: true,
         configured: false,
-        mode: cfg.mode,
-        hasSecretKey: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
-        hasPublishableKey: Boolean(
-          (process.env.STRIPE_PUBLISHABLE_KEY || process.env.VITE_STRIPE_PUBLISHABLE_KEY || '').trim()
-        ),
-        webhookConfigured,
-        platformAccount: null,
-        balanceAvailableUsd: null,
-        balancePendingUsd: null,
+        environment: cfg.environment,
+        hasAccessToken: cfg.hasAccessToken,
+        hasApplicationId: cfg.hasApplicationId,
+        hasExplicitLocationId: Boolean(cfg.explicitLocationId),
+        location: null,
         error: null,
       });
     }
 
     try {
-      const [acct, balance] = await Promise.all([
-        stripe.accounts.retrieve(null),
-        stripe.balance.retrieve(),
-      ]);
-      const availUsdCents = (balance.available || [])
-        .filter((b) => b.currency === 'usd')
-        .reduce((sum, b) => sum + b.amount, 0);
-      const pendUsdCents = (balance.pending || [])
-        .filter((b) => b.currency === 'usd')
-        .reduce((sum, b) => sum + b.amount, 0);
+      const loc = await resolveSquareLocation(true);
+      if (!loc) {
+        return res.json({
+          ok: false,
+          configured: false,
+          environment: cfg.environment,
+          hasAccessToken: cfg.hasAccessToken,
+          hasApplicationId: cfg.hasApplicationId,
+          hasExplicitLocationId: Boolean(cfg.explicitLocationId),
+          location: null,
+          error: 'No active Square location found for this Access Token.',
+        });
+      }
       return res.json({
         ok: true,
         configured: true,
-        mode: cfg.mode,
-        hasSecretKey: true,
-        hasPublishableKey: true,
-        webhookConfigured,
-        platformAccount: {
-          id: acct.id,
-          businessName:
-            acct.business_profile?.name || acct.settings?.dashboard?.display_name || '24/7 Rides Platform',
-          chargesEnabled: Boolean(acct.charges_enabled),
-          payoutsEnabled: Boolean(acct.payouts_enabled),
-          country: acct.country || 'US',
-          defaultCurrency: (acct.default_currency || 'usd').toUpperCase(),
-        },
-        balanceAvailableUsd: round2(availUsdCents / 100),
-        balancePendingUsd: round2(pendUsdCents / 100),
+        environment: cfg.environment,
+        hasAccessToken: true,
+        hasApplicationId: true,
+        hasExplicitLocationId: Boolean(cfg.explicitLocationId),
+        location: loc,
         error: null,
       });
     } catch (err) {
       return res.json({
         ok: false,
         configured: false,
-        mode: cfg.mode,
-        hasSecretKey: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
-        hasPublishableKey: Boolean(cfg.publishableKey),
-        webhookConfigured,
-        platformAccount: null,
-        balanceAvailableUsd: null,
-        balancePendingUsd: null,
-        error: err instanceof Error ? err.message : 'Unable to reach Stripe API.',
-      });
-    }
-  });
-
-  app.post('/api/payments/stripe/create-ride-intent', async (req, res) => {
-    const stripe = getStripeClient();
-    const cfg = getStripePublicConfig();
-    if (!stripe || !cfg.configured) {
-      return res.status(400).json({
-        error:
-          'Stripe Connect is not configured yet. Add STRIPE_SECRET_KEY and STRIPE_PUBLISHABLE_KEY in Settings → Secrets.',
-      });
-    }
-
-    const {
-      isGuest,
-      pickupAddress,
-      pickupLat,
-      pickupLng,
-      dropoffAddress,
-      dropoffLat,
-      dropoffLng,
-      stops,
-      requestedDriverId,
-      tipPercent,
-      customTipAmount,
-    } = req.body || {};
-
-    if (!pickupAddress || !dropoffAddress) {
-      return res.status(400).json({ error: 'Pickup and dropoff addresses are required.' });
-    }
-
-    const normPickup = normalizeAddress(String(pickupAddress));
-    const activeAddrBlock = db
-      .prepare('SELECT id FROM blocked_addresses WHERE normalizedAddress = ? AND clearedAt IS NULL LIMIT 1')
-      .get(normPickup) as { id: string } | undefined;
-    if (activeAddrBlock) {
-      return res.status(403).json({
-        error: `Pickup address "${pickupAddress}" is currently blocked until cleared by an Admin.`,
-      });
-    }
-
-    let riderRow: Record<string, unknown> | undefined;
-    if (!isGuest) {
-      const riderSess = getRiderBearerSession(req);
-      if (!riderSess) {
-        return res.status(401).json({
-          error: 'Please sign in to your Rider account (or choose Guest Checkout) before paying.',
-        });
-      }
-      riderRow = db.prepare('SELECT * FROM users WHERE id = ?').get(riderSess.session.userId) as
-        | Record<string, unknown>
-        | undefined;
-      if (!riderRow) return res.status(404).json({ error: 'Rider account not found.' });
-      if (Boolean(riderRow.isBlocked) || Number(riderRow.unpaidBalance || 0) > 0 || Boolean(riderRow.isBanned)) {
-        return res.status(403).json({
-          error: 'Account blocked or unpaid balance must be cleared before booking a ride.',
-        });
-      }
-    }
-
-    const isValidCoord = (lat: unknown, lng: unknown): boolean =>
-      typeof lat === 'number' &&
-      typeof lng === 'number' &&
-      Number.isFinite(lat) &&
-      Number.isFinite(lng) &&
-      lat >= -90 &&
-      lat <= 90 &&
-      lng >= -180 &&
-      lng <= 180;
-
-    const resolvedPickup = isValidCoord(pickupLat, pickupLng)
-      ? { lat: Number(pickupLat), lng: Number(pickupLng) }
-      : resolveAddressCoordinates(String(pickupAddress));
-    const resolvedDropoff = isValidCoord(dropoffLat, dropoffLng)
-      ? { lat: Number(dropoffLat), lng: Number(dropoffLng) }
-      : resolveAddressCoordinates(String(dropoffAddress));
-
-    const parsedStopCoords = Array.isArray(stops)
-      ? stops
-          .filter((s: { address?: string }) => s && String(s.address || '').trim().length > 0)
-          .map((s: { address: string; lat?: number; lng?: number }) =>
-            isValidCoord(s.lat, s.lng)
-              ? { lat: Number(s.lat), lng: Number(s.lng) }
-              : resolveAddressCoordinates(String(s.address))
-          )
-      : [];
-
-    const isVipRider = Boolean(
-      !isGuest && riderRow && (riderRow.isVip || riderRow.seniorDiscount || riderRow.militaryDiscount)
-    );
-
-    let driverPickupMinutes = 6;
-    let driverPickupMiles = 2.0;
-    const allOnlineDrivers = db
-      .prepare("SELECT * FROM drivers WHERE isApproved = 1 AND status IN ('available', 'on_ride') ORDER BY queuePosition ASC")
-      .all() as Record<string, unknown>[];
-    const candidateDrivers = allOnlineDrivers.filter((d) =>
-      canDriverReceiveRide(
-        {
-          userId: String(d.userId),
-          phone: String(d.phone || ''),
-          regularRidesApproved: d.regularRidesApproved as number | boolean | null,
-          vipRidesApproved: d.vipRidesApproved as number | boolean | null,
-          vipOnly: d.vipOnly as number | boolean | null,
-        },
-        { isVipRide: isVipRider }
-      )
-    );
-    const targetDriver = requestedDriverId
-      ? candidateDrivers.find((d) => String(d.userId) === String(requestedDriverId))
-      : candidateDrivers[0];
-    if (targetDriver) {
-      const pickupLeg = estimateLegMetrics(
-        Number(targetDriver.lat),
-        Number(targetDriver.lng),
-        resolvedPickup.lat,
-        resolvedPickup.lng
-      );
-      driverPickupMiles = pickupLeg.miles;
-      driverPickupMinutes = pickupLeg.minutes + (targetDriver.status === 'on_ride' ? 10 : 0);
-    }
-
-    const sanitizedTipPercent =
-      tipPercent === 15 || tipPercent === 20 || tipPercent === 25 ? Number(tipPercent) : null;
-    const sanitizedCustomTip =
-      typeof customTipAmount === 'number' && Number.isFinite(customTipAmount) && customTipAmount > 0
-        ? round2(Math.min(500, customTipAmount))
-        : undefined;
-
-    const quote = calculateRideQuote({
-      pickupLat: resolvedPickup.lat,
-      pickupLng: resolvedPickup.lng,
-      dropoffLat: resolvedDropoff.lat,
-      dropoffLng: resolvedDropoff.lng,
-      stops: parsedStopCoords,
-      driverPickupMinutes,
-      driverPickupMiles,
-      paymentMethod: 'card',
-      tipPercent: sanitizedCustomTip ? null : sanitizedTipPercent,
-      customTipAmount: sanitizedCustomTip,
-      isVip: isVipRider,
-      seniorDiscount: riderRow ? Boolean(riderRow.seniorDiscount) : false,
-      militaryDiscount: riderRow ? Boolean(riderRow.militaryDiscount) : false,
-    });
-
-    const amountCents = Math.max(50, Math.round(quote.totalFare * 100));
-    try {
-      const pi = await stripe.paymentIntents.create({
-        amount: amountCents,
-        currency: 'usd',
-        allowed_payment_method_types: ['card'],
-        description: `24/7 Rides Mansfield: ${String(pickupAddress).slice(0, 60)} -> ${String(dropoffAddress).slice(0, 60)}`,
-        metadata: {
-          kind: 'ride_fare',
-          riderId: riderRow ? String(riderRow.id) : 'guest',
-          isVip: isVipRider ? '1' : '0',
-        },
-      });
-      return res.json({
-        ok: true,
-        clientSecret: pi.client_secret,
-        paymentIntentId: pi.id,
-        amountCents,
-        quote,
-      });
-    } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to initialize Stripe payment.',
-      });
-    }
-  });
-
-  app.post('/api/payments/stripe/create-balance-intent', async (req, res) => {
-    const stripe = getStripeClient();
-    const cfg = getStripePublicConfig();
-    if (!stripe || !cfg.configured) {
-      return res.status(400).json({ error: 'Stripe Connect is not configured yet.' });
-    }
-    const riderSess = getRiderBearerSession(req);
-    if (!riderSess) {
-      return res.status(401).json({ error: 'Please sign in to your rider account.' });
-    }
-    const rider = db
-      .prepare("SELECT * FROM users WHERE id = ? AND role = 'rider'")
-      .get(riderSess.session.userId) as Record<string, unknown> | undefined;
-    if (!rider) return res.status(404).json({ error: 'Rider account not found.' });
-    if (Boolean(rider.isBanned)) {
-      return res.status(403).json({ error: 'Banned accounts cannot self-unblock.' });
-    }
-    const balanceOwed = round2(Number(rider.unpaidBalance || 0));
-    if (balanceOwed <= 0) {
-      return res.status(400).json({ error: 'No unpaid balance due.' });
-    }
-    const amountCents = Math.max(50, Math.round(balanceOwed * 100));
-    try {
-      const pi = await stripe.paymentIntents.create({
-        amount: amountCents,
-        currency: 'usd',
-        allowed_payment_method_types: ['card'],
-        description: `24/7 Rides Unpaid Cancellation Balance (${String(rider.name)})`,
-        metadata: {
-          kind: 'unpaid_balance',
-          riderId: String(rider.id),
-        },
-      });
-      return res.json({
-        ok: true,
-        clientSecret: pi.client_secret,
-        paymentIntentId: pi.id,
-        amount: balanceOwed,
-      });
-    } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to initialize Stripe balance payment.',
-      });
-    }
-  });
-
-  app.post('/api/payments/stripe/create-tip-intent', async (req, res) => {
-    const stripe = getStripeClient();
-    const cfg = getStripePublicConfig();
-    if (!stripe || !cfg.configured) {
-      return res.status(400).json({ error: 'Stripe Connect is not configured yet.' });
-    }
-    const { rideId, tipMode, customTipAmount } = req.body || {};
-    const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(String(rideId || '')) as
-      | Record<string, unknown>
-      | undefined;
-    if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
-    const ride = mapRide(rideRow);
-
-    if (!ride.isGuest) {
-      const found = getBearerSession(req);
-      if (
-        !found ||
-        (found.session.userId !== ride.riderId &&
-          found.session.role !== 'admin' &&
-          found.session.role !== 'co_admin')
-      ) {
-        return res.status(403).json({
-          error: 'Sign in to the rider account for this trip before adding a tip.',
-        });
-      }
-    }
-
-    const baseForTip = round2(
-      Math.max(0, ride.totalFare - ride.tipAmount - ride.cardProcessingFee)
-    );
-    let newTipAmount = 0;
-    if (tipMode === '15' || tipMode === '20' || tipMode === '25') {
-      newTipAmount = round2((baseForTip * Number(tipMode)) / 100);
-    } else if (tipMode === 'custom') {
-      const parsed = Number(customTipAmount);
-      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) {
-        return res.status(400).json({ error: 'Custom tip must be between $0.00 and $500.00.' });
-      }
-      newTipAmount = round2(parsed);
-    }
-    const tipDelta = round2(newTipAmount - ride.tipAmount);
-    if (tipDelta <= 0) {
-      return res.status(400).json({ error: 'Select a tip higher than your current tip to charge via card.' });
-    }
-    const amountCents = Math.max(50, Math.round(tipDelta * 100));
-    try {
-      const pi = await stripe.paymentIntents.create({
-        amount: amountCents,
-        currency: 'usd',
-        allowed_payment_method_types: ['card'],
-        transfer_group: ride.id,
-        description: `24/7 Rides Driver Tip (100% Driver) — Ride ${ride.receiptNumber || ride.id}`,
-        metadata: {
-          kind: 'ride_tip',
-          rideId: ride.id,
-          driverId: ride.driverId || '',
-        },
-      });
-      return res.json({
-        ok: true,
-        clientSecret: pi.client_secret,
-        paymentIntentId: pi.id,
-        tipDelta,
-        newTipAmount,
-      });
-    } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to create Stripe tip payment.',
-      });
-    }
-  });
-
-  app.post('/api/drivers/:id/stripe/connect-onboarding', async (req, res) => {
-    const { id } = req.params;
-    const actor = requireAdminOrMatchingDriverSession(req, res, id);
-    if (!actor) return;
-
-    const stripe = getStripeClient();
-    const cfg = getStripePublicConfig();
-    if (!stripe || !cfg.configured) {
-      return res.status(400).json({
-        error:
-          'Stripe Connect is not configured yet. Add STRIPE_SECRET_KEY and STRIPE_PUBLISHABLE_KEY in Settings → Secrets.',
-      });
-    }
-
-    const driver = db.prepare('SELECT * FROM drivers WHERE userId = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!driver) return res.status(404).json({ error: 'Driver profile not found.' });
-    const userRow = db.prepare('SELECT email, name FROM users WHERE id = ?').get(id) as
-      | { email?: string; name?: string }
-      | undefined;
-
-    try {
-      let accountId = driver.stripeAccountId ? String(driver.stripeAccountId) : '';
-      if (!accountId) {
-        const acct = await stripe.accounts.create({
-          type: 'express',
-          country: 'US',
-          email: userRow?.email || undefined,
-          business_type: 'individual',
-          capabilities: {
-            card_payments: { requested: true },
-            transfers: { requested: true },
-          },
-          metadata: {
-            driverId: id,
-            driverName: String(driver.name || userRow?.name || id),
-            platform: '247rides_mansfield',
-          },
-        });
-        accountId = acct.id;
-        syncStripeAccountFields(id, acct);
-      }
-
-      const origin = resolveSafeAppOrigin(req);
-      const accountLink = await stripe.accountLinks.create({
-        account: accountId,
-        refresh_url: `${origin}/?app=driver&stripe_connect=refresh`,
-        return_url: `${origin}/?app=driver&stripe_connect=return`,
-        type: 'account_onboarding',
-      });
-
-      broadcastUpdate('driver:stripe_updated');
-      return res.json({
-        ok: true,
-        accountId,
-        url: accountLink.url,
-      });
-    } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to start Stripe Connect onboarding.',
-      });
-    }
-  });
-
-  app.post('/api/drivers/:id/stripe/sync-status', async (req, res) => {
-    const { id } = req.params;
-    const actor = requireAdminOrMatchingDriverSession(req, res, id);
-    if (!actor) return;
-
-    const stripe = getStripeClient();
-    if (!stripe) {
-      return res.status(400).json({ error: 'Stripe Connect is not configured yet.' });
-    }
-    const driver = db
-      .prepare('SELECT stripeAccountId FROM drivers WHERE userId = ?')
-      .get(id) as { stripeAccountId?: string | null } | undefined;
-    if (!driver) return res.status(404).json({ error: 'Driver not found.' });
-    if (!driver.stripeAccountId) {
-      return res.json({
-        ok: true,
-        connected: false,
-        status: 'not_connected',
-        onboardingComplete: false,
-        chargesEnabled: false,
-        payoutsEnabled: false,
-      });
-    }
-
-    try {
-      const acct = await stripe.accounts.retrieve(driver.stripeAccountId);
-      const derived = syncStripeAccountFields(id, acct);
-      broadcastUpdate('driver:stripe_updated');
-      return res.json({
-        ok: true,
-        connected: true,
-        accountId: acct.id,
-        ...derived,
-      });
-    } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to sync Stripe Connect status.',
-      });
-    }
-  });
-
-  app.post('/api/drivers/:id/stripe/dashboard-link', async (req, res) => {
-    const { id } = req.params;
-    const actor = requireAdminOrMatchingDriverSession(req, res, id);
-    if (!actor) return;
-
-    const stripe = getStripeClient();
-    if (!stripe) {
-      return res.status(400).json({ error: 'Stripe Connect is not configured yet.' });
-    }
-    const driver = db
-      .prepare('SELECT stripeAccountId FROM drivers WHERE userId = ?')
-      .get(id) as { stripeAccountId?: string | null } | undefined;
-    if (!driver?.stripeAccountId) {
-      return res.status(400).json({ error: 'Driver does not have a Stripe Connect account yet.' });
-    }
-
-    try {
-      const loginLink = await stripe.accounts.createLoginLink(driver.stripeAccountId);
-      return res.json({ ok: true, url: loginLink.url });
-    } catch (err) {
-      return res.status(502).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Express dashboard login is available once Stripe onboarding is submitted.',
+        environment: cfg.environment,
+        hasAccessToken: cfg.hasAccessToken,
+        hasApplicationId: cfg.hasApplicationId,
+        hasExplicitLocationId: Boolean(cfg.explicitLocationId),
+        location: null,
+        error: err instanceof Error ? err.message : 'Unable to reach Square API.',
       });
     }
   });
 
   // ---- MAIN ADMIN LAUNCH READINESS, SANDBOX/LIVE TOGGLE & DATABASE BACKUP ----
-  app.get('/api/admin/launch-readiness', (req, res) => {
+  app.get('/api/admin/launch-readiness', async (req, res) => {
     const admin = requireMainAdminSession(req, res);
     if (!admin) return;
 
-    const cfg = getStripePublicConfig();
-    const webhookConfigured = Boolean((process.env.STRIPE_WEBHOOK_SECRET || '').trim());
+    const sqCfg = getSquareEnvConfig();
+    let resolvedLoc: { locationId: string; locationName: string } | null = null;
+    if (sqCfg.configured) {
+      try {
+        const loc = await resolveSquareLocation();
+        if (loc) {
+          resolvedLoc = { locationId: loc.locationId, locationName: loc.locationName };
+        }
+      } catch {
+        resolvedLoc = null;
+      }
+    }
+
     const rawAppUrl = (process.env.APP_URL || '').trim();
-    const appUrlConfigured = Boolean(rawAppUrl && rawAppUrl !== 'MY_APP_URL');
+    const envAppUrlConfigured = Boolean(rawAppUrl && rawAppUrl !== 'MY_APP_URL');
+    const savedWebsiteRow = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'website_url'")
+      .get() as { value?: string } | undefined;
+    const savedWebsiteUrl = String(savedWebsiteRow?.value || '').trim();
+    const publicDomain = savedWebsiteUrl || DEFAULT_PUBLIC_APP_URL;
+    const hostingOrigin = envAppUrlConfigured ? rawAppUrl : resolveRequestHostOrigin(req);
+    const appUrlConfigured = Boolean(publicDomain || envAppUrlConfigured);
     const suggestedOrigin = resolveSafeAppOrigin(req);
 
     let firebaseProjectId: string | null = null;
@@ -5646,8 +6350,7 @@ async function createServer() {
 
     const driverRows = db
       .prepare(
-        `SELECT d.userId, d.name, d.employmentStatus, d.isApproved, d.stripeAccountId, d.stripeAccountStatus,
-                d.stripeOnboardingComplete, d.stripePayoutsEnabled, d.stripeChargesEnabled,
+        `SELECT d.userId, d.name, d.employmentStatus, d.isApproved,
                 u.passwordHash, u.mustChangePassword
          FROM drivers d
          LEFT JOIN users u ON u.id = d.userId
@@ -5674,20 +6377,67 @@ async function createServer() {
     const txCount = (
       db.prepare('SELECT COUNT(*) as cnt FROM archived_transactions').get() as { cnt: number }
     ).cnt;
+    const blocksCount = (
+      db.prepare('SELECT COUNT(*) as cnt FROM blocked_addresses').get() as { cnt: number }
+    ).cnt;
+    const settlementsCount = (
+      db.prepare('SELECT COUNT(*) as cnt FROM settlements').get() as { cnt: number }
+    ).cnt;
+    const chatsCount = (
+      db.prepare('SELECT COUNT(*) as cnt FROM chat_messages').get() as { cnt: number }
+    ).cnt;
+
+    const allUserRows = db
+      .prepare('SELECT id, name, role FROM users ORDER BY createdAt ASC')
+      .all() as Array<{ id: string; name: string; role: string }>;
+    const allDriverRows = db
+      .prepare('SELECT userId, name FROM drivers ORDER BY name ASC')
+      .all() as Array<{ userId: string; name: string }>;
+    const driverIdSet = new Set(allDriverRows.map((d) => String(d.userId)));
+
+    const isProtectedFounderAccount = (id: string, name: string): boolean => {
+      const normName = String(name || '')
+        .trim()
+        .toLowerCase();
+      return (
+        id === 'admin-2' ||
+        id === 'admin-1' ||
+        id === admin.id ||
+        normName === 'jack hardy' ||
+        normName === 'mandi bonnette'
+      );
+    };
+
+    const protectedAccounts = allUserRows
+      .filter((u) => isProtectedFounderAccount(String(u.id), String(u.name)))
+      .map((u) => ({
+        id: String(u.id),
+        name: String(u.name),
+        role: (u.role === 'admin' || u.role === 'co_admin' || u.role === 'driver'
+          ? u.role
+          : 'rider') as UserRole,
+        hasDriverProfile: driverIdSet.has(String(u.id)),
+      }));
+    const protectedIdSet = new Set(protectedAccounts.map((a) => a.id));
 
     return res.json({
       ok: true,
-      sandboxMode: isSandboxModeActive(),
-      stripe: {
-        configured: cfg.configured,
-        mode: cfg.mode,
-        webhookConfigured,
-        suggestedWebhookUrl: `${suggestedOrigin}/api/payments/stripe/webhook`,
+      sandboxMode: false,
+      square: {
+        configured: Boolean(sqCfg.configured && resolvedLoc?.locationId),
+        environment: sqCfg.environment,
+        hasAccessToken: sqCfg.hasAccessToken,
+        hasApplicationId: sqCfg.hasApplicationId,
+        locationId: resolvedLoc?.locationId || sqCfg.explicitLocationId || null,
+        locationName: resolvedLoc?.locationName || null,
+        payoutMode: 'manual',
       },
       appUrl: {
         configured: appUrlConfigured,
-        value: appUrlConfigured ? rawAppUrl : null,
+        value: publicDomain,
         suggestedOrigin,
+        publicDomain,
+        hostingOrigin,
       },
       firebase: {
         configured: Boolean(firebaseProjectId && firestoreDatabaseId),
@@ -5710,11 +6460,6 @@ async function createServer() {
         isApproved: Boolean(d.isApproved),
         hasPassword: Boolean(d.passwordHash),
         mustChangePassword: Boolean(d.mustChangePassword),
-        stripeAccountId: d.stripeAccountId ? String(d.stripeAccountId) : null,
-        stripeAccountStatus: String(d.stripeAccountStatus || 'not_connected'),
-        stripeOnboardingComplete: Boolean(d.stripeOnboardingComplete),
-        stripePayoutsEnabled: Boolean(d.stripePayoutsEnabled),
-        stripeChargesEnabled: Boolean(d.stripeChargesEnabled),
       })),
       database: {
         engine: 'SQLite (WAL local file)',
@@ -5727,70 +6472,49 @@ async function createServer() {
         },
         ephemeralHostingWarning: true,
       },
+      // Auto-clean & Sandbox cleanup are permanently deactivated — zero removable accounts/activity
+      sandboxCleanup: {
+        protectedAccounts,
+        removableRidersCount: 0,
+        removableDriversCount: 0,
+        removableOtherUsersCount: 0,
+        removableRidesCount: 0,
+        removableBlocksCount: 0,
+        removableSettlementsCount: 0,
+        removableChatsCount: 0,
+      },
     });
   });
 
-  app.post('/api/admin/settings/sandbox-mode', (req, res) => {
-    const admin = requireMainAdminSession(req, res);
+  // Sandbox cleanup and auto-clean are permanently deactivated.
+  // Profiles and trip records are NEVER bulk-erased on reboot or from the Admin Portal.
+  app.post('/api/admin/cleanup-sandbox-accounts', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
+    return res.status(403).json({
+      error:
+        'Sandbox cleanup and auto-clean are permanently deactivated. Saved profiles and trip records are never bulk-erased.',
+    });
+  });
 
-    const { sandboxMode, confirmLive } = req.body || {};
-    if (typeof sandboxMode !== 'boolean') {
-      return res.status(400).json({ error: 'sandboxMode boolean is required.' });
+  // Sandbox Mode is permanently deactivated — Live Mode is always active.
+  app.post('/api/admin/settings/sandbox-mode', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+    const { sandboxMode } = req.body || {};
+    if (sandboxMode === true) {
+      return res.status(403).json({
+        error: 'Sandbox Mode is permanently deactivated. Live Mode is always active.',
+      });
     }
-
-    if (!sandboxMode) {
-      if (confirmLive !== true) {
-        return res.status(400).json({
-          error: 'Confirm Live Mode switch before disabling Sandbox Mode.',
-        });
-      }
-      const mainAdminRow = db
-        .prepare('SELECT passwordHash, mustChangePassword FROM users WHERE id = ?')
-        .get('admin-2') as { passwordHash?: string | null; mustChangePassword?: number } | undefined;
-      if (!mainAdminRow?.passwordHash || Boolean(mainAdminRow.mustChangePassword)) {
-        return res.status(400).json({
-          error:
-            'Main Admin password must be set (and not pending temporary change) before activating Live Mode.',
-        });
-      }
-    }
-
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO app_settings (key, value, updatedAt)
-       VALUES ('sandbox_mode', ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt`
-    ).run(sandboxMode ? '1' : '0', now);
-
-    if (!sandboxMode) {
-      const currentToken = extractBearerToken(req);
-      riderSessions.clear();
-      driverSessions.clear();
-      for (const token of Array.from(adminSessions.keys())) {
-        if (token !== currentToken) {
-          adminSessions.delete(token);
-        }
-      }
-    }
-
-    logAdminActivity({
-      admin: { id: admin.id, name: admin.name, role: admin.role },
-      category: 'security_auth',
-      action: sandboxMode ? 'Switched App to Sandbox Mode' : 'Activated Live Mode (Sign-In Enforced)',
-      targetType: 'system',
-      targetId: 'sandbox_mode',
-      targetName: sandboxMode ? 'Sandbox Mode' : 'Live Mode',
-      summary: sandboxMode
-        ? `${admin.name} switched the app back to Sandbox Mode.`
-        : `${admin.name} activated Live Mode — all Rider, Driver, and Admin logins are now enforced.`,
-    });
-
-    broadcastUpdate('settings:sandbox_mode');
-    return res.json({
-      ok: true,
-      sandboxMode,
-    });
+       VALUES ('sandbox_mode', '0', ?)
+       ON CONFLICT(key) DO UPDATE SET value = '0', updatedAt = excluded.updatedAt`
+    ).run(now);
+    flushDatabaseToDisk();
+    return res.json({ ok: true, sandboxMode: false });
   });
 
   app.get('/api/admin/backup/export', (req, res) => {
@@ -5859,6 +6583,212 @@ async function createServer() {
         2
       )
     );
+  });
+
+  // Full Admin Only: Non-Destructive Restore of Missing Profiles from an Exported JSON Backup
+  // NEVER overwrites or deletes any existing user, driver, or rider account.
+  app.post('/api/admin/backup/restore', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const payload = (req.body?.data || req.body || {}) as Record<string, unknown>;
+    const rawUsers = Array.isArray(payload.users) ? payload.users : [];
+    const rawDrivers = Array.isArray(payload.drivers) ? payload.drivers : [];
+
+    if (rawUsers.length === 0 && rawDrivers.length === 0) {
+      return res.status(400).json({
+        error: 'Backup file does not contain any users or drivers to restore.',
+      });
+    }
+
+    let restoredUsers = 0;
+    let restoredDrivers = 0;
+    const now = new Date().toISOString();
+
+    for (const raw of rawUsers.slice(0, 1000)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const u = raw as Record<string, unknown>;
+      const uid = typeof u.id === 'string' ? u.id.trim() : '';
+      const name = typeof u.name === 'string' ? u.name.trim() : '';
+      const phone = typeof u.phone === 'string' ? u.phone.trim() : '';
+      const rawBackupEmail = typeof u.email === 'string' ? u.email.trim() : '';
+      const normPhone = normalizePhoneDigits(phone);
+      if (!uid || !/^[a-zA-Z0-9_\-]+$/.test(uid) || uid === 'admin-2' || !name) continue;
+      if (isLegacySandboxRiderRecord(uid, rawBackupEmail, phone)) continue;
+
+      const existingById = db.prepare('SELECT id FROM users WHERE id = ?').get(uid) as
+        | { id: string }
+        | undefined;
+      if (existingById) continue;
+
+      const roleRaw = typeof u.role === 'string' ? u.role : 'rider';
+      const role: UserRole =
+        roleRaw === 'admin' || roleRaw === 'co_admin' || roleRaw === 'driver' ? roleRaw : 'rider';
+
+      if (normPhone.length >= 7) {
+        const sameRoleUsers = db
+          .prepare('SELECT id, phone FROM users WHERE role = ?')
+          .all(role) as Array<{ id: string; phone: string }>;
+        if (sameRoleUsers.some((row) => normalizePhoneDigits(row.phone) === normPhone)) continue;
+      }
+
+      const email =
+        typeof u.email === 'string' && u.email.trim()
+          ? u.email.trim().toLowerCase().slice(0, 160)
+          : `${normPhone || uid}@247ridesmansfield.com`;
+      const adminTitle =
+        typeof u.adminTitle === 'string' && u.adminTitle.trim() ? u.adminTitle.trim().slice(0, 80) : null;
+      const homeAddress = typeof u.homeAddress === 'string' ? u.homeAddress.trim().slice(0, 240) : '';
+      const billingAddress =
+        typeof u.billingAddress === 'string' && u.billingAddress.trim()
+          ? u.billingAddress.trim().slice(0, 240)
+          : homeAddress;
+      const isVip = u.isVip === true || u.isVip === 1 || u.seniorDiscount === 1 || u.militaryDiscount === 1 ? 1 : 0;
+
+      db.prepare(`
+        INSERT INTO users (
+          id, name, phone, email, role, adminTitle, isAlsoDriver, homeAddress, billingAddress,
+          cardLast4, cardBrand, cardAuthorized, isVip, seniorDiscount, militaryDiscount, preferredDriverId,
+          isBlocked, unpaidBalance, isBanned, referredByName, referredByEmployee,
+          passwordHash, mustChangePassword, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, 0, 0, NULL, ?, ?, ?, ?, ?, NULL, 0, ?)
+      `).run(
+        uid,
+        name.slice(0, 120),
+        phone.slice(0, 40),
+        email,
+        role,
+        adminTitle,
+        u.isAlsoDriver ? 1 : 0,
+        homeAddress,
+        billingAddress,
+        isVip,
+        u.isBlocked ? 1 : 0,
+        Number(u.unpaidBalance) || 0,
+        u.isBanned ? 1 : 0,
+        typeof u.referredByName === 'string' && u.referredByName.trim() ? u.referredByName.trim().slice(0, 120) : null,
+        typeof u.referredByEmployee === 'string' && u.referredByEmployee.trim()
+          ? u.referredByEmployee.trim().slice(0, 120)
+          : null,
+        typeof u.createdAt === 'string' && u.createdAt.trim() ? u.createdAt.trim() : now
+      );
+      restoredUsers += 1;
+    }
+
+    for (const raw of rawDrivers.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const d = raw as Record<string, unknown>;
+      const userId = typeof d.userId === 'string' ? d.userId.trim() : '';
+      const name = typeof d.name === 'string' ? d.name.trim() : '';
+      if (!userId || !/^[a-zA-Z0-9_\-]+$/.test(userId) || userId === 'admin-2' || !name) continue;
+
+      const existingDriver = db.prepare('SELECT userId FROM drivers WHERE userId = ?').get(userId) as
+        | { userId: string }
+        | undefined;
+      if (existingDriver) continue;
+
+      const parentUser = db.prepare('SELECT id FROM users WHERE id = ?').get(userId) as
+        | { id: string }
+        | undefined;
+      if (!parentUser) continue;
+
+      const empStatus =
+        typeof d.employmentStatus === 'string' && d.employmentStatus.trim()
+          ? d.employmentStatus.trim()
+          : 'active';
+      const isApproved = d.isApproved === 0 || d.isApproved === false ? 0 : 1;
+
+      db.prepare(`
+        INSERT INTO drivers (
+          userId, name, phone, isAdminDriver, adminTitle, vehicleMake, vehicleModel, vehicleYear,
+          vehicleColor, licensePlate, status, queuePosition, lat, lng, ratingAvg, ratingCount,
+          defaultNavApp, isApproved, regularRidesApproved, vipRidesApproved, vipOnly,
+          inPersonVerifiedByAdmin, inPersonVerifiedAt,
+          driverLicenseNumber, driverDob,
+          insuranceCompanyName, insurancePolicyNumber, insuranceCoverageStart, docsExpiredLocked,
+          employmentStatus, employmentStatusReason,
+          employmentStatusUpdatedBy, employmentStatusUpdatedAt, blockedFromAllApps, subcontractorAcknowledged,
+          licenseDocStatus, licenseExpiry, licenseFileName,
+          insuranceDocStatus, insuranceExpiry, insuranceFileName,
+          registrationDocStatus, registrationExpiry, registrationFileName
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, 'offline', 99, 40.7584, -82.5154, 5.0, 0,
+          'google_maps', ?, ?, ?, ?,
+          ?, ?,
+          ?, ?,
+          ?, ?, ?, 0,
+          ?, ?,
+          ?, ?, ?, ?,
+          'verified', ?, ?,
+          'verified', ?, ?,
+          'verified', ?, ?
+        )
+      `).run(
+        userId,
+        name.slice(0, 120),
+        typeof d.phone === 'string' ? d.phone.trim().slice(0, 40) : '',
+        d.isAdminDriver ? 1 : 0,
+        typeof d.adminTitle === 'string' && d.adminTitle.trim() ? d.adminTitle.trim().slice(0, 80) : null,
+        typeof d.vehicleMake === 'string' && d.vehicleMake.trim() ? d.vehicleMake.trim().slice(0, 60) : 'Sedan',
+        typeof d.vehicleModel === 'string' && d.vehicleModel.trim() ? d.vehicleModel.trim().slice(0, 60) : 'Standard',
+        Number(d.vehicleYear) || 2024,
+        typeof d.vehicleColor === 'string' && d.vehicleColor.trim() ? d.vehicleColor.trim().slice(0, 40) : 'Silver',
+        typeof d.licensePlate === 'string' ? d.licensePlate.trim().toUpperCase().slice(0, 32) : '',
+        isApproved,
+        d.regularRidesApproved === 0 || d.regularRidesApproved === false ? 0 : 1,
+        d.vipRidesApproved ? 1 : 0,
+        d.vipOnly ? 1 : 0,
+        admin.name,
+        now,
+        typeof d.driverLicenseNumber === 'string' && d.driverLicenseNumber.trim() ? d.driverLicenseNumber.trim() : null,
+        typeof d.driverDob === 'string' && d.driverDob.trim() ? d.driverDob.trim() : null,
+        typeof d.insuranceCompanyName === 'string' && d.insuranceCompanyName.trim()
+          ? d.insuranceCompanyName.trim()
+          : null,
+        typeof d.insurancePolicyNumber === 'string' && d.insurancePolicyNumber.trim()
+          ? d.insurancePolicyNumber.trim()
+          : null,
+        typeof d.insuranceCoverageStart === 'string' && d.insuranceCoverageStart.trim()
+          ? d.insuranceCoverageStart.trim()
+          : null,
+        empStatus,
+        'Restored from Admin JSON Backup',
+        admin.name,
+        now,
+        d.blockedFromAllApps ? 1 : 0,
+        d.subcontractorAcknowledged === 0 || d.subcontractorAcknowledged === false ? 0 : 1,
+        typeof d.licenseExpiry === 'string' && d.licenseExpiry.trim() ? d.licenseExpiry.trim() : null,
+        typeof d.licenseFileName === 'string' && d.licenseFileName.trim() ? d.licenseFileName.trim() : null,
+        typeof d.insuranceExpiry === 'string' && d.insuranceExpiry.trim() ? d.insuranceExpiry.trim() : null,
+        typeof d.insuranceFileName === 'string' && d.insuranceFileName.trim() ? d.insuranceFileName.trim() : null,
+        typeof d.registrationExpiry === 'string' && d.registrationExpiry.trim() ? d.registrationExpiry.trim() : null,
+        typeof d.registrationFileName === 'string' && d.registrationFileName.trim()
+          ? d.registrationFileName.trim()
+          : null
+      );
+      restoredDrivers += 1;
+    }
+
+    if (restoredUsers > 0 || restoredDrivers > 0) {
+      flushDatabaseToDisk();
+      logAdminActivity({
+        admin,
+        category: 'security_auth',
+        action: 'Restored Profiles From JSON Backup',
+        targetType: 'system',
+        targetId: 'backup_restore',
+        targetName: 'JSON Backup Restore',
+        summary: `${admin.name} restored ${restoredUsers} missing account(s) and ${restoredDrivers} missing driver profile(s) from a JSON backup snapshot without overwriting existing records.`,
+      });
+      broadcastUpdate('admin:backup_restored');
+    }
+
+    return res.json({
+      ok: true,
+      restoredUsers,
+      restoredDrivers,
+    });
   });
 
   // ---- BOOK A RIDE (Enforces Child Seat Ack, Block Checks, Guest Flag, Scheduled & Exact Fare) ----
@@ -6122,43 +7052,178 @@ async function createServer() {
 
     let effectiveCardLast4: string | null = null;
     let effectiveCardBrand: string | null = null;
-    let effectivePaymentProvider: 'card' | 'cash' | 'stripe' =
+    let effectivePaymentProvider: 'card' | 'cash' | 'square' =
       payMethod === 'cash' ? 'cash' : 'card';
-    let stripePaymentIntentId: string | null = null;
-    let stripeChargeId: string | null = null;
-    let stripeReceiptUrl: string | null = null;
+    let squarePaymentId: string | null = null;
+    let squareReceiptUrl: string | null = null;
 
     if (payMethod === 'card') {
-      const stripe = getStripeClient();
-      const stripeCfg = getStripePublicConfig();
-      const rawIntentId =
-        typeof req.body?.stripePaymentIntentId === 'string'
-          ? req.body.stripePaymentIntentId.trim()
+      const sqCfg = getSquareEnvConfig();
+      const rawSourceId =
+        typeof req.body?.squareSourceId === 'string'
+          ? req.body.squareSourceId.trim()
           : '';
-      if (stripe && stripeCfg.configured) {
-        if (!rawIntentId) {
+      const useSavedCard = req.body?.useSavedCard === true && !guestFlag && Boolean(riderRow);
+      const rawCardAction = typeof req.body?.cardAction === 'string' ? req.body.cardAction : '';
+      const shouldSaveOrReplaceCard =
+        !guestFlag &&
+        Boolean(riderRow) &&
+        (rawCardAction === 'save_new' || rawCardAction === 'replace_saved');
+      const providedCardMeta = sanitizeSavedCardMeta({
+        cardLast4: req.body?.cardLast4,
+        cardBrand: req.body?.cardBrand,
+        cardExpMonth: req.body?.cardExpMonth,
+        cardExpYear: req.body?.cardExpYear,
+        cardBillingAddress: req.body?.cardBillingAddress,
+      });
+
+      if (useSavedCard && riderRow) {
+        const savedLast4 = String(riderRow.cardLast4 || '').replace(/\D/g, '').slice(-4);
+        const savedBrand = riderRow.cardBrand ? String(riderRow.cardBrand) : 'Debit / Credit';
+        const savedSqCardId = riderRow.squareCardId ? String(riderRow.squareCardId).trim() : '';
+        const savedSqCustomerId = riderRow.squareCustomerId
+          ? String(riderRow.squareCustomerId).trim()
+          : '';
+
+        if (!Boolean(riderRow.cardAuthorized) || savedLast4.length !== 4) {
           return res.status(400).json({
-            error: 'Please complete card payment through Stripe Connect before booking your ride.',
+            error: 'No saved card is on file for this account. Please enter a debit or credit card.',
+          });
+        }
+
+        if (sqCfg.configured) {
+          if (savedSqCardId && savedSqCustomerId) {
+            try {
+              const charged = await createSquareCardPayment({
+                sourceId: savedSqCardId,
+                customerId: savedSqCustomerId,
+                isCardOnFile: true,
+                amountDollars: quote.totalFare,
+                kind: 'ride_fare',
+                referenceId: rideId,
+                note: `24/7 Rides Mansfield (Saved Card •••• ${savedLast4}): ${String(pickupAddress).slice(0, 60)} -> ${String(dropoffAddress).slice(0, 60)}`,
+              });
+              squarePaymentId = charged.paymentId;
+              squareReceiptUrl = charged.receiptUrl;
+              effectiveCardLast4 = charged.cardLast4 || savedLast4;
+              effectiveCardBrand = charged.cardBrand || savedBrand;
+              effectivePaymentProvider = 'square';
+            } catch (err) {
+              return res.status(400).json({
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : 'Unable to charge your saved card via Square. Please enter a new card.',
+              });
+            }
+          } else {
+            return res.status(400).json({
+              error:
+                'To charge this card live via Square, please re-enter it once in the Square card form and choose Save Card.',
+            });
+          }
+        } else {
+          effectiveCardLast4 = savedLast4;
+          effectiveCardBrand = savedBrand;
+          effectivePaymentProvider = 'card';
+        }
+      } else if (sqCfg.configured) {
+        if (!rawSourceId) {
+          return res.status(400).json({
+            error: 'Please enter your card details in the Square card form before booking your ride.',
           });
         }
         try {
-          const verified = await verifyAndConsumeStripePaymentIntent({
-            stripe,
-            paymentIntentId: rawIntentId,
-            expectedAmountDollars: quote.totalFare,
+          const charged = await createSquareCardPayment({
+            sourceId: rawSourceId,
+            amountDollars: quote.totalFare,
             kind: 'ride_fare',
             referenceId: rideId,
+            note: `24/7 Rides Mansfield: ${String(pickupAddress).slice(0, 80)} -> ${String(dropoffAddress).slice(0, 80)}`,
           });
-          stripePaymentIntentId = verified.paymentIntentId;
-          stripeChargeId = verified.chargeId;
-          stripeReceiptUrl = verified.receiptUrl;
-          effectiveCardLast4 = verified.cardLast4;
-          effectiveCardBrand = verified.cardBrand;
-          effectivePaymentProvider = 'stripe';
+          squarePaymentId = charged.paymentId;
+          squareReceiptUrl = charged.receiptUrl;
+          effectiveCardLast4 = charged.cardLast4;
+          effectiveCardBrand = charged.cardBrand;
+          effectivePaymentProvider = 'square';
+
+          if (shouldSaveOrReplaceCard && riderRow && charged.cardLast4) {
+            const vaulted = await saveSquareCardOnFileForRider({
+              riderId: String(riderRow.id),
+              riderName: String(riderRow.name || 'Rider'),
+              riderEmail: String(riderRow.email || ''),
+              existingCustomerId: riderRow.squareCustomerId ? String(riderRow.squareCustomerId) : null,
+              paymentId: charged.paymentId,
+            });
+            const billingToSave =
+              (typeof req.body?.cardBillingAddress === 'string' && req.body.cardBillingAddress.trim()
+                ? req.body.cardBillingAddress.trim().slice(0, 240)
+                : String(riderRow.billingAddress || riderRow.homeAddress || ''));
+            db.prepare(`
+              UPDATE users
+              SET cardLast4 = ?,
+                  cardBrand = ?,
+                  cardExpMonth = ?,
+                  cardExpYear = ?,
+                  cardBillingAddress = ?,
+                  billingAddress = CASE WHEN ? != '' THEN ? ELSE billingAddress END,
+                  squareCustomerId = ?,
+                  squareCardId = ?,
+                  cardAuthorized = 1
+              WHERE id = ? AND role = 'rider'
+            `).run(
+              charged.cardLast4,
+              charged.cardBrand || 'Debit / Credit',
+              charged.expMonth,
+              charged.expYear,
+              billingToSave,
+              billingToSave,
+              billingToSave,
+              vaulted ? vaulted.squareCustomerId : null,
+              vaulted ? vaulted.squareCardId : null,
+              String(riderRow.id)
+            );
+          }
         } catch (err) {
           return res.status(400).json({
-            error: err instanceof Error ? err.message : 'Unable to verify Stripe card payment.',
+            error: err instanceof Error ? err.message : 'Unable to process Square card payment.',
           });
+        }
+      } else {
+        // Direct card checkout (masked last-4-only storage; NEVER stores raw PAN or CVV)
+        if (!providedCardMeta) {
+          return res.status(400).json({
+            error: 'Please enter valid debit or credit card details before booking your card ride.',
+          });
+        }
+        effectiveCardLast4 = providedCardMeta.cardLast4;
+        effectiveCardBrand = providedCardMeta.cardBrand;
+        effectivePaymentProvider = 'card';
+
+        if (shouldSaveOrReplaceCard && riderRow) {
+          const billingToSave =
+            providedCardMeta.cardBillingAddress ||
+            String(riderRow.billingAddress || riderRow.homeAddress || '');
+          db.prepare(`
+            UPDATE users
+            SET cardLast4 = ?,
+                cardBrand = ?,
+                cardExpMonth = ?,
+                cardExpYear = ?,
+                cardBillingAddress = ?,
+                billingAddress = CASE WHEN ? != '' THEN ? ELSE billingAddress END,
+                cardAuthorized = 1
+            WHERE id = ? AND role = 'rider'
+          `).run(
+            providedCardMeta.cardLast4,
+            providedCardMeta.cardBrand,
+            providedCardMeta.cardExpMonth,
+            providedCardMeta.cardExpYear,
+            billingToSave,
+            billingToSave,
+            billingToSave,
+            String(riderRow.id)
+          );
         }
       }
     }
@@ -6179,7 +7244,7 @@ async function createServer() {
         stopsJson, currentStopIndex, distanceMiles, durationMinutes,
         driverPickupMinutes, driverPickupMiles, paymentMethod, cashPaidUpfront,
         receiptPreference, cardLast4, cardBrand, paymentProvider,
-        stripePaymentIntentId, stripeChargeId, stripeReceiptUrl,
+        squarePaymentId, squareReceiptUrl,
         status, cancelReason,
         cancelledBy, childSeatAcknowledged, riderOnWayOut, declinedByJson,
         waitMinutes, waitFee, baseMileageFee, baseTimeFee, pickupDistanceFee,
@@ -6195,7 +7260,7 @@ async function createServer() {
         ?, -1, ?, ?,
         ?, ?, ?, 0,
         ?, ?, ?, ?,
-        ?, ?, ?,
+        ?, ?,
         ?, NULL,
         NULL, 1, 0, '[]',
         0, 0, ?, ?, ?,
@@ -6232,9 +7297,8 @@ async function createServer() {
       effectiveCardLast4,
       effectiveCardBrand,
       effectivePaymentProvider,
-      stripePaymentIntentId,
-      stripeChargeId,
-      stripeReceiptUrl,
+      squarePaymentId,
+      squareReceiptUrl,
       status,
       quote.baseMileageFee,
       quote.baseTimeFee,
@@ -6736,20 +7800,21 @@ async function createServer() {
     db.prepare("UPDATE rides SET status = 'completed', completedAt = ? WHERE id = ?").run(now, id);
 
     if (ride.driverId) {
-      // Credit vs Cash daily accounting (Req 1, 41, 44):
-      // - ALL VIP rides pay 100% to Driver (to offset gas); Company assumes all booking & card fees ($0 company share).
-      //   * Card VIP ride => driver credited 100% of totalFare
-      //   * Cash VIP ride => driver keeps 100% of cash directly ($0 owed to company, so cashCollectedAdd = 0)
-      // - Standard rides:
-      //   * Credit card ride => credit to driver (driverShare)
-      //   * Cash ride => driver collected totalFare cash
+      // Authoritative Daily Driver Payout Formula:
+      //   Credit Cards + Tips - Cash = Net (negative => Cash owed to Admins; positive => Owed to Driver)
+      // - Credit Cards (dailyCreditEarned): Driver's credit card fare share EXCLUDING tips (so tips are never double-counted)
+      // - Tips (dailyTips): 100% of all driver tips
+      // - Cash (dailyCashCollected): Cash collected on standard cash rides ($0 on VIP cash rides since VIP is 100% Driver)
       const isVip = isVipRideRecord({ discountType: ride.discountType });
       const effectiveDriverShare = isVip ? ride.totalFare : ride.driverShare;
       const effectiveCompanyShare = isVip ? 0 : ride.companyShare;
       const effectiveBookingFee = isVip ? 0 : ride.bookingFee;
-      const creditAdd = ride.paymentMethod === 'card' ? effectiveDriverShare : 0;
+      const creditAdd =
+        ride.paymentMethod === 'card'
+          ? round2(Math.max(0, effectiveDriverShare - ride.tipAmount))
+          : 0;
       const cashCollectedAdd =
-        ride.paymentMethod === 'cash' ? (isVip ? 0 : ride.totalFare) : 0;
+        ride.paymentMethod === 'cash' ? (isVip ? 0 : round2(ride.totalFare)) : 0;
 
       db.prepare(`
         UPDATE drivers
@@ -6955,7 +8020,8 @@ async function createServer() {
     if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
     const ride = mapRide(rideRow);
 
-    const hasArrived = ride.status === 'arrived' || Boolean(ride.arrivedAt);
+    const wasInMotion = ride.status === 'in_progress' || ride.status === 'at_stop';
+    const hasArrived = wasInMotion || ride.status === 'arrived' || Boolean(ride.arrivedAt);
     const hasAccepted =
       hasArrived ||
       Boolean(ride.acceptedAt) ||
@@ -6981,13 +8047,14 @@ async function createServer() {
       isVipRide: isVip,
     });
 
+    const cancelReasonValue = wasInMotion ? 'rider_cancelled_in_motion' : 'rider_cancelled';
     const now = new Date().toISOString();
     db.prepare(`
       UPDATE rides
-      SET status = 'cancelled_rider', cancelReason = 'rider_cancelled', cancelledBy = 'rider',
+      SET status = 'cancelled_rider', cancelReason = ?, cancelledBy = 'rider',
           completedAt = ?, cancelFee = ?, cancelDriverShare = ?, cancelCompanyShare = ?
       WHERE id = ?
-    `).run(now, calc.cancelFee, calc.driverShare, calc.companyShare, id);
+    `).run(cancelReasonValue, now, calc.cancelFee, calc.driverShare, calc.companyShare, id);
 
     // If rider cancellation fee goes unpaid, block BOTH Rider AND Pickup Address immediately!
     const shouldBlockUnpaid =
@@ -7011,7 +8078,7 @@ async function createServer() {
         ride.pickupAddress,
         normalizeAddress(ride.pickupAddress),
         calc.cancelFee,
-        `Unpaid $${calc.cancelFee.toFixed(2)} ${hasArrived ? '50% arrival' : minSinceAccepted >= 5 ? 'late (>5 min)' : 'post-accept (≤5 min)'} rider cancellation fee (${ride.paymentMethod} ride)`,
+        `Unpaid $${calc.cancelFee.toFixed(2)} ${wasInMotion ? 'in-motion 50%' : hasArrived ? '50% arrival' : minSinceAccepted >= 5 ? 'late (>5 min)' : 'post-accept (≤5 min)'} rider cancellation fee (${ride.paymentMethod} ride)`,
         ride.riderId,
         ride.riderName,
         ride.id,
@@ -7033,7 +8100,7 @@ async function createServer() {
           id, rideId, driverId, driverName, riderId, riderName, pickupAddress,
           reason, isOutOfRange, totalFee, driverShare, companyShare, paymentMethod,
           unpaidBlocked, createdAt
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rider_cancelled', ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         makeId('clog'),
         ride.id,
@@ -7042,6 +8109,7 @@ async function createServer() {
         ride.riderId,
         ride.riderName,
         ride.pickupAddress,
+        cancelReasonValue,
         ride.pickupDistanceFromMansfield > 30 ? 1 : 0,
         calc.cancelFee,
         calc.driverShare,
@@ -7064,8 +8132,243 @@ async function createServer() {
       normalizeQueueOrdering();
     }
 
+    // If cancelled while vehicle is in motion, immediately alert the assigned driver to pull over safely and let the rider out
+    if (wasInMotion && ride.driverId) {
+      const alertPayload = JSON.stringify({
+        type: 'ride:cancelled_in_motion',
+        rideId: ride.id,
+        driverId: ride.driverId,
+        riderName: ride.riderName,
+        cancelFee: calc.cancelFee,
+        timestamp: now,
+      });
+      wss.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(alertPayload);
+        }
+      });
+    }
+
     broadcastUpdate('ride:cancelled_rider');
-    res.json({ ok: true, ...calc, unpaidBlocked: shouldBlockUnpaid });
+    res.json({ ok: true, ...calc, wasInMotion, unpaidBlocked: shouldBlockUnpaid });
+  });
+
+  // ---- LIVE RIDER ROUTE / DESTINATION / MID-TRIP STOPS UPDATE (Allowed at all active ride stages; recalculates fare & fees + reroutes GPS immediately) ----
+  app.patch('/api/rides/:id/route', (req, res) => {
+    const { id } = req.params;
+    const { dropoffAddress, dropoffLat, dropoffLng, stops } = req.body || {};
+
+    const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
+    const ride = mapRide(rideRow);
+
+    const activeStatuses = [
+      'pending_admin_approval',
+      'requested',
+      'queued',
+      'accepted',
+      'arrived',
+      'in_progress',
+      'at_stop',
+    ];
+    if (!activeStatuses.includes(ride.status)) {
+      return res.status(400).json({
+        error: 'Destination and stops can only be updated while the ride is active.',
+      });
+    }
+
+    // Enforce rider or full Admin ownership on registered accounts
+    if (!ride.isGuest) {
+      const riderSess = getRiderBearerSession(req);
+      const bearerSess = getBearerSession(req);
+      const adminSess = getAdminBearerSession(req);
+      const adminUser = adminSess ? isAdminUser(adminSess.session.userId) : null;
+      const isOwnerRider =
+        (riderSess && riderSess.session.userId === ride.riderId) ||
+        (bearerSess && bearerSess.session.userId === ride.riderId);
+      const isAuthorizedFullAdmin = Boolean(adminUser && isFullAdminAccount(adminUser));
+      if (!isOwnerRider && !isAuthorizedFullAdmin) {
+        return res.status(403).json({
+          error: 'Sign in to the rider account for this ride before changing destinations or stops.',
+        });
+      }
+    }
+
+    const cleanDropoff =
+      typeof dropoffAddress === 'string' && dropoffAddress.trim()
+        ? dropoffAddress.trim().slice(0, 240)
+        : ride.dropoffAddress;
+    if (!cleanDropoff) {
+      return res.status(400).json({ error: 'A valid destination address is required.' });
+    }
+
+    const isValidCoord = (lat: unknown, lng: unknown): boolean =>
+      typeof lat === 'number' &&
+      typeof lng === 'number' &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180;
+
+    const resolvedDropoff = isValidCoord(dropoffLat, dropoffLng)
+      ? { lat: Number(dropoffLat), lng: Number(dropoffLng) }
+      : cleanDropoff === ride.dropoffAddress
+        ? { lat: ride.dropoffLat, lng: ride.dropoffLng }
+        : resolveAddressCoordinates(cleanDropoff);
+
+    // Preserve already-visited stops (idx <= currentStopIndex) so stop history & wait fees are never lost,
+    // while allowing adding, editing, or removing upcoming stops at any time!
+    const lockedCount = ride.currentStopIndex >= 0 ? Math.min(ride.currentStopIndex + 1, ride.stops.length) : 0;
+    const lockedStops = ride.stops.slice(0, lockedCount);
+
+    const incomingStops: RideStop[] = [];
+    if (Array.isArray(stops)) {
+      const rawUpcoming = stops.slice(0, 6);
+      for (const item of rawUpcoming) {
+        const addr =
+          typeof item === 'string'
+            ? item.trim().slice(0, 240)
+            : typeof item?.address === 'string'
+              ? item.address.trim().slice(0, 240)
+              : '';
+        if (!addr) continue;
+        // Skip duplicates of already-locked stops if client sent the full list
+        const existingId = typeof item === 'object' && item && typeof item.id === 'string' ? item.id : null;
+        if (existingId && lockedStops.some((ls) => ls.id === existingId)) {
+          continue;
+        }
+        const matchedExisting = existingId
+          ? ride.stops.find((s) => s.id === existingId)
+          : undefined;
+        const coords =
+          typeof item === 'object' && item && isValidCoord(item.lat, item.lng)
+            ? { lat: Number(item.lat), lng: Number(item.lng) }
+            : matchedExisting && matchedExisting.address === addr
+              ? { lat: matchedExisting.lat, lng: matchedExisting.lng }
+              : resolveAddressCoordinates(addr);
+        incomingStops.push({
+          id: existingId || makeId('stop'),
+          address: addr,
+          lat: coords.lat,
+          lng: coords.lng,
+          arrivedAt: matchedExisting?.arrivedAt ?? null,
+          departedAt: matchedExisting?.departedAt ?? null,
+          waitMinutes: matchedExisting?.waitMinutes ?? 0,
+          waitFee: matchedExisting?.waitFee ?? 0,
+        });
+      }
+    } else {
+      incomingStops.push(...ride.stops.slice(lockedCount));
+    }
+
+    const mergedStops: RideStop[] = [...lockedStops, ...incomingStops].slice(0, 6);
+
+    const isVip = isVipRideRecord({ discountType: ride.discountType });
+    const quote = calculateRideQuote({
+      pickupLat: ride.pickupLat,
+      pickupLng: ride.pickupLng,
+      dropoffLat: resolvedDropoff.lat,
+      dropoffLng: resolvedDropoff.lng,
+      stops: mergedStops.map((s) => ({ lat: s.lat, lng: s.lng })),
+      waitMinutes: ride.waitMinutes,
+      seniorDiscount: ride.discountType === 'senior',
+      militaryDiscount: ride.discountType === 'military',
+      isVip,
+      paymentMethod: ride.paymentMethod,
+      tipPercent: ride.tipPercent && ride.tipPercent > 0 ? ride.tipPercent : undefined,
+      customTipAmount:
+        (!ride.tipPercent || ride.tipPercent === 0) && ride.tipAmount > 0
+          ? ride.tipAmount
+          : undefined,
+    });
+
+    const previousFare = ride.totalFare;
+    const fareDelta = round2(quote.totalFare - previousFare);
+
+    db.prepare(`
+      UPDATE rides
+      SET dropoffAddress = ?,
+          dropoffLat = ?,
+          dropoffLng = ?,
+          dropoffDistanceFromMansfield = ?,
+          stopsJson = ?,
+          distanceMiles = ?,
+          durationMinutes = ?,
+          mileageRatePerMile = ?,
+          baseMileageFee = ?,
+          baseTimeFee = ?,
+          outOfRangeFee = ?,
+          bookingFee = ?,
+          cardProcessingFee = ?,
+          discountAmount = ?,
+          tipAmount = ?,
+          totalFare = ?,
+          driverShare = ?,
+          companyShare = ?
+      WHERE id = ?
+    `).run(
+      cleanDropoff,
+      resolvedDropoff.lat,
+      resolvedDropoff.lng,
+      quote.dropoffDistanceFromMansfield,
+      JSON.stringify(mergedStops),
+      quote.distanceMiles,
+      quote.durationMinutes,
+      quote.mileageRatePerMile,
+      quote.baseMileageFee,
+      quote.baseTimeFee,
+      quote.outOfRangeFee,
+      quote.bookingFee,
+      quote.cardProcessingFee,
+      quote.discountAmount,
+      quote.tipAmount,
+      quote.totalFare,
+      quote.driverShare,
+      quote.companyShare,
+      id
+    );
+
+    const nowIso = new Date().toISOString();
+    const routeEventPayload = JSON.stringify({
+      type: 'ride:route_updated',
+      rideId: ride.id,
+      driverId: ride.driverId,
+      riderName: ride.riderName,
+      dropoffAddress: cleanDropoff,
+      dropoffLat: resolvedDropoff.lat,
+      dropoffLng: resolvedDropoff.lng,
+      stopsCount: mergedStops.length,
+      previousFare,
+      newTotalFare: quote.totalFare,
+      fareDelta,
+      timestamp: nowIso,
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(routeEventPayload);
+      }
+    });
+
+    broadcastUpdate('ride:route_updated');
+    res.json({
+      ok: true,
+      rideId: id,
+      dropoffAddress: cleanDropoff,
+      dropoffLat: resolvedDropoff.lat,
+      dropoffLng: resolvedDropoff.lng,
+      stops: mergedStops,
+      previousFare,
+      totalFare: quote.totalFare,
+      fareDelta,
+      distanceMiles: quote.distanceMiles,
+      durationMinutes: quote.durationMinutes,
+      driverShare: quote.driverShare,
+      companyShare: quote.companyShare,
+    });
   });
 
   // ---- DRIVER FLAGS BANNED PREVIOUS CUSTOMER AT PICKUP ADDRESS (Req 44) ----
@@ -7197,29 +8500,28 @@ async function createServer() {
     }
 
     if (ride.paymentMethod === 'card' && tipDelta > 0) {
-      const stripe = getStripeClient();
-      const stripeCfg = getStripePublicConfig();
-      const tipIntentId =
-        typeof req.body?.stripePaymentIntentId === 'string'
-          ? req.body.stripePaymentIntentId.trim()
+      const sqCfg = getSquareEnvConfig();
+      const tipSourceId =
+        typeof req.body?.squareSourceId === 'string'
+          ? req.body.squareSourceId.trim()
           : '';
-      if (stripe && stripeCfg.configured && (ride.stripePaymentIntentId || tipIntentId)) {
-        if (!tipIntentId) {
+      if (sqCfg.configured && (ride.squarePaymentId || tipSourceId)) {
+        if (!tipSourceId) {
           return res.status(400).json({
-            error: 'Please authorize the added tip payment via Stripe Connect.',
+            error: 'Please enter your card details to charge the added tip via Square.',
           });
         }
         try {
-          await verifyAndConsumeStripePaymentIntent({
-            stripe,
-            paymentIntentId: tipIntentId,
-            expectedAmountDollars: tipDelta,
+          await createSquareCardPayment({
+            sourceId: tipSourceId,
+            amountDollars: tipDelta,
             kind: 'ride_tip',
             referenceId: id,
+            note: `24/7 Rides Driver Tip (100% Driver) — Ride ${ride.receiptNumber || id}`,
           });
         } catch (err) {
           return res.status(400).json({
-            error: err instanceof Error ? err.message : 'Unable to verify Stripe tip payment.',
+            error: err instanceof Error ? err.message : 'Unable to process Square tip payment.',
           });
         }
       }
@@ -7233,18 +8535,17 @@ async function createServer() {
       'UPDATE rides SET tipAmount = ?, tipPercent = ?, totalFare = ?, driverShare = ? WHERE id = ?'
     ).run(newTipAmount, newTipPercent, newTotalFare, newDriverShare, id);
 
-    // If ride already completed, credit 100% of the added tip straight to driver's daily ledger
+    // If ride already completed, credit 100% of the added tip into dailyTips (Credit Cards + Tips - Cash formula)
     if (ride.status === 'completed' && ride.driverId && tipDelta !== 0) {
       const isVip = isVipRideRecord({ discountType: ride.discountType });
-      const creditDelta = ride.paymentMethod === 'card' ? tipDelta : 0;
-      const cashDelta = ride.paymentMethod === 'cash' && !isVip ? tipDelta : 0;
+      const paidByCard = ride.paymentMethod === 'card' || Boolean(req.body?.squareSourceId);
+      const cashDelta = !paidByCard && !isVip ? tipDelta : 0;
       db.prepare(`
         UPDATE drivers
         SET dailyTips = dailyTips + ?,
-            dailyCreditEarned = dailyCreditEarned + ?,
             dailyCashCollected = dailyCashCollected + ?
         WHERE userId = ?
-      `).run(tipDelta, creditDelta, cashDelta, ride.driverId);
+      `).run(tipDelta, cashDelta, ride.driverId);
     }
 
     broadcastUpdate('ride:tipped');
@@ -7293,20 +8594,15 @@ async function createServer() {
     }
 
     if (action === 'go_online' || action === 'return_from_break') {
-      // Enforce daily 5-point vehicle safety & cleanliness checklist before setting status to 'available'
-      const todayBusinessDate = getBusinessDateString();
-      const todayChecklist = db
-        .prepare(
-          'SELECT id, completedAt FROM driver_safety_checklists WHERE driverId = ? AND businessDate = ? AND allPassed = 1'
-        )
-        .get(id, todayBusinessDate) as { id: string; completedAt: string } | undefined;
+      // Enforce 5-point vehicle safety & cleanliness checklist strictly ONCE per Mansfield, Ohio business day
+      const recentChecklist = getDriverTodaySafetyChecklist(id, req, res);
 
-      if (!todayChecklist) {
+      if (!recentChecklist) {
         return res.status(400).json({
           error:
-            'Daily 5-Point Vehicle Safety & Cleanliness Checklist is required before switching your status to Available today.',
+            'Daily 5-Point Vehicle Safety & Cleanliness Inspection is required once each business day before switching your status to Available.',
           requiresSafetyChecklist: true,
-          businessDate: todayBusinessDate,
+          businessDate: getBusinessDateString(),
         });
       }
 
@@ -7352,24 +8648,27 @@ async function createServer() {
     res.status(400).json({ error: 'Unknown driver status action.' });
   });
 
-  // ---- DRIVER DAILY 5-POINT VEHICLE SAFETY & CLEANLINESS CHECKLIST (AUDIT LOGGED) ----
+  // ---- DRIVER DAILY 5-POINT VEHICLE SAFETY & CLEANLINESS CHECKLIST (STRICTLY 1 TIME PER BUSINESS DAY) ----
   app.get('/api/drivers/:id/safety-checklist/today', (req, res) => {
     const { id } = req.params;
     if (!requireDriverSession(req, res, id)) return;
     const businessDate = getBusinessDateString();
-    const row = db
-      .prepare(
-        'SELECT * FROM driver_safety_checklists WHERE driverId = ? AND businessDate = ? AND allPassed = 1'
-      )
-      .get(id, businessDate) as Record<string, unknown> | undefined;
+    const row = getDriverTodaySafetyChecklist(id, req, res);
 
     if (!row) {
-      return res.json({ ok: true, businessDate, completedToday: false, checklist: null });
+      return res.json({
+        ok: true,
+        businessDate,
+        completedToday: false,
+        validUntil: null,
+        checklist: null,
+      });
     }
     return res.json({
       ok: true,
       businessDate,
       completedToday: true,
+      validUntil: `${businessDate} 23:59 EST`,
       checklist: {
         id: String(row.id),
         driverId: String(row.driverId),
@@ -7407,50 +8706,49 @@ async function createServer() {
     const interiorCleanAndOdorFreeOk = body.interiorCleanAndOdorFreeOk === true;
     const goAvailable = body.goAvailable === true;
 
-    if (
-      !tiresAndBrakesOk ||
-      !lightsAndSignalsOk ||
-      !seatbeltsAndRestraintsOk ||
-      !mirrorsAndWindshieldOk ||
-      !interiorCleanAndOdorFreeOk
-    ) {
-      return res.status(400).json({
-        error:
-          'All 5 vehicle safety & cleanliness items must be verified and checked before submitting.',
-      });
-    }
-
-    const rawNotes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : '';
-    const notes = rawNotes || null;
     const businessDate = getBusinessDateString();
     const nowIso = new Date().toISOString();
 
-    const existing = db
-      .prepare('SELECT * FROM driver_safety_checklists WHERE driverId = ? AND businessDate = ?')
-      .get(id, businessDate) as Record<string, unknown> | undefined;
+    // Enforce strict once-per-business-day rule BEFORE creating any new checklist record
+    const existingToday = getDriverTodaySafetyChecklist(id, req, res);
 
     let checklist: DriverSafetyChecklistRecord;
     let alreadyCompleted = false;
 
-    if (existing && Boolean(existing.allPassed)) {
+    if (existingToday) {
       alreadyCompleted = true;
       checklist = {
-        id: String(existing.id),
-        driverId: String(existing.driverId),
-        driverName: String(existing.driverName),
-        vehicleSummary: String(existing.vehicleSummary),
-        licensePlate: String(existing.licensePlate),
-        businessDate: String(existing.businessDate),
-        tiresAndBrakesOk: Boolean(existing.tiresAndBrakesOk),
-        lightsAndSignalsOk: Boolean(existing.lightsAndSignalsOk),
-        seatbeltsAndRestraintsOk: Boolean(existing.seatbeltsAndRestraintsOk),
-        mirrorsAndWindshieldOk: Boolean(existing.mirrorsAndWindshieldOk),
-        interiorCleanAndOdorFreeOk: Boolean(existing.interiorCleanAndOdorFreeOk),
+        id: String(existingToday.id),
+        driverId: String(existingToday.driverId),
+        driverName: String(existingToday.driverName),
+        vehicleSummary: String(existingToday.vehicleSummary),
+        licensePlate: String(existingToday.licensePlate),
+        businessDate: String(existingToday.businessDate),
+        tiresAndBrakesOk: Boolean(existingToday.tiresAndBrakesOk),
+        lightsAndSignalsOk: Boolean(existingToday.lightsAndSignalsOk),
+        seatbeltsAndRestraintsOk: Boolean(existingToday.seatbeltsAndRestraintsOk),
+        mirrorsAndWindshieldOk: Boolean(existingToday.mirrorsAndWindshieldOk),
+        interiorCleanAndOdorFreeOk: Boolean(existingToday.interiorCleanAndOdorFreeOk),
         allPassed: true,
-        notes: existing.notes ? String(existing.notes) : null,
-        completedAt: String(existing.completedAt),
+        notes: existingToday.notes ? String(existingToday.notes) : null,
+        completedAt: String(existingToday.completedAt),
       };
     } else {
+      if (
+        !tiresAndBrakesOk ||
+        !lightsAndSignalsOk ||
+        !seatbeltsAndRestraintsOk ||
+        !mirrorsAndWindshieldOk ||
+        !interiorCleanAndOdorFreeOk
+      ) {
+        return res.status(400).json({
+          error:
+            'All 5 vehicle safety & cleanliness items must be verified and checked before submitting.',
+        });
+      }
+
+      const rawNotes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : '';
+      const notes = rawNotes || null;
       const checklistId = makeId('safety');
       const vehicleSummary = `${String(driver.vehicleColor || '').trim()} ${String(
         driver.vehicleYear || ''
@@ -7461,7 +8759,7 @@ async function createServer() {
       const driverName = String(driver.name || '').trim();
 
       db.prepare(`
-        INSERT INTO driver_safety_checklists (
+        INSERT OR REPLACE INTO driver_safety_checklists (
           id, driverId, driverName, vehicleSummary, licensePlate, businessDate,
           tiresAndBrakesOk, lightsAndSignalsOk, seatbeltsAndRestraintsOk,
           mirrorsAndWindshieldOk, interiorCleanAndOdorFreeOk, allPassed, notes, completedAt
@@ -7476,6 +8774,7 @@ async function createServer() {
         notes,
         nowIso
       );
+      flushDatabaseToDisk();
 
       checklist = {
         id: checklistId,
@@ -7494,6 +8793,8 @@ async function createServer() {
         completedAt: nowIso,
       };
     }
+
+    setSignedDailySafetyCookie(req, res, id, checklist.businessDate, checklist.completedAt);
 
     let statusChangedToAvailable = false;
     if (
@@ -7517,6 +8818,7 @@ async function createServer() {
     return res.json({
       ok: true,
       alreadyCompleted,
+      validUntil: `${checklist.businessDate} 23:59 EST`,
       statusChangedToAvailable,
       checklist,
     });
@@ -7524,7 +8826,7 @@ async function createServer() {
 
   // ---- ADMIN AUDIT ENDPOINT: DAILY 5-POINT VEHICLE SAFETY & CLEANLINESS CHECKLISTS ----
   app.get('/api/admin/safety-checklists', (req, res) => {
-    const adminSession = requireAdminSession(req, res);
+    const adminSession = requireFullAdminSession(req, res);
     if (!adminSession) return;
 
     const rawDate =
@@ -7599,8 +8901,9 @@ async function createServer() {
     if (!driver) return res.status(404).json({ error: 'Driver not found.' });
 
     const creditEarned = round2(Number(driver.dailyCreditEarned || 0));
+    const dailyTips = round2(Number(driver.dailyTips || 0));
     const cashCollected = round2(Number(driver.dailyCashCollected || 0));
-    const netAmount = round2(creditEarned - cashCollected);
+    const netAmount = calculateDriverDailyNet(creditEarned, dailyTips, cashCollected);
     const wantsCash = payoutMethod === 'cash_pickup' && netAmount > 0;
     const atmFee = wantsCash ? CASH_PAYOUT_ATM_FEE : 0;
     const finalNet = wantsCash ? round2(Math.max(0, netAmount - atmFee)) : netAmount;
@@ -7677,7 +8980,7 @@ async function createServer() {
     res.json({ ok: true, lat, lng, lastLocationUpdatedAt: nowIso });
   });
 
-  // ---- ADMIN ON-DEMAND DRIVER GPS LOCATE PING (Free Google Maps iOS/Android Links) ----
+  // ---- ADMIN ON-DEMAND DRIVER GPS LOCATE PING (Live Fleet — Allowed for Jack, Mandi, Gage & Alex) ----
   app.post('/api/admin/drivers/:id/request-location', (req, res) => {
     const { id } = req.params;
     const admin = requireAdminSession(req, res);
@@ -8296,23 +9599,26 @@ async function createServer() {
     });
   });
 
-  // ---- DRIVER DEFAULT MAPPING APP (Req 38) ----
+  // ---- DRIVER SETTINGS (Full Admin Only: Drivers & Limited Admins cannot modify profile/onboarding settings) ----
   app.patch('/api/drivers/:id/nav-app', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
     const { id } = req.params;
-    if (!requireDriverSession(req, res, id)) return;
     const { defaultNavApp } = req.body || {};
     if (!['google_maps', 'apple_maps', 'waze'].includes(defaultNavApp)) {
       return res.status(400).json({ error: 'Invalid navigation app.' });
     }
     db.prepare('UPDATE drivers SET defaultNavApp = ? WHERE userId = ?').run(defaultNavApp, id);
+    flushDatabaseToDisk();
     broadcastUpdate('driver:updated');
     res.json({ ok: true });
   });
 
-  // ---- DRIVER COMPLIANCE DOCUMENTS UPLOAD (Submitted for Admin Onboarding Verification; Never Self-Unlocks Expired Lock) ----
+  // ---- DRIVER COMPLIANCE DOCUMENTS (Full Admin Only: License, Insurance, Registration can ONLY be changed by a Full Admin) ----
   app.post('/api/drivers/:id/documents', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
     const { id } = req.params;
-    if (!requireDriverSession(req, res, id)) return;
     const { docType, fileName, expiryDate } = req.body || {};
     if (!['license', 'insurance', 'registration'].includes(docType) || !fileName || !expiryDate) {
       return res.status(400).json({ error: 'Document type, file name, and expiry date required.' });
@@ -8322,25 +9628,27 @@ async function createServer() {
       return res.status(400).json({ error: 'Please provide a valid expiration date (YYYY-MM-DD).' });
     }
 
-    // Only an Admin verifying the document in the Onboarding Portal can verify & update expiration dates to clear an expired lock.
-    const nextStatus = daysLeft <= 0 ? 'expired' : 'pending';
+    const nextStatus = daysLeft <= 0 ? 'expired' : 'verified';
 
     if (docType === 'license') {
-      db.prepare('UPDATE drivers SET licenseDocStatus = ?, licenseFileName = ? WHERE userId = ?').run(
+      db.prepare('UPDATE drivers SET licenseDocStatus = ?, licenseFileName = ?, licenseExpiry = ? WHERE userId = ?').run(
         nextStatus,
         String(fileName).trim(),
+        String(expiryDate).trim(),
         id
       );
     } else if (docType === 'insurance') {
-      db.prepare('UPDATE drivers SET insuranceDocStatus = ?, insuranceFileName = ? WHERE userId = ?').run(
+      db.prepare('UPDATE drivers SET insuranceDocStatus = ?, insuranceFileName = ?, insuranceExpiry = ? WHERE userId = ?').run(
         nextStatus,
         String(fileName).trim(),
+        String(expiryDate).trim(),
         id
       );
     } else {
-      db.prepare('UPDATE drivers SET registrationDocStatus = ?, registrationFileName = ? WHERE userId = ?').run(
+      db.prepare('UPDATE drivers SET registrationDocStatus = ?, registrationFileName = ?, registrationExpiry = ? WHERE userId = ?').run(
         nextStatus,
         String(fileName).trim(),
+        String(expiryDate).trim(),
         id
       );
     }
@@ -8350,7 +9658,7 @@ async function createServer() {
     res.json({
       ok: true,
       status: nextStatus,
-      message: 'Document reference submitted. An Admin must verify the document in person and update the Onboarding Portal.',
+      message: 'Driver compliance document updated by Admin.',
     });
   });
 
@@ -8797,20 +10105,25 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // End & Close Active Supervisor Chat (Jack Hardy & Mandi Bonnette ONLY)
+  // End, Close & Permanently Delete Supervisor Chat (Jack Hardy & Mandi Bonnette ONLY)
   app.post('/api/admin/chat-sessions/:threadKey/close', (req, res) => {
     const { threadKey } = req.params;
     const admin = requireSupervisorChatSession(req, res);
     if (!admin) return;
 
+    const cleanThreadKey = String(threadKey || '').trim();
+    if (!cleanThreadKey) {
+      return res.status(400).json({ error: 'Chat thread key is required.' });
+    }
+
     const nowIso = new Date().toISOString();
+    let deletedMessages = 0;
     const closeTx = db.transaction(() => {
-      db.prepare(`
-        UPDATE chat_sessions
-        SET status = 'closed',
-            updatedAt = ?
-        WHERE threadKey = ?
-      `).run(nowIso, threadKey);
+      const msgResult = db
+        .prepare('DELETE FROM chat_messages WHERE threadKey = ?')
+        .run(cleanThreadKey);
+      deletedMessages = Number(msgResult.changes || 0);
+      db.prepare('DELETE FROM chat_sessions WHERE threadKey = ?').run(cleanThreadKey);
 
       // As soon as this Supervisor becomes available, route the oldest queued chat straight to their masked line!
       promoteQueuedChatsForAvailableSupervisors(nowIso);
@@ -8818,22 +10131,31 @@ async function createServer() {
 
     closeTx();
     broadcastUpdate('chat:closed');
-    res.json({ ok: true });
+    res.json({ ok: true, deletedThreadKey: cleanThreadKey, deletedMessages });
   });
 
-  // Toggle Admin / Co-Admin ALSO Online as Driver (Req 24, 31, 41)
+  // Toggle Admin / Co-Admin ALSO Online as Driver (Full Admins Only)
   app.post('/api/admin/toggle-driver-mode', (req, res) => {
     const { enabled } = req.body || {};
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const active = Boolean(enabled);
+    let requiresSafetyChecklist = false;
     db.prepare('UPDATE users SET isAlsoDriver = ? WHERE id = ?').run(active ? 1 : 0, admin.id);
     if (active) {
-      const nextPos = getNextQueuePosition();
-      db.prepare(
-        "UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?"
-      ).run(nextPos, admin.id);
+      const recentChecklist = getDriverTodaySafetyChecklist(admin.id, req, res);
+      if (recentChecklist) {
+        const nextPos = getNextQueuePosition();
+        db.prepare(
+          "UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?"
+        ).run(nextPos, admin.id);
+      } else {
+        requiresSafetyChecklist = true;
+        db.prepare(
+          "UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ?"
+        ).run(admin.id);
+      }
     } else {
       db.prepare(
         "UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ?"
@@ -8848,19 +10170,21 @@ async function createServer() {
       targetId: admin.id,
       targetName: admin.name,
       summary: active
-        ? `${admin.name} went online as an active driver in the Mansfield dispatch queue.`
+        ? requiresSafetyChecklist
+          ? `${admin.name} enabled Driver Mode — Daily 5-Point Inspection required before going online.`
+          : `${admin.name} went online as an active driver in the Mansfield dispatch queue.`
         : `${admin.name} switched off Driver Mode (remained active in Admin Portal).`,
-      metadata: { isAlsoDriver: active },
+      metadata: { isAlsoDriver: active, requiresSafetyChecklist },
     });
     broadcastUpdate('admin:driver_mode');
-    res.json({ ok: true, isAlsoDriver: active });
+    res.json({ ok: true, isAlsoDriver: active, requiresSafetyChecklist });
   });
 
-  // Approve / Decline Flagged Guest Ride via Admin Live Chat (Mandatory Keyed-In Reason)
+  // Approve / Decline Flagged Guest Ride via Admin Live Chat (Full Admins Only)
   app.post('/api/admin/rides/:id/guest-decision', (req, res) => {
     const { id } = req.params;
     const { approve, reason } = req.body || {};
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const cleanReason = typeof reason === 'string' ? reason.trim() : '';
@@ -8958,19 +10282,41 @@ async function createServer() {
       | undefined;
     if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
 
-    const isMainAdmin = admin.role === 'admin' && admin.id !== 'admin-1';
+    const isMainAdmin = isFullAdminAccount(admin);
     const rideCreatedMs = Date.parse(String(rideRow.createdAt || ''));
     const ninetyDaysMs = 90 * 24 * 60 * 60 * 1000;
     if (Number.isFinite(rideCreatedMs) && Date.now() - rideCreatedMs > ninetyDaysMs && !isMainAdmin) {
       return res.status(403).json({
         error:
-          'Main Admin Only: Transactions older than 90 days are archived on the backend and can only be researched or refunded by the Main Admin.',
+          'Full Admin Only: Transactions older than 90 days are archived on the backend and can only be researched or refunded by a Full Admin (Jack or Mandi).',
       });
     }
 
     const refundAmt = round2(Math.max(0, Number(amount || 0)));
     if (refundAmt <= 0) {
       return res.status(400).json({ error: 'Refund amount must be greater than $0.00.' });
+    }
+    const existingRefunded = round2(Math.max(0, Number(rideRow.refundAmount || 0)));
+    const maxChargeable =
+      String(rideRow.status || '').startsWith('cancelled_') && Number(rideRow.cancelFee || 0) > 0
+        ? round2(Number(rideRow.cancelFee || 0))
+        : round2(Number(rideRow.totalFare || 0));
+    const remainingRefundable =
+      maxChargeable > 0 ? round2(Math.max(0, maxChargeable - existingRefunded)) : null;
+    if (remainingRefundable !== null && refundAmt > remainingRefundable + 0.001) {
+      return res.status(400).json({
+        error: `Refund amount ($${refundAmt.toFixed(2)}) exceeds the remaining refundable balance ($${remainingRefundable.toFixed(2)}) on this ride.`,
+      });
+    }
+    const nextTotalRefunded = round2(existingRefunded + refundAmt);
+    if (
+      isLimitedChatRefundAdmin(admin) &&
+      (refundAmt > LIMITED_ADMIN_MAX_REFUND_DOLLARS ||
+        nextTotalRefunded > LIMITED_ADMIN_MAX_REFUND_DOLLARS)
+    ) {
+      return res.status(403).json({
+        error: `Admin Only Access: Admin Only accounts can only approve refunds up to $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)} total per ride. Contact Mandi or Jack for refunds over $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)}.`,
+      });
     }
 
     const nowIso = new Date().toISOString();
@@ -8982,30 +10328,25 @@ async function createServer() {
       '247RIDES'
     );
 
-    let stripeRefundId: string | null = null;
-    const stripe = getStripeClient();
-    const rideIntentId = rideRow.stripePaymentIntentId ? String(rideRow.stripePaymentIntentId) : null;
-    if (stripe && rideIntentId) {
+    let squareRefundId: string | null = null;
+    const sqCfg = getSquareEnvConfig();
+    const rideSquarePaymentId = rideRow.squarePaymentId ? String(rideRow.squarePaymentId) : null;
+    if (sqCfg.configured && rideSquarePaymentId) {
       try {
-        const stripeRefund = await stripe.refunds.create({
-          payment_intent: rideIntentId,
-          amount: Math.round(refundAmt * 100),
-          reason: 'requested_by_customer',
-          metadata: {
-            rideId: id,
-            approvedBy: admin.name,
-            refundReceiptNumber,
-          },
+        const sqRefund = await createSquareRefund({
+          paymentId: rideSquarePaymentId,
+          amountDollars: refundAmt,
+          reason: `${cleanReason} (${refundReceiptNumber})`,
         });
-        stripeRefundId = stripeRefund.id;
+        squareRefundId = sqRefund.refundId;
       } catch (err) {
         return res.status(502).json({
-          error: `Stripe refund failed: ${err instanceof Error ? err.message : 'Unable to refund via Stripe'}`,
+          error: `Square refund failed: ${err instanceof Error ? err.message : 'Unable to refund via Square'}`,
         });
       }
     }
 
-    const note = `${cleanReason} [Receipt ${refundReceiptNumber}]${stripeRefundId ? ` [Stripe ${stripeRefundId}]` : ''} — Approved & Recorded by ${admin.name}`;
+    const note = `${cleanReason} [Receipt ${refundReceiptNumber}]${squareRefundId ? ` [Square ${squareRefundId}]` : ''} — Approved & Recorded by ${admin.name}`;
     db.prepare(`
       UPDATE rides
       SET refundAmount = ?,
@@ -9014,9 +10355,9 @@ async function createServer() {
           refundApprovedBy = ?,
           refundIssuedAt = ?,
           refundReceiptNumber = ?,
-          stripeRefundId = COALESCE(?, stripeRefundId)
+          squareRefundId = COALESCE(?, squareRefundId)
       WHERE id = ?
-    `).run(refundAmt, note, admin.name, nowIso, refundReceiptNumber, stripeRefundId, id);
+    `).run(nextTotalRefunded, note, admin.name, nowIso, refundReceiptNumber, squareRefundId, id);
 
     // Immediately credit the customer's unpaid balance (if any) and unblock account/address if cleared right away
     const riderIdStr = rideRow.riderId ? String(rideRow.riderId) : null;
@@ -9044,10 +10385,11 @@ async function createServer() {
       targetType: 'ride',
       targetId: id,
       targetName: `${String(rideRow.riderName || 'Rider')} (${id})`,
-      summary: `Approved & recorded $${refundAmt.toFixed(2)} refund to ${String(rideRow.riderName || 'customer')} [Receipt ${refundReceiptNumber}] on ride ${id} (original total $${round2(Number(rideRow.totalFare || 0)).toFixed(2)}).`,
+      summary: `Approved & recorded $${refundAmt.toFixed(2)} refund (total refunded $${nextTotalRefunded.toFixed(2)}) to ${String(rideRow.riderName || 'customer')} [Receipt ${refundReceiptNumber}] on ride ${id} (original total $${round2(Number(rideRow.totalFare || 0)).toFixed(2)}).`,
       reason: cleanReason,
       metadata: {
         refundAmount: refundAmt,
+        cumulativeRefundAmount: nextTotalRefunded,
         refundStatus: 'approved_sent',
         refundApprovedBy: admin.name,
         refundIssuedAt: nowIso,
@@ -9065,7 +10407,7 @@ async function createServer() {
           refundApprovedBy = ?,
           refundReceiptNumber = ?
       WHERE rideId = ? AND type = 'ride_payment'
-    `).run(refundAmt, admin.name, refundReceiptNumber, id);
+    `).run(nextTotalRefunded, admin.name, refundReceiptNumber, id);
 
     broadcastUpdate('ride:refunded');
     res.json({
@@ -9084,7 +10426,7 @@ async function createServer() {
     const admin = requireAdminSession(req, res);
     if (!admin) return;
 
-    const isMainAdmin = admin.role === 'admin' && admin.id !== 'admin-1';
+    const isMainAdmin = isFullAdminAccount(admin);
     const rawRange = String(req.query.range || '90d').trim().toLowerCase();
     if (rawRange !== '90d' && rawRange !== '12m') {
       return res.status(400).json({ error: "Invalid range parameter. Expected '90d' or '12m'." });
@@ -9094,7 +10436,7 @@ async function createServer() {
     if (range === '12m' && !isMainAdmin) {
       return res.status(403).json({
         error:
-          'Main Admin Only: Transactions older than 90 days are stored on the backend archive and can only be accessed by the Main Admin.',
+          'Full Admin Only: Transactions older than 90 days are stored on the backend archive and can only be accessed by a Full Admin (Jack or Mandi).',
       });
     }
 
@@ -9158,8 +10500,8 @@ async function createServer() {
           String(r.status).startsWith('cancelled_') && Number(r.cancelFee || 0) > 0
             ? round2(Number(r.cancelFee || 0))
             : round2(Number(r.totalFare || 0));
-        const paymentTxnId: string | null = r.stripePaymentIntentId
-          ? String(r.stripePaymentIntentId)
+        const paymentTxnId: string | null = r.squarePaymentId
+          ? String(r.squarePaymentId)
           : null;
         const txnNumber =
           (r.receiptNumber && String(r.receiptNumber)) || rideIdStr;
@@ -9199,7 +10541,7 @@ async function createServer() {
           upsertArchiveStmt.run(
             `txn-refund-${rideIdStr}`,
             refTxnNum,
-            r.stripeRefundId ? String(r.stripeRefundId) : null,
+            r.squareRefundId ? String(r.squareRefundId) : null,
             rideIdStr,
             rideIdStr,
             'refund',
@@ -9235,15 +10577,13 @@ async function createServer() {
         upsertArchiveStmt.run(
           `txn-settlement-${sId}`,
           txnNumber,
-          s.stripeTransferId ? String(s.stripeTransferId) : null,
+          null,
           sId,
           null,
           'driver_payout',
           occurred,
           String(s.businessDate || occurred.slice(0, 10)),
-          s.payoutMethod === 'cash_pickup' ||
-          s.payoutMethod === 'cash_paid_to_admin' ||
-          s.payoutMethod === 'stripe_connect'
+          s.payoutMethod === 'cash_pickup' || s.payoutMethod === 'cash_paid_to_admin'
             ? String(s.payoutMethod)
             : 'direct_settlement',
           round2(Math.abs(Number(s.netAmount || 0))),
@@ -9294,8 +10634,8 @@ async function createServer() {
           : round2(Number(r.totalFare || 0));
       const refundedAmt = round2(Number(r.refundAmount || 0));
       const remainingRefundable = round2(Math.max(0, chargeAmount - refundedAmt));
-      const paymentTxnId: string | null = r.stripePaymentIntentId
-        ? String(r.stripePaymentIntentId)
+      const paymentTxnId: string | null = r.squarePaymentId
+        ? String(r.squarePaymentId)
         : null;
       const txnNumber: string = r.receiptNumber
         ? String(r.receiptNumber)
@@ -9343,7 +10683,7 @@ async function createServer() {
           byId.set(`txn-refund-${rideIdStr}`, {
             id: `txn-refund-${rideIdStr}`,
             transactionNumber: refTxnNum,
-            paymentTxnId: r.stripeRefundId ? String(r.stripeRefundId) : null,
+            paymentTxnId: r.squareRefundId ? String(r.squareRefundId) : null,
             referenceId: rideIdStr,
             rideId: rideIdStr,
             type: 'refund',
@@ -9393,16 +10733,14 @@ async function createServer() {
       byId.set(`txn-settlement-${sId}`, {
         id: `txn-settlement-${sId}`,
         transactionNumber: txnNumber,
-        paymentTxnId: s.stripeTransferId ? String(s.stripeTransferId) : null,
+        paymentTxnId: null,
         referenceId: sId,
         rideId: null,
         type: 'driver_payout',
         occurredAt: occurred,
         businessDate: String(s.businessDate || occurred.slice(0, 10)),
         paymentMethod:
-          s.payoutMethod === 'cash_pickup' ||
-          s.payoutMethod === 'cash_paid_to_admin' ||
-          s.payoutMethod === 'stripe_connect'
+          s.payoutMethod === 'cash_pickup' || s.payoutMethod === 'cash_paid_to_admin'
             ? String(s.payoutMethod)
             : 'direct_settlement',
         amount: round2(Math.abs(Number(s.netAmount || 0))),
@@ -9538,11 +10876,11 @@ async function createServer() {
     });
   });
 
-  // Admin-Only Fare Adjustment (Req 41 — Drivers cannot adjust pricing)
+  // Full Admin Only Fare Adjustment
   app.post('/api/admin/rides/:id/adjust-fare', (req, res) => {
     const { id } = req.params;
     const { newTotalFare, note } = req.body || {};
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
@@ -9599,7 +10937,7 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // Manual Driver Queue Override (Latest requirement!)
+  // Manual Driver Queue Override (Authorized Admins — Jack, Mandi, Gage & Alex)
   app.post('/api/admin/queue/override', (req, res) => {
     const { driverId, action, rideId } = req.body || {};
     const admin = requireAdminSession(req, res);
@@ -9744,17 +11082,49 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // Mark Settlement Paid & Unlock Driver (Req 1, 41, 44, Latest)
+  // Mark Settlement Paid & Unlock Driver (Full Admins Only — Requires Explicit Admin Approval)
   app.post('/api/admin/settlements/:id/mark-paid', (req, res) => {
     const { id } = req.params;
-    const admin = requireAdminSession(req, res);
+    const { adminApproved, approvalNote } = req.body || {};
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
+
+    if (adminApproved !== true) {
+      return res.status(400).json({
+        error:
+          'Admin approval is required: please confirm that the full credit payout has been transferred or full cash owed has been collected before marking this driver paid.',
+      });
+    }
 
     const settlement = db.prepare('SELECT * FROM settlements WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
     if (!settlement) return res.status(404).json({ error: 'Settlement not found.' });
+    if (String(settlement.status || '') === 'paid') {
+      return res.status(400).json({
+        error: 'This settlement has already been approved and marked paid out fully.',
+      });
+    }
 
+    const settleNet = round2(Number(settlement.netAmount || 0));
+    const isCashOwedSettlement =
+      settleNet < 0 || String(settlement.payoutMethod || '') === 'cash_paid_to_admin';
+    if (isCashOwedSettlement) {
+      if (!canApproveCashOwedCheckout(admin)) {
+        return res.status(403).json({
+          error:
+            'Restricted Access: Only Jack Hardy or Mandi Bonnette may approve and check out Cash Owed balances.',
+        });
+      }
+    } else if (!canApproveDriverPayoutCheckout(admin)) {
+      return res.status(403).json({
+        error:
+          'Restricted to Jack Hardy: Only Jack Hardy may approve and mark paid for driver payouts. Mandi Bonnette may only check out Cash Owed balances.',
+      });
+    }
+
+    const cleanNote =
+      typeof approvalNote === 'string' ? approvalNote.trim().slice(0, 180) : '';
     const now = new Date().toISOString();
     db.prepare(
       "UPDATE settlements SET status = 'paid', markedPaidByAdminId = ?, markedPaidAt = ? WHERE id = ?"
@@ -9781,27 +11151,39 @@ async function createServer() {
     logAdminActivity({
       admin,
       category: 'refund_billing',
-      action: 'Settlement Marked Paid',
+      action: 'Driver Checkout Approved & Marked Paid',
       targetType: 'settlement',
       targetId: id,
       targetName: String(settlement.driverName || settlement.driverId),
-      summary: `Marked settlement ${id} paid for ${String(settlement.driverName || settlement.driverId)} (net $${round2(Number(settlement.netAmount || 0)).toFixed(2)}, method ${String(settlement.payoutMethod || '')}).`,
+      summary: `Admin ${admin.name} approved Driver Checkout for ${String(settlement.driverName || settlement.driverId)} (settlement ${id}, net $${round2(Number(settlement.netAmount || 0)).toFixed(2)}, method ${String(settlement.payoutMethod || '')})${cleanNote ? ` — Note: ${cleanNote}` : ''}.`,
       metadata: {
+        adminApproved: true,
+        approvedByAdminId: admin.id,
+        approvedByAdminName: admin.name,
+        approvalNote: cleanNote || null,
         netAmount: round2(Number(settlement.netAmount || 0)),
         payoutMethod: String(settlement.payoutMethod || ''),
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('settlement:paid');
     res.json({ ok: true });
   });
 
-  // Direct Driver Reconciliation Mark Paid & Unlock
+  // Direct Driver Checkout Mark Paid & Unlock (Formula: Credit Cards + Tips - Cash — Requires Explicit Admin Approval)
   app.post('/api/admin/drivers/:id/reconcile', async (req, res) => {
     const { id } = req.params;
-    const { payoutMethod } = req.body || {};
-    const admin = requireAdminSession(req, res);
+    const { payoutMethod, adminApproved, approvalNote } = req.body || {};
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
+
+    if (adminApproved !== true) {
+      return res.status(400).json({
+        error:
+          'Admin approval is required: please confirm that the full credit payout has been transferred or full cash owed has been collected within the daily total calculations before marking this driver paid.',
+      });
+    }
 
     const driver = db.prepare('SELECT * FROM drivers WHERE userId = ?').get(id) as
       | Record<string, unknown>
@@ -9810,63 +11192,57 @@ async function createServer() {
 
     const now = new Date().toISOString();
     const credit = round2(Number(driver.dailyCreditEarned || 0));
+    const dailyTips = round2(Number(driver.dailyTips || 0));
     const cash = round2(Number(driver.dailyCashCollected || 0));
-    const net = round2(credit - cash);
+    // Authoritative Driver Payout Formula: Credit Cards + Tips - Cash
+    // Negative = Cash owed to Admins; Positive = Owed to Driver for Admin Payout
+    const net = calculateDriverDailyNet(credit, dailyTips, cash);
+    const isLocked = String(driver.status || '') === 'locked_cash_owed';
+
+    if (net === 0 && !isLocked) {
+      return res.status(400).json({
+        error: 'This driver already has a $0.00 settled balance.',
+      });
+    }
+
+    const isCashOwedCheckout = net < 0 || (net === 0 && isLocked);
+    if (isCashOwedCheckout) {
+      if (!canApproveCashOwedCheckout(admin)) {
+        return res.status(403).json({
+          error:
+            'Restricted Access: Only Jack Hardy or Mandi Bonnette may approve and check out Cash Owed balances.',
+        });
+      }
+    } else if (!canApproveDriverPayoutCheckout(admin)) {
+      return res.status(403).json({
+        error:
+          'Restricted to Jack Hardy: Only Jack Hardy may approve and mark paid for driver payouts. Mandi Bonnette may only check out Cash Owed balances.',
+      });
+    }
+
     const wantsCash = payoutMethod === 'cash_pickup' && net > 0;
-    const wantsStripeConnect = payoutMethod === 'stripe_connect' && net > 0;
     const atmFee = wantsCash ? CASH_PAYOUT_ATM_FEE : 0;
     const finalNet = wantsCash ? round2(Math.max(0, net - atmFee)) : net;
+    const cleanNote =
+      typeof approvalNote === 'string' ? approvalNote.trim().slice(0, 180) : '';
 
     const resolvedMethod: SettlementRecord['payoutMethod'] =
-      net < 0
+      net < 0 || (net === 0 && isLocked)
         ? 'cash_paid_to_admin'
         : wantsCash
           ? 'cash_pickup'
-          : wantsStripeConnect
-            ? 'stripe_connect'
-            : 'direct_settlement';
+          : 'direct_settlement';
 
     const settlementId = makeId('settle');
-    let stripeTransferId: string | null = null;
-    if (wantsStripeConnect) {
-      const stripe = getStripeClient();
-      if (!stripe) {
-        return res.status(400).json({ error: 'Stripe Connect is not configured yet.' });
-      }
-      const connectedId = driver.stripeAccountId ? String(driver.stripeAccountId) : '';
-      if (!connectedId || !Boolean(driver.stripePayoutsEnabled)) {
-        return res.status(400).json({
-          error: `${String(driver.name)} must complete Stripe Connect onboarding before receiving Stripe Connect payouts.`,
-        });
-      }
-      try {
-        const transfer = await stripe.transfers.create({
-          amount: Math.round(finalNet * 100),
-          currency: 'usd',
-          destination: connectedId,
-          description: `24/7 Rides Driver Payout (${String(driver.name)} · ${getBusinessDateString()})`,
-          metadata: {
-            driverId: id,
-            settlementId,
-            businessDate: getBusinessDateString(),
-          },
-        });
-        stripeTransferId = transfer.id;
-      } catch (err) {
-        return res.status(502).json({
-          error: `Stripe Connect transfer failed: ${err instanceof Error ? err.message : 'Unable to send transfer.'}`,
-        });
-      }
-    }
-
-    const payoutDestinationLabel: string | null =
+    const baseLabel =
       resolvedMethod === 'cash_pickup'
-        ? 'Admin Cash Pickup (-$5 ATM)'
+        ? 'Admin Approved Cash Payout (-$5 ATM)'
         : resolvedMethod === 'cash_paid_to_admin'
-          ? 'Cash Paid to Admin'
-          : resolvedMethod === 'stripe_connect'
-            ? `Stripe Connect Transfer${stripeTransferId ? ` (${stripeTransferId})` : ''}`
-            : 'Direct Admin Settlement';
+          ? 'Admin Approved Full Cash Collected'
+          : 'Admin Approved Credit / Transfer Paid in Full';
+    const payoutDestinationLabel: string = cleanNote
+      ? `${baseLabel} · ${cleanNote}`
+      : baseLabel;
 
     const reconcileReceiptNumber = nextUniqueReceiptNumber(
       id,
@@ -9877,21 +11253,20 @@ async function createServer() {
       INSERT INTO settlements (
         id, receiptNumber, driverId, driverName, businessDate, type, creditEarned, cashCollected,
         netAmount, payoutMethod, atmFee, status,
-        payoutDestinationLabel, stripeTransferId, selfCheckout, markedPaidByAdminId, markedPaidAt, createdAt
-      ) VALUES (?, ?, ?, ?, ?, 'end_of_day', ?, ?, ?, ?, ?, 'paid', ?, ?, 0, ?, ?, ?)
+        payoutDestinationLabel, selfCheckout, markedPaidByAdminId, markedPaidAt, createdAt
+      ) VALUES (?, ?, ?, ?, ?, 'end_of_day', ?, ?, ?, ?, ?, 'paid', ?, 0, ?, ?, ?)
     `).run(
       settlementId,
       reconcileReceiptNumber,
       id,
       String(driver.name),
       getBusinessDateString(),
-      credit,
+      round2(credit + dailyTips),
       cash,
       finalNet,
       resolvedMethod,
       atmFee,
       payoutDestinationLabel,
-      stripeTransferId,
       admin.id,
       now,
       now
@@ -9902,7 +11277,7 @@ async function createServer() {
       "UPDATE settlements SET status = 'paid', markedPaidByAdminId = ?, markedPaidAt = ? WHERE driverId = ? AND status = 'pending'"
     ).run(admin.id, now, id);
 
-    const nextStatus = driver.status === 'locked_cash_owed' ? 'available' : String(driver.status);
+    const nextStatus = isLocked ? 'available' : String(driver.status);
     const nextPos = nextStatus === 'available' ? getNextQueuePosition() : Number(driver.queuePosition);
     db.prepare(`
       UPDATE drivers
@@ -9916,13 +11291,18 @@ async function createServer() {
     logAdminActivity({
       admin,
       category: 'refund_billing',
-      action: 'Driver Reconciliation Completed',
+      action: 'Driver Checkout Approved & Paid Out Fully',
       targetType: 'driver',
       targetId: id,
       targetName: String(driver.name),
-      summary: `Reconciled daily earnings for ${String(driver.name)}: credit $${credit.toFixed(2)} vs cash $${cash.toFixed(2)} (net $${finalNet.toFixed(2)}) via ${payoutDestinationLabel}.`,
+      summary: `Admin ${admin.name} approved Driver Checkout for ${String(driver.name)}: Credit Cards $${credit.toFixed(2)} + Tips $${dailyTips.toFixed(2)} - Cash $${cash.toFixed(2)} = Net $${finalNet.toFixed(2)} (${payoutDestinationLabel}).`,
       metadata: {
+        adminApproved: true,
+        approvedByAdminId: admin.id,
+        approvedByAdminName: admin.name,
+        approvalNote: cleanNote || null,
         creditEarned: credit,
+        dailyTips,
         cashCollected: cash,
         netAmount: finalNet,
         atmFee,
@@ -9931,8 +11311,9 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('driver:reconciled');
-    res.json({ ok: true });
+    res.json({ ok: true, receiptNumber: reconcileReceiptNumber, netAmount: finalNet });
   });
 
   // Main Supervisor Only (Jack Hardy): Driver Employment Status & Non-Cash App Access Control
@@ -10182,7 +11563,7 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // Admins: Unblock Rider via "Settled Account" or "Override with Reason" (clears account & blocked pickup addresses)
+  // Authorized Admins: Unblock Rider via "Settled Account" or "Override with Reason"
   app.post('/api/admin/riders/:id/unblock', (req, res) => {
     const { id } = req.params;
     const admin = requireAdminSession(req, res);
@@ -10246,7 +11627,7 @@ async function createServer() {
     res.json({ ok: true, resolutionType });
   });
 
-  // Admin-Only: VIP Check Mark Box Toggle (Applies Senior Citizen & Veterans Pricing no matter what + routes to VIP queue)
+  // Authorized Admins: VIP Check Mark Box Toggle
   app.post('/api/admin/riders/:id/discounts', (req, res) => {
     const { id } = req.params;
     const { isVip, seniorDiscount, militaryDiscount } = req.body || {};
@@ -10276,11 +11657,12 @@ async function createServer() {
       metadata: { isVip: nextVip },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('rider:discounts');
     res.json({ ok: true, isVip: nextVip });
   });
 
-  // Admin-Only Privileged Rider Profile Editor (Name, Phone, Email, Home/Billing Address & VIP Check Mark — no payment credentials stored)
+  // Authorized Admins: Privileged Rider Profile Editor (Card details locked & untouched)
   app.patch('/api/admin/riders/:id/profile', (req, res) => {
     const { id } = req.params;
     const admin = requireAdminSession(req, res);
@@ -10300,6 +11682,19 @@ async function createServer() {
       typeof body.phone === 'string' && body.phone.trim()
         ? body.phone.trim().slice(0, 40)
         : String(existing.phone || '');
+    const nextPhoneDigits = normalizePhoneDigits(nextPhone);
+    if (nextPhoneDigits.length < 7) {
+      return res.status(400).json({ error: 'Please enter a valid telephone number (with or without dashes).' });
+    }
+    const otherRiders = db
+      .prepare("SELECT id, name, phone FROM users WHERE role = 'rider' AND id != ?")
+      .all(id) as Array<{ id: string; name: string; phone: string }>;
+    const dupRider = otherRiders.find((r) => normalizePhoneDigits(r.phone) === nextPhoneDigits);
+    if (dupRider) {
+      return res.status(409).json({
+        error: `Another rider (${dupRider.name}) already uses telephone number ${nextPhone}.`,
+      });
+    }
     const nextEmail =
       typeof body.email === 'string' && body.email.trim()
         ? body.email.trim().toLowerCase().slice(0, 160)
@@ -10312,24 +11707,31 @@ async function createServer() {
       typeof body.billingAddress === 'string'
         ? body.billingAddress.trim().slice(0, 240)
         : String(existing.billingAddress || existing.homeAddress || '');
+    const nextReferredBy =
+      typeof body.referredByName === 'string'
+        ? body.referredByName.trim().slice(0, 120) || null
+        : (existing.referredByName as string | null) ?? null;
 
     const nextVip =
       typeof body.isVip === 'boolean'
         ? body.isVip
         : Boolean(existing.isVip || existing.seniorDiscount || existing.militaryDiscount);
 
+    // Strictly do NOT modify payment method or credit card columns
     db.prepare(`
       UPDATE users
       SET name = ?, phone = ?, email = ?, homeAddress = ?, billingAddress = ?,
-          isVip = ?, seniorDiscount = 0, militaryDiscount = 0,
-          cardLast4 = NULL, cardBrand = NULL, cardAuthorized = 0
-      WHERE id = ?
+          referredByName = ?, referredByEmployee = ?,
+          isVip = ?, seniorDiscount = 0, militaryDiscount = 0
+      WHERE id = ? AND role = 'rider'
     `).run(
       nextName,
       nextPhone,
       nextEmail,
       nextHome,
       nextBilling,
+      nextReferredBy,
+      nextReferredBy,
       nextVip ? 1 : 0,
       id
     );
@@ -10337,30 +11739,146 @@ async function createServer() {
     logAdminActivity({
       admin,
       category: 'blocks_discounts',
-      action: 'Admin Updated Rider Backend Profile',
+      action: 'Admin Updated Rider Profile',
       targetType: 'rider',
       targetId: id,
       targetName: nextName,
-      summary: `Updated rider profile for ${nextName} (VIP: ${nextVip ? 'YES' : 'NO'}).`,
+      summary: `Updated rider profile for ${nextName} (VIP: ${nextVip ? 'YES' : 'NO'}; payment details untouched).`,
       metadata: {
         isVip: nextVip,
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('user:updated');
     res.json({
       ok: true,
       isVip: nextVip,
-      cardLast4: null,
-      cardBrand: null,
-      cardEncrypted: false,
     });
   });
 
-  // Admin-Only (Either Admin): Reset Rider Forgotten Password AFTER verifying last 4 digits of last accepted payment, then send reset password to Rider in Supervisor Chat
+  // Full Admin Only: Permanently Delete a Rider Account (only when an Admin explicitly opens and deletes the account)
+  app.delete('/api/admin/riders/:id', (req, res) => {
+    const { id } = req.params;
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const existing = db
+      .prepare("SELECT id, name, email, phone, role FROM users WHERE id = ? AND role = 'rider'")
+      .get(id) as
+      | { id: string; name: string; email?: string | null; phone?: string | null; role: string }
+      | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Rider account not found (or cannot delete non-rider account).' });
+    }
+
+    const normName = String(existing.name || '')
+      .trim()
+      .toLowerCase();
+    if (
+      existing.id === 'admin-2' ||
+      existing.id === 'admin-1' ||
+      normName === 'jack hardy' ||
+      normName === 'mandi bonnette'
+    ) {
+      return res.status(403).json({
+        error: 'Protected supervisor accounts (Jack Hardy & Mandi Bonnette) cannot be deleted.',
+      });
+    }
+
+    const deleteTx = db.transaction(() => {
+      db.prepare('DELETE FROM password_reset_requests WHERE driverId = ?').run(existing.id);
+      db.prepare('DELETE FROM blocked_addresses WHERE riderId = ?').run(existing.id);
+      db.prepare('DELETE FROM chat_messages WHERE threadKey = ? OR threadKey = ? OR senderId = ?').run(
+        existing.id,
+        `pwreset-${existing.id}`,
+        existing.id
+      );
+      db.prepare('DELETE FROM chat_sessions WHERE customerId = ? OR threadKey = ? OR threadKey = ?').run(
+        existing.id,
+        existing.id,
+        `pwreset-${existing.id}`
+      );
+      db.prepare('DELETE FROM persistent_sessions WHERE userId = ?').run(existing.id);
+
+      // Anonymize all historical financial records with an opaque non-identifying archive token
+      // so ZERO personal information (name, phone, email, address, card digits, photo) remains on the server
+      // while 100% of accounting/financial totals remain intact.
+      const anonToken = crypto.createHash('sha256').update(`${existing.id}:${Date.now()}`).digest('hex').slice(0, 12);
+      const archivedRiderId = `deleted-${anonToken}`;
+
+      db.prepare(
+        "DELETE FROM rides WHERE riderId = ? AND status IN ('requested', 'pending_admin_approval')"
+      ).run(existing.id);
+      db.prepare(`
+        UPDATE rides
+        SET riderId = ?,
+            riderName = 'Deleted Rider',
+            riderPhone = 'Removed',
+            pickupAddress = 'Address Removed (Deleted Account)',
+            dropoffAddress = 'Address Removed (Deleted Account)',
+            stopsJson = '[]',
+            cardLast4 = NULL,
+            cardBrand = NULL
+        WHERE riderId = ?
+      `).run(archivedRiderId, existing.id);
+
+      db.prepare(`
+        UPDATE cancellation_logs
+        SET riderId = ?,
+            riderName = 'Deleted Rider',
+            pickupAddress = 'Address Removed (Deleted Account)'
+        WHERE riderId = ?
+      `).run(archivedRiderId, existing.id);
+
+      db.prepare(`
+        UPDATE archived_transactions
+        SET riderId = ?,
+            riderName = 'Deleted Rider',
+            routeSummary = 'Route Removed (Deleted Account)',
+            notes = NULL
+        WHERE riderId = ?
+      `).run(archivedRiderId, existing.id);
+
+      db.prepare(`
+        UPDATE admin_activity_logs
+        SET targetId = ?,
+            targetName = 'Deleted Rider',
+            summary = 'Archived audit entry (rider personal information permanently removed)',
+            metadataJson = '{}'
+        WHERE targetType = 'rider' AND targetId = ?
+      `).run(archivedRiderId, existing.id);
+
+      db.prepare("DELETE FROM users WHERE id = ? AND role = 'rider'").run(existing.id);
+    });
+
+    deleteTx();
+    revokeRiderSessionsForUser(existing.id);
+
+    logAdminActivity({
+      admin,
+      category: 'security_auth',
+      action: 'Deleted Rider Account (PII Scrubbed)',
+      targetType: 'rider',
+      targetId: 'deleted-rider',
+      targetName: 'Deleted Rider',
+      summary: `${admin.name} permanently deleted a rider account and scrubbed all personal information (financial audit totals preserved).`,
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('rider:deleted');
+    return res.json({
+      ok: true,
+      deletedRiderId: existing.id,
+      deletedRiderName: existing.name,
+    });
+  });
+
+  // Full Admin Only: Reset Rider Forgotten Password AFTER verifying last 4 digits of last accepted payment
   app.post('/api/admin/riders/:id/reset-password', (req, res) => {
     const { id } = req.params;
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const riderRow = db
@@ -10567,6 +12085,7 @@ async function createServer() {
       metadata: { passwordUpdated },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('user:updated');
     res.json({
       ok: true,
@@ -10577,10 +12096,10 @@ async function createServer() {
     });
   });
 
-  // Admin-Only: Update Driver Onboarding 2-Checkmark Queue Permissions (Driver = Regular Rides, VIP Rides = Any & All)
+  // Full Admin Only: Update Driver Onboarding 2-Checkmark Queue Permissions
   app.post('/api/admin/drivers/:id/queue-permissions', (req, res) => {
     const { id } = req.params;
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const driver = db.prepare('SELECT userId, name, regularRidesApproved, vipRidesApproved, vipOnly FROM drivers WHERE userId = ?').get(id) as
@@ -10804,13 +12323,32 @@ async function createServer() {
 
     const id = makeId(cleanClassification === 'admin_only' ? 'admin' : 'driver');
     const now = new Date().toISOString();
-    const userRole: UserRole = isAdminAccount ? 'co_admin' : 'driver';
-    const adminTitle =
-      cleanClassification === 'admin_only'
-        ? 'Operations Admin'
-        : cleanClassification === 'driver_and_admin'
-          ? 'Driver & Admin'
-          : null;
+    const isMandiAccount = isAdminAccount && isMandiAdmin({ name: cleanName, role: 'co_admin' });
+    const isLimitedAccount =
+      isAdminAccount &&
+      !isMandiAccount &&
+      isLimitedChatRefundAdmin({
+        name: cleanName,
+        role: 'co_admin',
+        isAlsoDriver: cleanClassification === 'driver_and_admin',
+        staffClassification: cleanClassification,
+      });
+    const userRole: UserRole = isMandiAccount
+      ? 'admin'
+      : isAdminAccount
+        ? 'co_admin'
+        : 'driver';
+    const adminTitle = isMandiAccount
+      ? cleanClassification === 'driver_and_admin'
+        ? 'Full Admin & Driver'
+        : 'Full Admin'
+      : isLimitedAccount
+        ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+        : cleanClassification === 'admin_only'
+          ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+          : cleanClassification === 'driver_and_admin'
+            ? 'Driver & Admin'
+            : null;
     const isAlsoDriver = cleanClassification === 'driver_and_admin' ? 1 : 0;
 
     // ALL onboarded drivers & admins create their own private password on FIRST LOGIN (passwordHash = NULL).
@@ -10858,6 +12396,7 @@ async function createServer() {
         },
       });
 
+      flushDatabaseToDisk();
       broadcastUpdate('driver:onboarded');
       return res.json({
         ok: true,
@@ -10965,6 +12504,7 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('driver:onboarded');
     res.json({
       ok: true,
@@ -11058,14 +12598,31 @@ async function createServer() {
     const needsDriverRecord = cleanClassification !== 'admin_only';
     const isAdminAccount =
       cleanClassification === 'admin_only' || cleanClassification === 'driver_and_admin';
-    const nextUserRole: UserRole = isJack ? 'admin' : isAdminAccount ? 'co_admin' : 'driver';
+    const isMandiAccount = isAdminAccount && isMandiAdmin({ id, name: cleanName, role: 'co_admin' });
+    const isLimitedAccount =
+      isAdminAccount &&
+      !isJack &&
+      !isMandiAccount &&
+      isLimitedChatRefundAdmin({
+        id,
+        name: cleanName,
+        role: 'co_admin',
+        isAlsoDriver: cleanClassification === 'driver_and_admin',
+        staffClassification: cleanClassification,
+      });
+    const nextUserRole: UserRole =
+      isJack || isMandiAccount ? 'admin' : isAdminAccount ? 'co_admin' : 'driver';
     const nextAdminTitle = isJack
       ? String(existingUser.adminTitle || 'Supervisor')
-      : cleanClassification === 'admin_only'
-        ? 'Operations Admin'
-        : cleanClassification === 'driver_and_admin'
-          ? 'Driver & Admin'
-          : null;
+      : isMandiAccount
+        ? cleanClassification === 'driver_and_admin'
+          ? 'Full Admin & Driver'
+          : 'Full Admin'
+        : isLimitedAccount || cleanClassification === 'admin_only'
+          ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+          : cleanClassification === 'driver_and_admin'
+            ? 'Driver & Admin'
+            : null;
     const nextIsAlsoDriver = cleanClassification === 'driver_and_admin' ? 1 : 0;
     const nowIso = new Date().toISOString();
 
@@ -11333,6 +12890,7 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('driver:updated');
     res.json({
       ok: true,
@@ -11341,6 +12899,390 @@ async function createServer() {
       phone: cleanPhone,
       classification: cleanClassification,
       isActive: nextActive,
+    });
+  });
+
+  // Full Admin Only: Explicitly Delete a Single Staff Member (Driver or Admin) ONLY when pulled up and removed by a Full Admin
+  app.delete('/api/admin/staff/:id', (req, res) => {
+    const { id } = req.params;
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const actorIsJack =
+      admin.id === 'admin-2' ||
+      String(admin.name || '')
+        .trim()
+        .toLowerCase() === 'jack hardy';
+
+    if (id === 'admin-2') {
+      return res.status(403).json({
+        error: "Jack Hardy's Main Admin account is permanently protected and cannot be deleted manually.",
+      });
+    }
+
+    const existingUser = db
+      .prepare(
+        "SELECT id, name, phone, email, role FROM users WHERE id = ? AND role IN ('driver', 'admin', 'co_admin')"
+      )
+      .get(id) as
+      | { id: string; name: string; phone?: string | null; email?: string | null; role: string }
+      | undefined;
+
+    if (!existingUser) {
+      return res.status(404).json({ error: 'Staff account not found.' });
+    }
+
+    const normTargetName = String(existingUser.name || '')
+      .trim()
+      .toLowerCase();
+
+    // Jack Hardy can NEVER be deleted manually by anyone
+    if (normTargetName === 'jack hardy' || existingUser.id === 'admin-2') {
+      return res.status(403).json({
+        error: "Jack Hardy's Main Admin account is permanently protected and cannot be deleted manually.",
+      });
+    }
+
+    // Mandi Bonnette can ONLY be deleted by Jack Hardy
+    const targetIsMandi =
+      existingUser.id === 'admin-1' ||
+      isMandiAdmin({ name: existingUser.name, role: existingUser.role });
+    if (targetIsMandi && !actorIsJack) {
+      return res.status(403).json({
+        error: "Mandi Bonnette's account can only be deleted by Main Admin Jack Hardy.",
+      });
+    }
+
+    if (id === admin.id) {
+      return res.status(403).json({
+        error: 'You cannot delete the Admin account you are currently logged into.',
+      });
+    }
+
+    const deleteStaffTx = db.transaction(() => {
+      db.prepare('DELETE FROM driver_doc_reminders WHERE driverId = ?').run(id);
+      db.prepare('DELETE FROM driver_status_logs WHERE driverId = ?').run(id);
+      db.prepare('DELETE FROM driver_safety_checklists WHERE driverId = ?').run(id);
+      db.prepare('DELETE FROM password_reset_requests WHERE driverId = ?').run(id);
+      db.prepare('DELETE FROM persistent_sessions WHERE userId = ?').run(id);
+      db.prepare('UPDATE rides SET driverId = NULL WHERE driverId = ?').run(id);
+      db.prepare('DELETE FROM drivers WHERE userId = ?').run(id);
+      db.prepare("DELETE FROM users WHERE id = ? AND role IN ('driver', 'admin', 'co_admin')").run(id);
+    });
+    deleteStaffTx();
+    revokeAdminSessionsForUser(id);
+    revokeSessionsForUser(id);
+    normalizeQueueOrdering();
+
+    logAdminActivity({
+      admin,
+      category: 'onboarding_docs',
+      action: 'Deleted Staff Account (Admin Explicit Removal)',
+      targetType: existingUser.role === 'driver' ? 'driver' : 'admin',
+      targetId: existingUser.id,
+      targetName: existingUser.name,
+      summary: `${admin.name} explicitly deleted ${existingUser.role === 'driver' ? 'driver' : 'admin'} account ${existingUser.name} (${existingUser.phone || existingUser.id}).`,
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('driver:updated');
+    return res.json({
+      ok: true,
+      deletedId: existingUser.id,
+      deletedName: existingUser.name,
+    });
+  });
+
+  // Full Admin Only: Restore Missing Onboarded Staff from Cloud Firestore Backup (after container restart or app republish)
+  // NEVER overwrites or deletes any existing account already present in the database.
+  app.post('/api/admin/staff/sync-from-cloud', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const rawRecords = Array.isArray(req.body?.records) ? req.body.records : [];
+    if (rawRecords.length === 0) {
+      return res.json({ ok: true, restoredCount: 0, restoredIds: [] });
+    }
+
+    const restoredIds: string[] = [];
+    const now = new Date().toISOString();
+
+    for (const raw of rawRecords.slice(0, 250)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const staffId = typeof rec.staffId === 'string' ? rec.staffId.trim() : '';
+      const cleanName = typeof rec.name === 'string' ? rec.name.trim() : '';
+      const cleanPhone = typeof rec.phone === 'string' ? rec.phone.trim() : '';
+      const normPhone = normalizePhoneDigits(cleanPhone);
+
+      if (!staffId || !/^[a-zA-Z0-9_\-]+$/.test(staffId) || staffId === 'admin-2') continue;
+      if (!cleanName || normPhone.length < 7) continue;
+
+      // Never overwrite an existing record by ID or phone
+      const existingById = db.prepare('SELECT id FROM users WHERE id = ?').get(staffId) as
+        | { id: string }
+        | undefined;
+      if (existingById) continue;
+
+      const existingStaff = db
+        .prepare("SELECT id, phone FROM users WHERE role IN ('driver', 'admin', 'co_admin')")
+        .all() as Array<{ id: string; phone: string }>;
+      if (existingStaff.some((s) => normalizePhoneDigits(s.phone) === normPhone)) continue;
+
+      const cleanClassification: 'driver_only' | 'admin_only' | 'driver_and_admin' =
+        rec.classification === 'admin_only' || rec.classification === 'driver_and_admin'
+          ? rec.classification
+          : 'driver_only';
+      const needsDriverRecord = cleanClassification !== 'admin_only';
+      const isAdminAccount =
+        cleanClassification === 'admin_only' || cleanClassification === 'driver_and_admin';
+      const isMandiAccount = isAdminAccount && isMandiAdmin({ name: cleanName, role: 'co_admin' });
+      const isLimitedAccount =
+        isAdminAccount &&
+        !isMandiAccount &&
+        isLimitedChatRefundAdmin({
+          name: cleanName,
+          role: 'co_admin',
+          isAlsoDriver: cleanClassification === 'driver_and_admin',
+          staffClassification: cleanClassification,
+        });
+
+      const userRole: UserRole = isMandiAccount
+        ? 'admin'
+        : isAdminAccount
+          ? 'co_admin'
+          : 'driver';
+      const adminTitle =
+        typeof rec.adminTitle === 'string' && rec.adminTitle.trim()
+          ? rec.adminTitle.trim().slice(0, 80)
+          : isMandiAccount
+            ? cleanClassification === 'driver_and_admin'
+              ? 'Full Admin & Driver'
+              : 'Full Admin'
+            : isLimitedAccount || cleanClassification === 'admin_only'
+              ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+              : cleanClassification === 'driver_and_admin'
+                ? 'Driver & Admin'
+                : null;
+      const cleanEmail =
+        typeof rec.email === 'string' && rec.email.trim()
+          ? rec.email.trim().toLowerCase()
+          : `${normPhone}@247ridesmansfield.com`;
+      const isAlsoDriver = cleanClassification === 'driver_and_admin' ? 1 : 0;
+      const isBanned = rec.isBanned === true ? 1 : 0;
+
+      db.prepare(`
+        INSERT INTO users (
+          id, name, phone, email, role, adminTitle, isAlsoDriver, homeAddress,
+          cardLast4, cardBrand, seniorDiscount, militaryDiscount, preferredDriverId,
+          isBlocked, unpaidBalance, isBanned, referredByName, referredByEmployee,
+          passwordHash, mustChangePassword, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, NULL, 0, 0, NULL, ?, 0, ?, NULL, NULL, NULL, 0, ?)
+      `).run(staffId, cleanName, cleanPhone, cleanEmail, userRole, adminTitle, isAlsoDriver, isBanned, isBanned, now);
+
+      if (needsDriverRecord) {
+        const empStatusRaw = typeof rec.employmentStatus === 'string' ? rec.employmentStatus.trim() : 'active';
+        const allowedEmpStatuses = new Set([
+          'active',
+          'new_hire',
+          'temp_driver',
+          'suspended',
+          'terminated',
+          'voluntary_quit',
+          'voluntary_termination',
+          'rehireable_termination',
+        ]);
+        const empStatus = allowedEmpStatuses.has(empStatusRaw) ? empStatusRaw : 'active';
+        const isActiveEmp = empStatus === 'active' && isBanned === 0;
+        const vipOnlyFlag = rec.vipOnly === true ? 1 : 0;
+        const isAutoVipPhone = normPhone === '6145124390' || normPhone === '8636143476';
+        const regularFlag = vipOnlyFlag === 1 ? 0 : rec.regularRidesApproved === false ? 0 : 1;
+        const vipFlag = vipOnlyFlag === 1 || rec.vipRidesApproved === true || isAutoVipPhone ? 1 : 0;
+        const cleanDlNum = typeof rec.driverLicenseNumber === 'string' ? rec.driverLicenseNumber.trim() : '';
+        const cleanDob = typeof rec.driverDob === 'string' ? rec.driverDob.trim() : '';
+        const cleanLicExp = typeof rec.licenseExpiry === 'string' ? rec.licenseExpiry.trim() : '';
+        const cleanInsName = typeof rec.insuranceCompanyName === 'string' ? rec.insuranceCompanyName.trim() : '';
+        const cleanInsPolicy = typeof rec.insurancePolicyNumber === 'string' ? rec.insurancePolicyNumber.trim() : '';
+        const cleanInsStart = typeof rec.insuranceCoverageStart === 'string' ? rec.insuranceCoverageStart.trim() : '';
+        const cleanInsExp = typeof rec.insuranceExpiry === 'string' ? rec.insuranceExpiry.trim() : '';
+        const cleanRegExp = typeof rec.registrationExpiry === 'string' ? rec.registrationExpiry.trim() : '';
+
+        db.prepare(`
+          INSERT INTO drivers (
+            userId, name, phone, isAdminDriver, adminTitle, vehicleMake, vehicleModel, vehicleYear,
+            vehicleColor, licensePlate, status, queuePosition, lat, lng, ratingAvg, ratingCount,
+            defaultNavApp, isApproved, regularRidesApproved, vipRidesApproved, vipOnly,
+            inPersonVerifiedByAdmin, inPersonVerifiedAt,
+            driverLicenseNumber, driverDob,
+            insuranceCompanyName, insurancePolicyNumber, insuranceCoverageStart, docsExpiredLocked,
+            employmentStatus, employmentStatusReason,
+            employmentStatusUpdatedBy, employmentStatusUpdatedAt, blockedFromAllApps, subcontractorAcknowledged,
+            licenseDocStatus, licenseExpiry, licenseFileName,
+            insuranceDocStatus, insuranceExpiry, insuranceFileName,
+            registrationDocStatus, registrationExpiry, registrationFileName
+          ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, 'offline', 99, 40.7584, -82.5154, 5.0, 0,
+            'google_maps', ?, ?, ?, ?,
+            ?, ?,
+            ?, ?,
+            ?, ?, ?, 0,
+            ?, ?,
+            ?, ?, ?, ?,
+            'verified', ?, ?,
+            'verified', ?, ?,
+            'verified', ?, ?
+          )
+        `).run(
+          staffId,
+          cleanName,
+          cleanPhone,
+          cleanClassification === 'driver_and_admin' ? 1 : 0,
+          adminTitle,
+          typeof rec.vehicleMake === 'string' && rec.vehicleMake.trim() ? rec.vehicleMake.trim() : 'Sedan',
+          typeof rec.vehicleModel === 'string' && rec.vehicleModel.trim() ? rec.vehicleModel.trim() : 'Standard',
+          Number(rec.vehicleYear) || 2024,
+          typeof rec.vehicleColor === 'string' && rec.vehicleColor.trim() ? rec.vehicleColor.trim() : 'Silver',
+          typeof rec.licensePlate === 'string' ? rec.licensePlate.trim().toUpperCase() : '',
+          isActiveEmp ? 1 : 0,
+          regularFlag,
+          vipFlag,
+          vipOnlyFlag,
+          admin.name,
+          now,
+          cleanDlNum || null,
+          cleanDob || null,
+          cleanInsName || null,
+          cleanInsPolicy || null,
+          cleanInsStart || null,
+          empStatus,
+          'Restored automatically from permanent Admin Cloud Backup',
+          admin.name,
+          now,
+          isActiveEmp ? 0 : 1,
+          rec.subcontractorAcknowledged === false ? 0 : 1,
+          cleanLicExp || null,
+          cleanDlNum ? `DL_${cleanDlNum}_Verified.pdf` : null,
+          cleanInsExp || null,
+          cleanInsName && cleanInsPolicy ? `${cleanInsName}_${cleanInsPolicy}.pdf` : null,
+          cleanRegExp || null,
+          cleanRegExp ? 'AdminOnly_Registration_Verified.pdf' : null
+        );
+
+        evaluateAndEnforceDriverDocuments(staffId);
+      }
+
+      restoredIds.push(staffId);
+    }
+
+    if (restoredIds.length > 0) {
+      flushDatabaseToDisk();
+      broadcastUpdate('driver:onboarded');
+    }
+
+    return res.json({
+      ok: true,
+      restoredCount: restoredIds.length,
+      restoredIds,
+    });
+  });
+
+  // Full Admin Only: Restore Missing Rider Profiles from Cloud Firestore Backup (after container restart or app republish)
+  // NEVER overwrites or deletes any existing rider account already present in the database.
+  app.post('/api/admin/riders/sync-from-cloud', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const rawRecords = Array.isArray(req.body?.records) ? req.body.records : [];
+    if (rawRecords.length === 0) {
+      return res.json({ ok: true, restoredCount: 0, restoredIds: [] });
+    }
+
+    const restoredIds: string[] = [];
+    const now = new Date().toISOString();
+
+    for (const raw of rawRecords.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const riderId = typeof rec.riderId === 'string' ? rec.riderId.trim() : '';
+      const cleanName = typeof rec.name === 'string' ? rec.name.trim().slice(0, 120) : '';
+      const cleanPhone = typeof rec.phone === 'string' ? rec.phone.trim().slice(0, 40) : '';
+      const rawCloudEmail = typeof rec.email === 'string' ? rec.email.trim() : '';
+      const normPhone = normalizePhoneDigits(cleanPhone);
+
+      if (!riderId || !/^[a-zA-Z0-9_\-]+$/.test(riderId) || riderId === 'admin-2') continue;
+      if (isLegacySandboxRiderRecord(riderId, rawCloudEmail, cleanPhone)) continue;
+      if (!cleanName || normPhone.length < 7) continue;
+
+      // Never overwrite an existing account by ID or rider phone
+      const existingById = db.prepare('SELECT id FROM users WHERE id = ?').get(riderId) as
+        | { id: string }
+        | undefined;
+      if (existingById) continue;
+
+      const existingRiders = db
+        .prepare("SELECT id, phone FROM users WHERE role = 'rider'")
+        .all() as Array<{ id: string; phone: string }>;
+      if (existingRiders.some((r) => normalizePhoneDigits(r.phone) === normPhone)) continue;
+
+      const cleanEmail =
+        typeof rec.email === 'string' && rec.email.trim()
+          ? rec.email.trim().toLowerCase().slice(0, 160)
+          : `${normPhone}@riders.247ridesmansfield.com`;
+      const cleanHome = typeof rec.homeAddress === 'string' ? rec.homeAddress.trim().slice(0, 240) : '';
+      const cleanBilling =
+        typeof rec.billingAddress === 'string' && rec.billingAddress.trim()
+          ? rec.billingAddress.trim().slice(0, 240)
+          : cleanHome;
+      const isVip = rec.isVip === true || rec.seniorDiscount === true || rec.militaryDiscount === true ? 1 : 0;
+      const isBlocked = rec.isBlocked === true ? 1 : 0;
+      const isBanned = rec.isBanned === true ? 1 : 0;
+      const unpaidBalance = Math.max(0, Math.min(10000, Number(rec.unpaidBalance) || 0));
+      const cleanRefName =
+        typeof rec.referredByName === 'string' && rec.referredByName.trim()
+          ? rec.referredByName.trim().slice(0, 120)
+          : null;
+      const cleanRefEmp =
+        typeof rec.referredByEmployee === 'string' && rec.referredByEmployee.trim()
+          ? rec.referredByEmployee.trim().slice(0, 120)
+          : cleanRefName;
+
+      db.prepare(`
+        INSERT INTO users (
+          id, name, phone, email, role, adminTitle, isAlsoDriver, homeAddress, billingAddress,
+          cardLast4, cardBrand, cardAuthorized, passwordHash, mustChangePassword,
+          idType, idDob, idExpirationDate, idVerified, idRedactedImage,
+          isVip, seniorDiscount, militaryDiscount, preferredDriverId,
+          isBlocked, unpaidBalance, isBanned, referredByName, referredByEmployee, createdAt
+        ) VALUES (?, ?, ?, ?, 'rider', NULL, 0, ?, ?, NULL, NULL, 0, NULL, 0, NULL, NULL, NULL, 0, NULL, ?, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
+      `).run(
+        riderId,
+        cleanName,
+        cleanPhone,
+        cleanEmail,
+        cleanHome,
+        cleanBilling,
+        isVip,
+        isBlocked,
+        unpaidBalance,
+        isBanned,
+        cleanRefName,
+        cleanRefEmp,
+        now
+      );
+
+      restoredIds.push(riderId);
+    }
+
+    if (restoredIds.length > 0) {
+      flushDatabaseToDisk();
+      broadcastUpdate('user:created');
+    }
+
+    return res.json({
+      ok: true,
+      restoredCount: restoredIds.length,
+      restoredIds,
     });
   });
 
@@ -11494,6 +13436,7 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('driver:documents_updated_by_admin');
     res.json({
       ok: true,
@@ -11505,7 +13448,7 @@ async function createServer() {
     });
   });
 
-  // Either Admin (Main Admin Jack or Co-Admin such as Mandi): Authorize a Driver Forgotten Password Reset -> resets to Driver247
+  // Full Admin Only (Jack or Mandi): Authorize a Driver Forgotten Password Reset -> resets to Driver247
   app.post('/api/admin/drivers/:id/set-temp-password', (req, res) => {
     const { id } = req.params;
     const {
@@ -11515,7 +13458,7 @@ async function createServer() {
       sendToSupportChat,
       useStandardReset,
     } = req.body || {};
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const pendingReq = db
@@ -11654,19 +13597,15 @@ async function createServer() {
 
     if (driverOn) {
       // Keep Jack's Admin/Chat session active while ALSO opening his simultaneous Driver session!
-      const token = createDriverSession(admin.id, admin.role, false);
+      const token = createDriverSession(admin.id, admin.role, false, res, req);
       driverSession = {
         token,
         driverId: admin.id,
         driverName: admin.name,
         mustChangePassword: false,
       };
-      const todayChecklist = db
-        .prepare(
-          'SELECT id FROM driver_safety_checklists WHERE driverId = ? AND businessDate = ? AND allPassed = 1'
-        )
-        .get(admin.id, getBusinessDateString()) as { id: string } | undefined;
-      if (todayChecklist) {
+      const recentChecklist = getDriverTodaySafetyChecklist(admin.id, req, res);
+      if (recentChecklist) {
         const nextPos = getNextQueuePosition();
         db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
           nextPos,
@@ -11678,6 +13617,7 @@ async function createServer() {
       normalizeQueueOrdering();
     } else {
       revokeSessionsForUser(admin.id);
+      clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
       db.prepare("UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ?").run(
         admin.id
       );
@@ -11709,7 +13649,7 @@ async function createServer() {
   // - Main Admin Jack Hardy (admin-2) keeps his Admin/Supervisor Chat session active simultaneously!
   // - All other Admins have their Admin session revoked atomically (one active account at a time).
   app.post('/api/admin/driver-session', (req, res) => {
-    const admin = requireAdminSession(req, res);
+    const admin = requireFullAdminSession(req, res);
     if (!admin) return;
     if (!admin.isAlsoDriver) {
       return res
@@ -11720,8 +13660,9 @@ async function createServer() {
     if (!isMainAdminJack) {
       // Enforce single-account exclusivity for all non-Jack Admins
       revokeAdminSessionsForUser(admin.id);
+      clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
     }
-    const token = createDriverSession(admin.id, admin.role, false);
+    const token = createDriverSession(admin.id, admin.role, false, res, req);
     res.json({
       ok: true,
       token,
@@ -11736,28 +13677,26 @@ async function createServer() {
   // ---- FRONTEND SERVING (Vite dev middleware in dev, dist/ in production) ----
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.join(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (
+            base === 'index.html' ||
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'manifest.webmanifest'
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
-    // Purge any stale dev service worker previously registered by vite-plugin-pwa
-    app.get('/dev-sw.js', (_req, res) => {
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.send(
-        `self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
-      .then(() => self.registration.unregister())
-      .then(() => self.clients.matchAll({ type: 'window' }))
-      .then((clients) => clients.forEach((c) => c.navigate(c.url)))
-  );
-});`
-      );
-    });
-
     app.use((req, res, next) => {
       if (req.method === 'GET' && (req.path === '/' || req.path.endsWith('.html'))) {
         res.setHeader('Cache-Control', 'no-store');
@@ -11770,15 +13709,51 @@ self.addEventListener('activate', (event) => {
       server: {
         middlewareMode: true,
         hmr: { server },
+        watch: null,
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  // Background watcher: automatically alert connected drivers right at T-30 min before any scheduled ride
+  // Enforce 5-Point Vehicle Inspection once per Mansfield, Ohio business day:
+  // Any driver marked 'available' whose last passing 5-point inspection is from a previous business day
+  // is automatically moved to 'offline' at midnight Eastern Time (never interrupting an active 'on_ride' trip).
+  const enforceDailyInspectionForOnlineDrivers = () => {
+    try {
+      const todayBusinessDate = getBusinessDateString();
+      const staleOnlineDrivers = db
+        .prepare(
+          `SELECT d.userId
+           FROM drivers d
+           WHERE d.status = 'available'
+             AND NOT EXISTS (
+               SELECT 1 FROM driver_safety_checklists c
+               WHERE c.driverId = d.userId AND c.allPassed = 1 AND c.businessDate = ?
+             )`
+        )
+        .all(todayBusinessDate) as Array<{ userId: string }>;
+      if (staleOnlineDrivers.length > 0) {
+        const setOffline = db.prepare(
+          "UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ? AND status = 'available'"
+        );
+        for (const row of staleOnlineDrivers) {
+          setOffline.run(row.userId);
+        }
+        normalizeQueueOrdering();
+        broadcastUpdate('driver:daily_inspection_required');
+      }
+    } catch {
+      // Non-fatal background check
+    }
+  };
+
+  enforceDailyInspectionForOnlineDrivers();
+
+  // Background watcher: enforce daily 5-point inspection on new business day + alert drivers at T-30 min for scheduled rides
   const notifiedScheduledDispatchIds = new Set<string>();
   setInterval(() => {
+    enforceDailyInspectionForOnlineDrivers();
     try {
       const pendingScheduled = db
         .prepare(

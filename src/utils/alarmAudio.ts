@@ -120,29 +120,19 @@ export function detectMobilePlatform(): MobileDevicePlatform {
 }
 
 /**
- * Detects whether the user's device runs an Apple OS (iPhone/iPad/iPod/macOS -> free Apple Maps default)
- * or Android/Windows/Linux/ChromeOS (free Google Maps default).
+ * Always defaults to 100% Free Google Maps across iOS, Android, and Web
+ * (automatically hands off to Apple CarPlay on iOS & Android Auto on Android when attached).
  */
 export function detectDeviceMapsOs(): DeviceMapsOs {
-  if (typeof navigator === 'undefined') return 'google';
-  const ua = navigator.userAgent || '';
-  const platform = navigator.platform || '';
-  if (/android/i.test(ua)) return 'google';
-  if (
-    /iPad|iPhone|iPod|Macintosh|Mac OS X/i.test(ua) ||
-    /Mac|iPhone|iPad|iPod/i.test(platform)
-  ) {
-    return 'apple';
-  }
   return 'google';
 }
 
 export function getOsDefaultNavApp(): NavAppPreference {
-  return detectDeviceMapsOs() === 'apple' ? 'apple_maps' : 'google_maps';
+  return 'google_maps';
 }
 
-export function getOsDefaultMapLabel(os: DeviceMapsOs = detectDeviceMapsOs()): string {
-  return os === 'apple' ? 'Apple Maps' : 'Google Maps';
+export function getOsDefaultMapLabel(_os?: DeviceMapsOs): string {
+  return 'Google Maps';
 }
 
 export function getDeviceOsDisplayName(): string {
@@ -273,6 +263,44 @@ export function buildGoogleMapsAppUrls(params: {
 }
 
 /**
+ * Automatically launches 100% Free Google Maps turn-by-turn driving directions ($0, no API key).
+ * - On iPhone connected to Apple CarPlay: opens installed Google Maps (`comgooglemaps-x-callback://` or universal link),
+ *   which Apple CarPlay automatically displays on the vehicle screen.
+ * - On Android connected to Android Auto: opens Google Maps turn-by-turn (`google.navigation:` or Android Intent),
+ *   which Android Auto automatically displays on the vehicle screen.
+ * - On Desktop: opens Free Google Maps Directions in a new tab without navigating away from the app.
+ */
+export function launchFreeGoogleMapsDirections(params: {
+  destinationAddress: string;
+  lat?: number;
+  lng?: number;
+  originLat?: number;
+  originLng?: number;
+  originAddress?: string;
+  waypoints?: string[];
+}): GoogleMapsAppUrls {
+  const urls = buildGoogleMapsAppUrls(params);
+  if (typeof document === 'undefined') return urls;
+
+  const isNativeScheme =
+    urls.primaryUrl.startsWith('comgooglemaps') ||
+    urls.primaryUrl.startsWith('google.navigation:') ||
+    urls.primaryUrl.startsWith('intent://');
+
+  const anchor = document.createElement('a');
+  anchor.href = isNativeScheme ? urls.primaryUrl : urls.universalUrl;
+  anchor.rel = 'noopener noreferrer';
+  if (!isNativeScheme) {
+    anchor.target = '_blank';
+  }
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  return urls;
+}
+
+/**
  * Generates turn-by-turn navigation link honoring the chosen mapping app (Google Maps, Apple Maps, Waze)
  * and using the phone's live GPS coordinates as origin when available.
  * For Google Maps, uses the exact same 100% free installed app codes for iOS, Apple CarPlay, Android, and Android Auto ($0 charges).
@@ -350,13 +378,12 @@ export function buildAppleMapsPlaceUrl(
 }
 
 /**
- * Returns the OS-matched primary & secondary free map links (Apple Maps default on iOS/macOS,
- * Google Maps default on Android/Windows/Linux, or honors an explicit NavAppPreference).
+ * Always returns 100% Free Google Maps as the primary map link ($0, no API key).
  */
 export function resolveOsFreeMapLinks(
   googleUrl: string,
   appleUrl: string,
-  preferredApp?: NavAppPreference | 'auto'
+  _preferredApp?: NavAppPreference | 'auto'
 ): {
   isApplePrimary: boolean;
   primaryUrl: string;
@@ -364,21 +391,6 @@ export function resolveOsFreeMapLinks(
   secondaryUrl: string;
   secondaryAppName: 'Apple Maps' | 'Google Maps';
 } {
-  const effectiveApple =
-    preferredApp === 'apple_maps'
-      ? true
-      : preferredApp === 'google_maps'
-        ? false
-        : detectDeviceMapsOs() === 'apple';
-  if (effectiveApple) {
-    return {
-      isApplePrimary: true,
-      primaryUrl: appleUrl,
-      primaryAppName: 'Apple Maps',
-      secondaryUrl: googleUrl,
-      secondaryAppName: 'Google Maps',
-    };
-  }
   return {
     isApplePrimary: false,
     primaryUrl: googleUrl,
@@ -436,7 +448,7 @@ export function buildGoogleMapsLocationUrls(
   const androidAutoUrl = androidUrl;
 
   const primaryUrl =
-    platform === 'ios' ? appleMapsUrl : platform === 'android' ? androidAutoUrl : universalUrl;
+    platform === 'ios' ? iosCallbackUrl : platform === 'android' ? androidAutoUrl : universalUrl;
 
   return {
     platform,
@@ -480,7 +492,7 @@ export function buildGoogleMapsAreaUrls(
   const androidAutoUrl = androidUrl;
 
   const primaryUrl =
-    platform === 'ios' ? appleMapsUrl : platform === 'android' ? androidAutoUrl : universalUrl;
+    platform === 'ios' ? iosCallbackUrl : platform === 'android' ? androidAutoUrl : universalUrl;
 
   return {
     platform,

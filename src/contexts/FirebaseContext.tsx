@@ -88,15 +88,82 @@ export interface SyncRideInput {
   isVip: boolean;
 }
 
+export interface CloudStaffRosterRecord {
+  staffId: string;
+  name: string;
+  phone: string;
+  email: string;
+  role: 'driver' | 'admin' | 'co_admin';
+  adminTitle: string;
+  classification: 'driver_only' | 'admin_only' | 'driver_and_admin';
+  isAlsoDriver: boolean;
+  isBanned: boolean;
+  employmentStatus:
+    | 'active'
+    | 'new_hire'
+    | 'temp_driver'
+    | 'suspended'
+    | 'terminated'
+    | 'voluntary_quit'
+    | 'voluntary_termination'
+    | 'rehireable_termination';
+  vehicleMake: string;
+  vehicleModel: string;
+  vehicleYear: number;
+  vehicleColor: string;
+  licensePlate: string;
+  driverLicenseNumber: string;
+  driverDob: string;
+  licenseExpiry: string;
+  insuranceCompanyName: string;
+  insurancePolicyNumber: string;
+  insuranceCoverageStart: string;
+  insuranceExpiry: string;
+  registrationExpiry: string;
+  regularRidesApproved: boolean;
+  vipRidesApproved: boolean;
+  vipOnly: boolean;
+  subcontractorAcknowledged: boolean;
+  updatedByUid: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type SaveCloudStaffInput = Omit<CloudStaffRosterRecord, 'updatedByUid' | 'createdAt' | 'updatedAt'>;
+
+export interface CloudRiderDirectoryRecord {
+  riderId: string;
+  name: string;
+  phone: string;
+  email: string;
+  homeAddress: string;
+  billingAddress: string;
+  isVip: boolean;
+  isBlocked: boolean;
+  isBanned: boolean;
+  unpaidBalance: number;
+  referredByName: string;
+  updatedByUid: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type SaveCloudRiderInput = Omit<CloudRiderDirectoryRecord, 'updatedByUid' | 'createdAt' | 'updatedAt'>;
+
 interface FirebaseContextValue {
   user: User | null;
   authReady: boolean;
   authBusy: boolean;
   authError: string | null;
+  isCloudAdminVerified: boolean;
   profile: CloudUserProfile | null;
   privateInfo: CloudUserPrivateInfo | null;
   savedPlaces: CloudSavedPlace[];
   cloudRides: CloudRideReceipt[];
+  cloudStaffRoster: CloudStaffRosterRecord[];
+  cloudStaffLoaded: boolean;
+  cloudRiderDirectory: CloudRiderDirectoryRecord[];
+  cloudRidersLoaded: boolean;
   signInWithGoogle: () => Promise<void>;
   signOutFirebase: () => Promise<void>;
   updateWorkspaceRole: (role: 'rider' | 'driver') => Promise<void>;
@@ -108,6 +175,10 @@ interface FirebaseContextValue {
   }) => Promise<void>;
   removeSavedPlace: (placeId: string) => Promise<void>;
   syncRideReceipt: (ride: SyncRideInput) => Promise<void>;
+  saveCloudStaffRecord: (record: SaveCloudStaffInput) => Promise<boolean>;
+  deleteCloudStaffRecord: (staffId: string) => Promise<boolean>;
+  saveCloudRiderRecord: (record: SaveCloudRiderInput) => Promise<boolean>;
+  deleteCloudRiderRecord: (riderId: string) => Promise<boolean>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -139,6 +210,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [privateInfo, setPrivateInfo] = useState<CloudUserPrivateInfo | null>(null);
   const [savedPlaces, setSavedPlaces] = useState<CloudSavedPlace[]>([]);
   const [cloudRides, setCloudRides] = useState<CloudRideReceipt[]>([]);
+  const [cloudStaffRoster, setCloudStaffRoster] = useState<CloudStaffRosterRecord[]>([]);
+  const [cloudStaffLoaded, setCloudStaffLoaded] = useState(false);
+  const [cloudRiderDirectory, setCloudRiderDirectory] = useState<CloudRiderDirectoryRecord[]>([]);
+  const [cloudRidersLoaded, setCloudRidersLoaded] = useState(false);
+
+  const isCloudAdminVerified = Boolean(
+    user && user.emailVerified && user.email?.toLowerCase() === 'jshardy72@outlook.com'
+  );
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
@@ -150,6 +229,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         setPrivateInfo(null);
         setSavedPlaces([]);
         setCloudRides([]);
+        setCloudStaffRoster([]);
+        setCloudStaffLoaded(false);
+        setCloudRiderDirectory([]);
+        setCloudRidersLoaded(false);
       }
     });
     return () => unsubscribe();
@@ -285,13 +368,58 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    let unsubStaff: (() => void) | null = null;
+    let unsubRiders: (() => void) | null = null;
+    if (isCloudAdminVerified) {
+      const staffPath = 'staffRoster';
+      unsubStaff = onSnapshot(
+        collection(db, 'staffRoster'),
+        (snap) => {
+          const next: CloudStaffRosterRecord[] = snap.docs.map((d) => ({
+            ...(d.data() as CloudStaffRosterRecord),
+            staffId: d.id,
+          }));
+          setCloudStaffRoster(next);
+          setCloudStaffLoaded(true);
+        },
+        (error) => {
+          setCloudStaffLoaded(true);
+          handleFirestoreError(error, OperationType.LIST, staffPath);
+        }
+      );
+
+      const ridersPath = 'riderDirectory';
+      unsubRiders = onSnapshot(
+        collection(db, 'riderDirectory'),
+        (snap) => {
+          const next: CloudRiderDirectoryRecord[] = snap.docs.map((d) => ({
+            ...(d.data() as CloudRiderDirectoryRecord),
+            riderId: d.id,
+          }));
+          setCloudRiderDirectory(next);
+          setCloudRidersLoaded(true);
+        },
+        (error) => {
+          setCloudRidersLoaded(true);
+          handleFirestoreError(error, OperationType.LIST, ridersPath);
+        }
+      );
+    } else {
+      setCloudStaffRoster([]);
+      setCloudStaffLoaded(false);
+      setCloudRiderDirectory([]);
+      setCloudRidersLoaded(false);
+    }
+
     return () => {
       unsubProfile();
       unsubPrivate();
       unsubPlaces();
       unsubRides();
+      if (unsubStaff) unsubStaff();
+      if (unsubRiders) unsubRiders();
     };
-  }, [authReady, user, profileBootstrapped]);
+  }, [authReady, user, profileBootstrapped, isCloudAdminVerified]);
 
   const signInWithGoogle = useCallback(async () => {
     setAuthBusy(true);
@@ -452,6 +580,171 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     [user]
   );
 
+  const saveCloudStaffRecord = useCallback(
+    async (record: SaveCloudStaffInput): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeStaffId = sanitizeId(record.staffId);
+      const cleanName = clampString(record.name || 'Staff Member', 120) || 'Staff Member';
+      const cleanPhone = sanitizePhone(record.phone || '');
+      if (cleanPhone.length < 7) return false;
+
+      const allowedRoles = new Set(['driver', 'admin', 'co_admin']);
+      const allowedClassifications = new Set(['driver_only', 'admin_only', 'driver_and_admin']);
+      const allowedEmpStatuses = new Set([
+        'active',
+        'new_hire',
+        'temp_driver',
+        'suspended',
+        'terminated',
+        'voluntary_quit',
+        'voluntary_termination',
+        'rehireable_termination',
+      ]);
+
+      const role = allowedRoles.has(record.role) ? record.role : 'driver';
+      const classification = allowedClassifications.has(record.classification)
+        ? record.classification
+        : 'driver_only';
+      const employmentStatus = allowedEmpStatuses.has(record.employmentStatus)
+        ? record.employmentStatus
+        : 'active';
+      const rawYear = Number(record.vehicleYear);
+      const vehicleYear =
+        Number.isFinite(rawYear) && rawYear >= 1990 && rawYear <= 2035 ? Math.round(rawYear) : 2024;
+
+      const mutableFields = {
+        name: cleanName,
+        phone: cleanPhone,
+        email: clampString(record.email || '', 160),
+        role,
+        adminTitle: clampString(record.adminTitle || '', 80),
+        classification,
+        isAlsoDriver: Boolean(record.isAlsoDriver),
+        isBanned: Boolean(record.isBanned),
+        employmentStatus,
+        vehicleMake: clampString(record.vehicleMake || '', 60),
+        vehicleModel: clampString(record.vehicleModel || '', 60),
+        vehicleYear,
+        vehicleColor: clampString(record.vehicleColor || '', 40),
+        licensePlate: clampString(record.licensePlate || '', 32),
+        driverLicenseNumber: clampString(record.driverLicenseNumber || '', 60),
+        driverDob: clampString(record.driverDob || '', 20),
+        licenseExpiry: clampString(record.licenseExpiry || '', 20),
+        insuranceCompanyName: clampString(record.insuranceCompanyName || '', 100),
+        insurancePolicyNumber: clampString(record.insurancePolicyNumber || '', 80),
+        insuranceCoverageStart: clampString(record.insuranceCoverageStart || '', 20),
+        insuranceExpiry: clampString(record.insuranceExpiry || '', 20),
+        registrationExpiry: clampString(record.registrationExpiry || '', 20),
+        regularRidesApproved: Boolean(record.regularRidesApproved),
+        vipRidesApproved: Boolean(record.vipRidesApproved),
+        vipOnly: Boolean(record.vipOnly),
+        subcontractorAcknowledged: Boolean(record.subcontractorAcknowledged),
+        updatedByUid: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+
+      const path = `staffRoster/${safeStaffId}`;
+      const ref = doc(db, 'staffRoster', safeStaffId);
+      try {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) {
+          await updateDoc(ref, mutableFields);
+        } else {
+          await setDoc(ref, {
+            staffId: safeStaffId,
+            ...mutableFields,
+            createdAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        console.error('Failed to mirror staff record to Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const deleteCloudStaffRecord = useCallback(
+    async (staffId: string): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeStaffId = sanitizeId(staffId);
+      const path = `staffRoster/${safeStaffId}`;
+      try {
+        await deleteDoc(doc(db, 'staffRoster', safeStaffId));
+        return true;
+      } catch (error) {
+        console.error('Failed to delete staff record from Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const saveCloudRiderRecord = useCallback(
+    async (record: SaveCloudRiderInput): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeRiderId = sanitizeId(record.riderId);
+      const cleanName = clampString(record.name || 'Rider', 120) || 'Rider';
+      const cleanPhone = sanitizePhone(record.phone || '');
+      if (cleanPhone.length < 7) return false;
+
+      const rawBalance = Number(record.unpaidBalance);
+      const unpaidBalance = Number.isFinite(rawBalance) ? Math.min(10000, Math.max(0, rawBalance)) : 0;
+
+      const mutableFields = {
+        name: cleanName,
+        phone: cleanPhone,
+        email: clampString(record.email || '', 160),
+        homeAddress: clampString(record.homeAddress || '', 240),
+        billingAddress: clampString(record.billingAddress || '', 240),
+        isVip: Boolean(record.isVip),
+        isBlocked: Boolean(record.isBlocked),
+        isBanned: Boolean(record.isBanned),
+        unpaidBalance,
+        referredByName: clampString(record.referredByName || '', 120),
+        updatedByUid: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+
+      const path = `riderDirectory/${safeRiderId}`;
+      const ref = doc(db, 'riderDirectory', safeRiderId);
+      try {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) {
+          await updateDoc(ref, mutableFields);
+        } else {
+          await setDoc(ref, {
+            riderId: safeRiderId,
+            ...mutableFields,
+            createdAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        console.error('Failed to mirror rider record to Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const deleteCloudRiderRecord = useCallback(
+    async (riderId: string): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeRiderId = sanitizeId(riderId);
+      const path = `riderDirectory/${safeRiderId}`;
+      try {
+        await deleteDoc(doc(db, 'riderDirectory', safeRiderId));
+        return true;
+      } catch (error) {
+        console.error('Failed to delete rider record from Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
   return (
     <FirebaseContext.Provider
       value={{
@@ -459,10 +752,15 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         authReady,
         authBusy,
         authError,
+        isCloudAdminVerified,
         profile,
         privateInfo,
         savedPlaces,
         cloudRides,
+        cloudStaffRoster,
+        cloudStaffLoaded,
+        cloudRiderDirectory,
+        cloudRidersLoaded,
         signInWithGoogle,
         signOutFirebase,
         updateWorkspaceRole,
@@ -470,6 +768,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         addSavedPlace,
         removeSavedPlace,
         syncRideReceipt,
+        saveCloudStaffRecord,
+        deleteCloudStaffRecord,
+        saveCloudRiderRecord,
+        deleteCloudRiderRecord,
       }}
     >
       {children}

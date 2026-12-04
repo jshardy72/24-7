@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   Car,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Crown,
   KeyRound,
   Landmark,
@@ -12,12 +14,19 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   UserCheck,
   UserPlus,
   Users,
 } from 'lucide-react';
 import type { AppStateSnapshot, DriverProfile, UserAccount } from '../shared/types';
-import { validatePasswordStrength } from '../shared/passwordPolicy';
+import { matchesPhoneSearch, validatePasswordStrength } from '../shared/passwordPolicy';
+import {
+  getAdminPermissionSummary,
+  isLimitedChatRefundAdmin,
+  isMandiAdmin,
+} from '../shared/adminPermissions';
+import { useFirebase } from '../contexts/FirebaseContext';
 
 type StaffClassification = 'driver_only' | 'admin_only' | 'driver_and_admin';
 type OnboardingScreen = 'home' | 'new' | 'existing';
@@ -177,6 +186,17 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
   const [driverTab, setDriverTab] = useState<DriverCategoryTab>('current');
   const [selectedStaffId, setSelectedStaffId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [inlineFormError, setInlineFormError] = useState<string | null>(null);
+
+  const {
+    user: firebaseUser,
+    authBusy: cloudAuthBusy,
+    isCloudAdminVerified,
+    cloudStaffRoster,
+    signInWithGoogle,
+    saveCloudStaffRecord,
+    deleteCloudStaffRecord,
+  } = useFirebase();
 
   // Main Admin Jack Personal Info & Publishing Settings (collapsible)
   const [showJackEditor, setShowJackEditor] = useState(false);
@@ -299,7 +319,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
       ]
         .join(' ')
         .toLowerCase();
-      return hay.includes(q);
+      return hay.includes(q) || matchesPhoneSearch(entry.user.phone, q);
     });
   }, [staffEntries, searchQuery]);
 
@@ -344,6 +364,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
             : 'terminated';
 
     setSelectedStaffId(entry.user.id);
+    setConfirmDeleteStaffId(null);
     setEditDraft({
       classification: entry.classification,
       employmentStatus: initialEmpStatus,
@@ -351,23 +372,60 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
       name: entry.user.name || '',
       phone: entry.user.phone || '',
       email: entry.user.email || '',
-      vehicleMake: d?.vehicleMake || 'Toyota',
-      vehicleModel: d?.vehicleModel || 'Camry',
-      vehicleYear: String(d?.vehicleYear || 2024),
-      vehicleColor: d?.vehicleColor || 'Silver',
+      vehicleMake: d?.vehicleMake || '',
+      vehicleModel: d?.vehicleModel || '',
+      vehicleYear: d?.vehicleYear ? String(d.vehicleYear) : '',
+      vehicleColor: d?.vehicleColor || '',
       licensePlate: d?.licensePlate || '',
       driverLicenseNumber: d?.driverLicenseNumber || '',
-      driverDob: d?.driverDob || '1988-05-15',
-      licenseExpiry: d?.licenseExpiry || '2028-12-31',
+      driverDob: d?.driverDob || '',
+      licenseExpiry: d?.licenseExpiry || '',
       insuranceCompanyName: d?.insuranceCompanyName || '',
       insurancePolicyNumber: d?.insurancePolicyNumber || '',
-      insuranceCoverageStart: d?.insuranceCoverageStart || '2026-01-01',
-      insuranceExpiry: d?.insuranceExpiry || '2027-12-31',
-      registrationExpiry: d?.registrationExpiry || '2027-12-31',
+      insuranceCoverageStart: d?.insuranceCoverageStart || '',
+      insuranceExpiry: d?.insuranceExpiry || '',
+      registrationExpiry: d?.registrationExpiry || '',
       regularRidesApproved: d?.vipOnly ? false : d?.regularRidesApproved !== false,
       vipRidesApproved: Boolean(d?.vipOnly || d?.vipRidesApproved),
       vipOnly: Boolean(d?.vipOnly),
     });
+  };
+
+  const [confirmDeleteStaffId, setConfirmDeleteStaffId] = useState<string | null>(null);
+  const [deletingStaff, setDeletingStaff] = useState(false);
+
+  const handleDeleteStaffAccount = async (entry: StaffDirectoryEntry) => {
+    setDeletingStaff(true);
+    setInlineFormError(null);
+    try {
+      const resp = await fetch(`/api/admin/staff/${encodeURIComponent(entry.user.id)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data.error || 'Could not remove staff account.';
+        setInlineFormError(msg);
+        onError(msg);
+        return;
+      }
+      if (isCloudAdminVerified) {
+        await deleteCloudStaffRecord(entry.user.id);
+      }
+      setConfirmDeleteStaffId(null);
+      setSelectedStaffId(null);
+      setEditDraft(null);
+      onNotice(`Permanently removed ${entry.user.name} from the system.`);
+      await onRefresh();
+    } catch {
+      const msg = 'Network error removing staff account.';
+      setInlineFormError(msg);
+      onError(msg);
+    } finally {
+      setDeletingStaff(false);
+    }
   };
 
   const handleSaveJackProfile = async (e: React.FormEvent) => {
@@ -432,6 +490,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
   const handleSaveNewStaff = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingNew(true);
+    setInlineFormError(null);
     try {
       const isAdminOnly = newClassification === 'admin_only';
       const payload: Record<string, unknown> = {
@@ -476,12 +535,79 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        onError(data.error || 'Could not save new staff account.');
+        const msg = data.error || 'Could not save new staff account.';
+        setInlineFormError(msg);
+        onError(msg);
         return;
       }
 
+      const savedId = String(data.userId || data.driverId || '');
       const savedName = newForm.name.trim();
       const savedPhone = newForm.phone.trim();
+      const savedEmail = String(data.email || newForm.email.trim() || '');
+      const isAdminAcc = newClassification === 'admin_only' || newClassification === 'driver_and_admin';
+      const isMandi = isAdminAcc && isMandiAdmin({ name: savedName, role: 'co_admin' });
+      const isLimited =
+        isAdminAcc &&
+        !isMandi &&
+        isLimitedChatRefundAdmin({
+          name: savedName,
+          role: 'co_admin',
+          isAlsoDriver: newClassification === 'driver_and_admin',
+          staffClassification: newClassification,
+        });
+      const derivedRole: 'driver' | 'admin' | 'co_admin' = isMandi
+        ? 'admin'
+        : isAdminAcc
+          ? 'co_admin'
+          : 'driver';
+      const derivedTitle = isMandi
+        ? newClassification === 'driver_and_admin'
+          ? 'Full Admin & Driver'
+          : 'Full Admin'
+        : isLimited || newClassification === 'admin_only'
+          ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+          : newClassification === 'driver_and_admin'
+            ? 'Driver & Admin'
+            : '';
+
+      let backedUpToCloud = false;
+      if (isCloudAdminVerified && savedId) {
+        backedUpToCloud = await saveCloudStaffRecord({
+          staffId: savedId,
+          name: savedName,
+          phone: savedPhone,
+          email: savedEmail,
+          role: derivedRole,
+          adminTitle: derivedTitle,
+          classification: newClassification,
+          isAlsoDriver: newClassification === 'driver_and_admin',
+          isBanned: false,
+          employmentStatus: 'active',
+          vehicleMake: isAdminOnly ? '' : newForm.vehicleMake.trim(),
+          vehicleModel: isAdminOnly ? '' : newForm.vehicleModel.trim(),
+          vehicleYear: isAdminOnly ? 2024 : Number(newForm.vehicleYear) || 2024,
+          vehicleColor: isAdminOnly ? '' : newForm.vehicleColor.trim(),
+          licensePlate: isAdminOnly ? '' : newForm.licensePlate.trim().toUpperCase(),
+          driverLicenseNumber: isAdminOnly ? '' : newForm.driverLicenseNumber.trim(),
+          driverDob: isAdminOnly ? '' : newForm.driverDob,
+          licenseExpiry: isAdminOnly ? '' : newForm.licenseExpiry,
+          insuranceCompanyName: isAdminOnly ? '' : newForm.insuranceCompanyName.trim(),
+          insurancePolicyNumber: isAdminOnly ? '' : newForm.insurancePolicyNumber.trim(),
+          insuranceCoverageStart: isAdminOnly ? '' : newForm.insuranceCoverageStart,
+          insuranceExpiry: isAdminOnly ? '' : newForm.insuranceExpiry,
+          registrationExpiry: isAdminOnly ? '' : newForm.registrationExpiry,
+          regularRidesApproved: isAdminOnly
+            ? false
+            : newForm.vipOnly
+              ? false
+              : newForm.regularRidesApproved,
+          vipRidesApproved: isAdminOnly ? false : newForm.vipOnly ? true : newForm.vipRidesApproved,
+          vipOnly: isAdminOnly ? false : newForm.vipOnly,
+          subcontractorAcknowledged: isAdminOnly ? false : newForm.subcontractorAcknowledged,
+        });
+      }
+
       setNewForm({
         name: '',
         phone: '',
@@ -509,12 +635,19 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
       });
       await onRefresh();
       setScreen('existing');
-      setDriverTab('current');
+      const wentToBlocked = Boolean(data.docsExpiredLocked);
+      setDriverTab(wentToBlocked ? 'blocked' : 'current');
       onNotice(
-        `Saved ${savedName} (${CLASSIFICATION_LABELS[newClassification]}) — active immediately under Drivers Current. Login telephone: ${savedPhone}.`
+        `Saved ${savedName} (${CLASSIFICATION_LABELS[newClassification]}) under ${
+          wentToBlocked ? 'Drivers Blocked (expired document date on file)' : 'Drivers Current'
+        }. Login telephone: ${savedPhone}.${
+          backedUpToCloud ? ' Permanently backed up to Cloud Firestore.' : ''
+        }`
       );
     } catch {
-      onError('Network error while saving new staff account.');
+      const msg = 'Network error while saving new staff account.';
+      setInlineFormError(msg);
+      onError(msg);
     } finally {
       setSavingNew(false);
     }
@@ -524,6 +657,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
     e.preventDefault();
     if (!selectedEntry || !editDraft) return;
     setSavingExisting(true);
+    setInlineFormError(null);
     try {
       const isAdminOnly = editDraft.classification === 'admin_only';
       const isActive = editDraft.employmentStatus === 'active';
@@ -568,8 +702,70 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        onError(data.error || 'Could not save staff updates.');
+        const msg = data.error || 'Could not save staff updates.';
+        setInlineFormError(msg);
+        onError(msg);
         return;
+      }
+
+      if (isCloudAdminVerified && selectedEntry.user.id !== 'admin-2') {
+        const isAdminAcc =
+          editDraft.classification === 'admin_only' || editDraft.classification === 'driver_and_admin';
+        const isMandi = isAdminAcc && isMandiAdmin({ name: editDraft.name.trim(), role: 'co_admin' });
+        const isLimited =
+          isAdminAcc &&
+          !isMandi &&
+          isLimitedChatRefundAdmin({
+            name: editDraft.name.trim(),
+            role: 'co_admin',
+            isAlsoDriver: editDraft.classification === 'driver_and_admin',
+            staffClassification: editDraft.classification,
+          });
+        await saveCloudStaffRecord({
+          staffId: selectedEntry.user.id,
+          name: editDraft.name.trim(),
+          phone: editDraft.phone.trim(),
+          email: editDraft.email.trim(),
+          role: isMandi ? 'admin' : isAdminAcc ? 'co_admin' : 'driver',
+          adminTitle: isMandi
+            ? editDraft.classification === 'driver_and_admin'
+              ? 'Full Admin & Driver'
+              : 'Full Admin'
+            : isLimited || editDraft.classification === 'admin_only'
+              ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+              : editDraft.classification === 'driver_and_admin'
+                ? 'Driver & Admin'
+                : '',
+          classification: editDraft.classification,
+          isAlsoDriver: editDraft.classification === 'driver_and_admin',
+          isBanned: !isActive,
+          employmentStatus: editDraft.employmentStatus,
+          vehicleMake: isAdminOnly ? '' : editDraft.vehicleMake.trim(),
+          vehicleModel: isAdminOnly ? '' : editDraft.vehicleModel.trim(),
+          vehicleYear: isAdminOnly ? 2024 : Number(editDraft.vehicleYear) || 2024,
+          vehicleColor: isAdminOnly ? '' : editDraft.vehicleColor.trim(),
+          licensePlate: isAdminOnly ? '' : editDraft.licensePlate.trim().toUpperCase(),
+          driverLicenseNumber: isAdminOnly ? '' : editDraft.driverLicenseNumber.trim(),
+          driverDob: isAdminOnly ? '' : editDraft.driverDob,
+          licenseExpiry: isAdminOnly ? '' : editDraft.licenseExpiry,
+          insuranceCompanyName: isAdminOnly ? '' : editDraft.insuranceCompanyName.trim(),
+          insurancePolicyNumber: isAdminOnly ? '' : editDraft.insurancePolicyNumber.trim(),
+          insuranceCoverageStart: isAdminOnly ? '' : editDraft.insuranceCoverageStart,
+          insuranceExpiry: isAdminOnly ? '' : editDraft.insuranceExpiry,
+          registrationExpiry: isAdminOnly ? '' : editDraft.registrationExpiry,
+          regularRidesApproved: isAdminOnly
+            ? false
+            : editDraft.vipOnly
+              ? false
+              : editDraft.regularRidesApproved,
+          vipRidesApproved: isAdminOnly
+            ? false
+            : editDraft.vipOnly
+              ? true
+              : editDraft.vipRidesApproved,
+          vipOnly: isAdminOnly ? false : editDraft.vipOnly,
+          subcontractorAcknowledged: true,
+        });
       }
 
       await onRefresh();
@@ -580,7 +776,9 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
       setEditDraft(null);
       setScreen('existing');
     } catch {
-      onError('Network error while saving staff updates.');
+      const msg = 'Network error while saving staff updates.';
+      setInlineFormError(msg);
+      onError(msg);
     } finally {
       setSavingExisting(false);
     }
@@ -715,7 +913,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                   {
                     value: 'driver_and_admin' as const,
                     label: 'Driver & Admin',
-                    hint: 'Both Driver App & Admin Portal access',
+                    hint: 'Both Driver App & Admin App access',
                     disabled: false,
                   },
                 ] as const
@@ -771,10 +969,12 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
               </label>
               <input
                 type="tel"
+                inputMode="tel"
                 required
                 readOnly={isJack}
                 value={editDraft.phone}
                 onChange={(e) => setEditDraft({ ...editDraft, phone: e.target.value })}
+                placeholder="e.g. 4195550141 (no dashes needed)"
                 className={`w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs font-mono tabular-nums ${
                   isJack ? 'bg-slate-100 text-slate-500' : 'bg-white text-slate-900'
                 }`}
@@ -1046,26 +1246,90 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
             </>
           )}
 
-          {/* Prominent SAVE Button Below Information */}
-          <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 pt-5">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedStaffId(null);
-                setEditDraft(null);
-              }}
-              className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={savingExisting}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-blue-700 px-7 py-2.5 text-sm font-extrabold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
-            >
-              <Save className="h-4 w-4" />
-              {savingExisting ? 'Saving...' : 'SAVE'}
-            </button>
+          {/* Inline Error Feedback Directly Above SAVE Button */}
+          {inlineFormError && (
+            <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-bold text-red-900 flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+              <span>{inlineFormError}</span>
+            </div>
+          )}
+
+          {/* Permanent Retention Notice + Explicit Admin-Only Removal + Prominent SAVE Button */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-5">
+            <div className="flex flex-wrap items-center gap-2">
+              {(() => {
+                const actorIsJack =
+                  activeAdmin.id === 'admin-2' ||
+                  String(activeAdmin.name || '').trim().toLowerCase() === 'jack hardy';
+                const targetNameNorm = String(selectedEntry.user.name || '').trim().toLowerCase();
+                const targetIsJack =
+                  selectedEntry.user.id === 'admin-2' || targetNameNorm === 'jack hardy';
+                const targetIsMandi =
+                  selectedEntry.user.id === 'admin-1' ||
+                  targetNameNorm === 'mandi bonnette' ||
+                  targetNameNorm.startsWith('mandi ');
+                const canDeleteHere =
+                  !targetIsJack &&
+                  selectedEntry.user.id !== activeAdmin.id &&
+                  (!targetIsMandi || actorIsJack);
+                if (!canDeleteHere) return null;
+                return confirmDeleteStaffId === selectedEntry.user.id ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-1.5">
+                    <span className="text-[11px] font-bold text-red-900">
+                      Permanently delete {selectedEntry.user.name}?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={deletingStaff}
+                      onClick={() => void handleDeleteStaffAccount(selectedEntry)}
+                      className="rounded-lg bg-red-700 px-3 py-1 text-[11px] font-extrabold text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {deletingStaff ? 'Deleting...' : 'Confirm Delete'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteStaffId(null)}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteStaffId(selectedEntry.user.id)}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-red-300 bg-white px-4 py-2 text-xs font-bold text-red-700 hover:bg-red-50 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete User
+                  </button>
+                );
+              })()}
+              <span className="text-[11px] font-semibold text-slate-500">
+                Saved onboarding records are kept permanently until an Admin updates or removes them.
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedStaffId(null);
+                  setEditDraft(null);
+                  setConfirmDeleteStaffId(null);
+                }}
+                className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingExisting}
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-blue-700 px-7 py-2.5 text-sm font-extrabold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+              >
+                <Save className="h-4 w-4" />
+                {savingExisting ? 'Saving...' : 'SAVE'}
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -1186,6 +1450,17 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                       <span className="text-xs font-semibold text-blue-800">
                         · {CLASSIFICATION_LABELS[entry.classification]}
                       </span>
+                      {(entry.user.role === 'admin' || entry.user.role === 'co_admin') && (
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold ${
+                            isLimitedChatRefundAdmin(entry.user)
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-blue-100 text-blue-900'
+                          }`}
+                        >
+                          {getAdminPermissionSummary(entry.user)}
+                        </span>
+                      )}
                       {entry.classification !== 'admin_only' && Boolean(d?.vipOnly) && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-900">
                           <Crown className="h-3.5 w-3.5 text-amber-700" />
@@ -1269,6 +1544,51 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
             <Shield className="h-4 w-4 text-blue-700" />
             {showJackEditor ? 'Close My Personal Info' : 'My Personal Info (Jack)'}
           </button>
+        </div>
+
+        {/* Permanent Cloud Backup Status Bar (Protects Saved Onboarding Across Republishes & Server Restarts) */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3 text-xs ${
+            isCloudAdminVerified
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+              : 'border-amber-200 bg-amber-50/80 text-amber-950'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            {isCloudAdminVerified ? (
+              <>
+                <Cloud className="h-4 w-4 text-emerald-700 shrink-0" />
+                <span>
+                  <strong>Permanent Cloud Backup Active</strong> — {cloudStaffRoster.length} onboarded
+                  staff record{cloudStaffRoster.length === 1 ? '' : 's'} mirrored to Google Cloud
+                  (automatically restored if the app republishes or restarts).
+                </span>
+              </>
+            ) : (
+              <>
+                <CloudOff className="h-4 w-4 text-amber-700 shrink-0" />
+                <span>
+                  <strong>Cloud Backup Not Connected Yet</strong> — Sign in once with{' '}
+                  <span className="font-mono">jshardy72@outlook.com</span> so all saved Onboarding
+                  records stay permanently backed up across every app republish and server restart.
+                  {firebaseUser && !isCloudAdminVerified
+                    ? ` (Currently signed in as ${firebaseUser.email || 'another account'}.)`
+                    : ''}
+                </span>
+              </>
+            )}
+          </div>
+          {!isCloudAdminVerified && (
+            <button
+              type="button"
+              disabled={cloudAuthBusy}
+              onClick={() => void signInWithGoogle()}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-1.5 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              {cloudAuthBusy ? 'Connecting...' : 'Enable Permanent Cloud Backup'}
+            </button>
+          )}
         </div>
 
         {/* Collapsible Main Admin Jack Personal Info Editor */}
@@ -1525,10 +1845,11 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                   </label>
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     value={newForm.phone}
                     onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })}
-                    placeholder="e.g. 8636143476"
+                    placeholder="e.g. 8636143476 (no dashes needed)"
                     className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs font-mono tabular-nums"
                   />
                 </div>
@@ -1884,13 +2205,22 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                 </>
               )}
 
+              {/* INLINE ERROR FEEDBACK RIGHT ABOVE SAVE BUTTON */}
+              {inlineFormError && (
+                <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-bold text-red-900 flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+                  <span>{inlineFormError}</span>
+                </div>
+              )}
+
               {/* PROMINENT SAVE BUTTON BELOW INFORMATION (BOTH DRIVER & ADMIN ONLY) */}
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-5">
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                  Clicking SAVE adds this{' '}
-                  {newClassification === 'admin_only' ? 'Admin' : 'Subcontractor'} to the system and
-                  activates them immediately.
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                  Clicking SAVE stores this{' '}
+                  {newClassification === 'admin_only' ? 'Admin' : 'Subcontractor'} permanently in
+                  the system (never auto-erased unless an Admin explicitly opens and edits or
+                  removes the account).
                 </div>
                 <button
                   type="submit"

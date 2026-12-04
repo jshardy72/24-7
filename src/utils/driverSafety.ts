@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { detectMobilePlatform } from './alarmAudio';
 
-export type InCarDisplayMode = 'apple_carplay' | 'android_play' | 'phone_only';
-
 export interface DriverDeviceSafetyStatus {
   platform: 'ios' | 'android' | 'desktop';
   charging: boolean | null; // null if Battery API unsupported on browser (e.g. iOS Safari)
@@ -18,17 +16,6 @@ interface BatteryManagerLike {
   level: number;
   addEventListener: (event: string, listener: () => void) => void;
   removeEventListener: (event: string, listener: () => void) => void;
-}
-
-export function getDefaultInCarSystem(): 'apple_carplay' | 'android_play' {
-  const platform = detectMobilePlatform();
-  return platform === 'android' ? 'android_play' : 'apple_carplay';
-}
-
-export function getInCarModeLabel(mode: InCarDisplayMode): string {
-  if (mode === 'apple_carplay') return 'Apple CarPlay';
-  if (mode === 'android_play') return 'Android Play';
-  return 'Phone Only (Mounted)';
 }
 
 /**

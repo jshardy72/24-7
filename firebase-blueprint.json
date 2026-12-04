@@ -235,6 +235,300 @@
         }
       },
       "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "StaffRosterRecord": {
+      "title": "StaffRosterRecord",
+      "description": "Permanent cloud-backed onboarding record for Drivers and Admins managed exclusively by verified Admins so saved onboarding data persists across app republishes and server restarts.",
+      "type": "object",
+      "properties": {
+        "staffId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique staff account ID matching the Firestore document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Full name of the onboarded Driver or Admin."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 32,
+          "pattern": "^[0-9+()\\-\\s]+$",
+          "description": "Telephone number used as login username."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Contact email address."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["driver", "admin", "co_admin"],
+          "description": "Account role."
+        },
+        "adminTitle": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional admin permission title."
+        },
+        "classification": {
+          "type": "string",
+          "enum": ["driver_only", "admin_only", "driver_and_admin"],
+          "description": "Onboarding classification."
+        },
+        "isAlsoDriver": {
+          "type": "boolean",
+          "description": "Whether an admin also operates as a driver."
+        },
+        "isBanned": {
+          "type": "boolean",
+          "description": "Whether the staff account is deactivated or banned."
+        },
+        "employmentStatus": {
+          "type": "string",
+          "enum": [
+            "active",
+            "new_hire",
+            "temp_driver",
+            "suspended",
+            "terminated",
+            "voluntary_quit",
+            "voluntary_termination",
+            "rehireable_termination"
+          ],
+          "description": "Employment compliance status."
+        },
+        "vehicleMake": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Vehicle make."
+        },
+        "vehicleModel": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Vehicle model."
+        },
+        "vehicleYear": {
+          "type": "number",
+          "description": "Vehicle model year."
+        },
+        "vehicleColor": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Vehicle color."
+        },
+        "licensePlate": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Vehicle license plate."
+        },
+        "driverLicenseNumber": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Driver license number."
+        },
+        "driverDob": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Driver date of birth (YYYY-MM-DD)."
+        },
+        "licenseExpiry": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "License expiration date (YYYY-MM-DD)."
+        },
+        "insuranceCompanyName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Auto insurance carrier name."
+        },
+        "insurancePolicyNumber": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Auto insurance policy number."
+        },
+        "insuranceCoverageStart": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Auto insurance coverage start date (YYYY-MM-DD)."
+        },
+        "insuranceExpiry": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Auto insurance expiration date (YYYY-MM-DD)."
+        },
+        "registrationExpiry": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Vehicle registration expiration date (YYYY-MM-DD)."
+        },
+        "regularRidesApproved": {
+          "type": "boolean",
+          "description": "Approved for standard ride queue."
+        },
+        "vipRidesApproved": {
+          "type": "boolean",
+          "description": "Approved for VIP ride queue."
+        },
+        "vipOnly": {
+          "type": "boolean",
+          "description": "Restricted exclusively to VIP rides."
+        },
+        "subcontractorAcknowledged": {
+          "type": "boolean",
+          "description": "Confirmed independent subcontractor acknowledgment."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the verified Admin who last saved this record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "staffId",
+        "name",
+        "phone",
+        "email",
+        "role",
+        "adminTitle",
+        "classification",
+        "isAlsoDriver",
+        "isBanned",
+        "employmentStatus",
+        "vehicleMake",
+        "vehicleModel",
+        "vehicleYear",
+        "vehicleColor",
+        "licensePlate",
+        "driverLicenseNumber",
+        "driverDob",
+        "licenseExpiry",
+        "insuranceCompanyName",
+        "insurancePolicyNumber",
+        "insuranceCoverageStart",
+        "insuranceExpiry",
+        "registrationExpiry",
+        "regularRidesApproved",
+        "vipRidesApproved",
+        "vipOnly",
+        "subcontractorAcknowledged",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RiderDirectoryRecord": {
+      "title": "RiderDirectoryRecord",
+      "description": "Permanent admin-managed cloud backup of registered Rider accounts so saved Rider profiles persist across app republishes and server restarts unless explicitly deleted by an Admin.",
+      "type": "object",
+      "properties": {
+        "riderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique rider account ID matching the Firestore document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Full name of the registered rider."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 32,
+          "pattern": "^[0-9+()\\-\\s]+$",
+          "description": "Rider telephone number used as login username."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Rider contact email address."
+        },
+        "homeAddress": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Rider home or default pickup address."
+        },
+        "billingAddress": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Rider billing address."
+        },
+        "isVip": {
+          "type": "boolean",
+          "description": "Whether Admin-approved VIP pricing is enabled."
+        },
+        "isBlocked": {
+          "type": "boolean",
+          "description": "Whether the rider account is currently blocked."
+        },
+        "isBanned": {
+          "type": "boolean",
+          "description": "Whether the rider account is banned."
+        },
+        "unpaidBalance": {
+          "type": "number",
+          "description": "Outstanding unpaid balance in USD."
+        },
+        "referredByName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional referral name."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the verified Admin who last saved this backup record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "riderId",
+        "name",
+        "phone",
+        "email",
+        "homeAddress",
+        "billingAddress",
+        "isVip",
+        "isBlocked",
+        "isBanned",
+        "unpaidBalance",
+        "referredByName",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -257,6 +551,14 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminAccount" },
       "description": "Trusted admin allowlist documents writable only by existing verified admins."
+    },
+    "/staffRoster/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffRosterRecord" },
+      "description": "Admin-only permanent cloud backup of onboarded Drivers and Admins."
+    },
+    "/riderDirectory/{riderId}": {
+      "schema": { "$ref": "#/entities/RiderDirectoryRecord" },
+      "description": "Admin-only permanent cloud backup of registered Rider profiles."
     }
   }
 }

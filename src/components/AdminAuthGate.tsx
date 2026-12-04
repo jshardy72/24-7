@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cloud,
   HelpCircle,
   KeyRound,
   Lock,
@@ -11,6 +12,8 @@ import {
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
+import { signInWithPopup } from 'firebase/auth';
+import { auth as firebaseAuth, googleProvider } from '../firebase';
 import { validatePasswordStrength } from '../shared/passwordPolicy';
 import {
   DuplicateSetupWarningBox,
@@ -84,6 +87,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
@@ -137,6 +141,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
     try {
       const res = await fetch('/api/auth/admin-login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: phone.trim(), password }),
       });
@@ -164,6 +169,62 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
       setErrorMsg('Network error while signing in. Please try again.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleMainAdminGoogleAuth = async (resetPassword: boolean) => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setGoogleBusy(true);
+    try {
+      let currentUser = firebaseAuth.currentUser;
+      if (!currentUser || currentUser.email?.toLowerCase() !== 'jshardy72@outlook.com') {
+        const cred = await signInWithPopup(firebaseAuth, googleProvider);
+        currentUser = cred.user;
+      }
+      const idToken = await currentUser.getIdToken(true);
+      const res = await fetch('/api/auth/admin-google-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken, resetPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(
+          data.error ||
+            'Main Admin Google Sign-In requires signing in with jshardy72@outlook.com.'
+        );
+        return;
+      }
+      if (resetPassword && data.passwordCleared) {
+        setJackPasswordSet(false);
+        setMode('setup');
+        setSetupPhone(String(data.phone || '614-512-4390'));
+        setVerifiedProfile(null);
+        setInfoConfirmed(false);
+        setShowResetRequest(false);
+        setNoticeMsg(
+          'Main Admin password reset verified via Google! Click "First-Time Log In & Verify Information" below to set your new 8–16 character password.'
+        );
+        return;
+      }
+      onAuthenticated({
+        token: data.token,
+        adminId: data.adminId,
+        adminName: data.adminName,
+        role: data.role,
+        mustChangePassword: false,
+        requiresModeSelection: Boolean(data.requiresModeSelection),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      setErrorMsg(
+        msg.includes('popup-closed')
+          ? 'Google sign-in popup was closed before completing verification.'
+          : 'Unable to complete Main Admin Google sign-in. Please try again.'
+      );
+    } finally {
+      setGoogleBusy(false);
     }
   };
 
@@ -288,7 +349,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
       } else {
         setNoticeMsg(
           data.message ||
-            'Admin password change request submitted. Either Mandi Bonnette or Jack Hardy can complete the reset in the Admin Portal.'
+            'Admin password change request submitted. Either Mandi Bonnette or Jack Hardy can complete the reset in the Admin App.'
         );
         setResetReason('');
         setShowResetRequest(false);
@@ -457,7 +518,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
               disabled={submitting || !changeStrength.valid || !changeMatch}
               className="w-full min-h-[46px] rounded-xl bg-blue-700 px-4 py-3 text-sm font-extrabold text-white hover:bg-blue-800 disabled:opacity-40 cursor-pointer"
             >
-              {submitting ? 'Saving Private Password...' : 'Save Private Password & Enter Admin Portal'}
+              {submitting ? 'Saving Private Password...' : 'Save Private Password & Enter Admin App'}
             </button>
           </form>
         </div>
@@ -499,7 +560,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
               24/7 Rides · Authorized Administration
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
-              Admin Portal Sign-In
+              Admin App Sign-In
             </h1>
             <p className="text-xs text-slate-600">
               Jack Hardy (Supervisor), Mandi Bonnette (Supervisor) &amp; Onboarded Admins
@@ -597,11 +658,12 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
                   <Phone className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     autoComplete="tel"
                     value={setupPhone}
                     onChange={(e) => setSetupPhone(e.target.value)}
-                    placeholder="Enter your authorized Admin phone number"
+                    placeholder="e.g. 6145124390 (no dashes needed)"
                     className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
                   />
                 </div>
@@ -778,11 +840,12 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
                   <Phone className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     autoComplete="username"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    placeholder="Enter your Admin phone number"
+                    placeholder="e.g. 6145124390 (no dashes needed)"
                     className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
                   />
                 </div>
@@ -807,9 +870,42 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
                 className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 py-3 text-sm font-extrabold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
               >
                 <Lock className="h-4 w-4" />
-                {submitting ? 'Verifying Admin Credentials...' : 'Sign In to Admin Portal'}
+                {submitting ? 'Verifying Admin Credentials...' : 'Sign In to Admin App'}
               </button>
             </form>
+
+            {/* Main Admin Jack Verified Google Sign-In & Password Recovery */}
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2.5 text-xs">
+              <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
+                <Cloud className="h-4 w-4 text-emerald-700" />
+                Main Admin (Jack Hardy) — Google Verified Sign-In &amp; Cloud Restore
+              </div>
+              <p className="text-emerald-900/90 leading-relaxed">
+                Sign straight in with <strong>jshardy72@outlook.com</strong> (also automatically
+                restores all saved Admins, Drivers &amp; Riders from Permanent Cloud Backup), or
+                reset Jack&apos;s phone password anytime.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={googleBusy}
+                  onClick={() => void handleMainAdminGoogleAuth(false)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  {googleBusy ? 'Verifying Google...' : 'Sign In as Jack (Google Verified)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={googleBusy}
+                  onClick={() => void handleMainAdminGoogleAuth(true)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-emerald-400 bg-white px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Reset Jack&apos;s Password (via Google)
+                </button>
+              </div>
+            </div>
 
             {/* Mandatory Login-Screen Admin Password Change Request */}
             <div className="border-t border-slate-200 pt-4 space-y-3">
@@ -837,15 +933,16 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
                   </div>
                   <p className="text-slate-600 leading-relaxed">
                     Submit your Admin telephone number here. Both Mandi Bonnette and Jack Hardy have
-                    equal reset privileges inside the Admin Portal, and neither can see the
+                    equal reset privileges inside the Admin App, and neither can see the
                     other&apos;s personal password.
                   </p>
                   <input
                     type="tel"
+                    inputMode="tel"
                     required
                     value={resetPhone}
                     onChange={(e) => setResetPhone(e.target.value)}
-                    placeholder="Your Admin phone number"
+                    placeholder="e.g. 6145124390 (no dashes needed)"
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                   />
                   <input

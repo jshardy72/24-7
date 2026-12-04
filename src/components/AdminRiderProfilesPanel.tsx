@@ -15,14 +15,17 @@ import {
   UserCheck,
 } from 'lucide-react';
 import type { BlockedAddress, UserAccount } from '../shared/types';
+import { matchesPhoneSearch } from '../shared/passwordPolicy';
+import { useFirebase } from '../contexts/FirebaseContext';
 
-type RiderListTab = 'current' | 'blocked';
+type RiderListTab = 'all' | 'current' | 'discounts' | 'blocked';
 
 interface AdminRiderProfilesPanelProps {
   riders: UserAccount[];
   blockedAddresses: BlockedAddress[];
   authToken: string;
   activeAdminId: string;
+  canManageSensitiveActions?: boolean;
   onNotice: (msg: string) => void;
   onError: (msg: string) => void;
   onRefresh: () => Promise<void>;
@@ -39,6 +42,7 @@ interface RiderEditDraft {
   email: string;
   homeAddress: string;
   billingAddress: string;
+  referredByName: string;
   isVip: boolean;
 }
 
@@ -46,12 +50,14 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   riders,
   blockedAddresses,
   authToken,
+  canManageSensitiveActions = true,
   onNotice,
   onError,
   onRefresh,
   callAdminApi,
 }) => {
-  const [listTab, setListTab] = useState<RiderListTab>('current');
+  const { isCloudAdminVerified, saveCloudRiderRecord, deleteCloudRiderRecord } = useFirebase();
+  const [listTab, setListTab] = useState<RiderListTab>('all');
   const [search, setSearch] = useState('');
   const [vipFilterOnly, setVipFilterOnly] = useState(false);
 
@@ -59,6 +65,9 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   const [selectedRiderId, setSelectedRiderId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<RiderEditDraft | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [togglingDiscountId, setTogglingDiscountId] = useState<string | null>(null);
+  const [confirmDeleteRiderId, setConfirmDeleteRiderId] = useState<string | null>(null);
+  const [deletingRiderId, setDeletingRiderId] = useState<string | null>(null);
 
   // Block Override with Reason state (for blocked riders)
   const [showOverrideReasonBox, setShowOverrideReasonBox] = useState(false);
@@ -107,6 +116,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
 
   const openCustomerRecord = (r: UserAccount) => {
     setSelectedRiderId(r.id);
+    setConfirmDeleteRiderId(null);
     setShowOverrideReasonBox(false);
     setOverrideReason('');
     setVerifyLast4Input('');
@@ -117,6 +127,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
       email: r.email || '',
       homeAddress: r.homeAddress || '',
       billingAddress: r.billingAddress || r.homeAddress || '',
+      referredByName: r.referredByName || r.referredByEmployee || '',
       isVip: Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount),
     });
   };
@@ -138,6 +149,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           email: editDraft.email.trim(),
           homeAddress: editDraft.homeAddress.trim(),
           billingAddress: editDraft.billingAddress.trim(),
+          referredByName: editDraft.referredByName.trim(),
           isVip: editDraft.isVip,
         }),
       });
@@ -146,16 +158,62 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
         onError(data.error || 'Could not save customer profile updates.');
         return;
       }
+      if (isCloudAdminVerified) {
+        await saveCloudRiderRecord({
+          riderId: r.id,
+          name: editDraft.name.trim(),
+          phone: editDraft.phone.trim(),
+          email: editDraft.email.trim(),
+          homeAddress: editDraft.homeAddress.trim(),
+          billingAddress: editDraft.billingAddress.trim(),
+          isVip: editDraft.isVip,
+          isBlocked: Boolean(r.isBlocked),
+          isBanned: Boolean(r.isBanned),
+          unpaidBalance: Number(r.unpaidBalance || 0),
+          referredByName: editDraft.referredByName.trim(),
+        });
+      }
       await onRefresh();
       onNotice(
         `Saved updates for ${editDraft.name.trim()}${
           editDraft.isVip ? ' (VIP Pricing Enabled)' : ''
-        }.`
+        }. Payment details remain locked.`
       );
     } catch {
       onError('Network error while saving customer profile.');
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handleDeleteRiderAccount = async (r: UserAccount) => {
+    setDeletingRiderId(r.id);
+    try {
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        onError(data.error || `Unable to delete rider account ${r.name}.`);
+        return;
+      }
+      if (isCloudAdminVerified) {
+        await deleteCloudRiderRecord(r.id);
+      }
+      setConfirmDeleteRiderId(null);
+      if (selectedRiderId === r.id) {
+        setSelectedRiderId(null);
+        setEditDraft(null);
+      }
+      await onRefresh();
+      onNotice(`Permanently deleted rider account: ${r.name}.`);
+    } catch {
+      onError('Network error while deleting rider account.');
+    } finally {
+      setDeletingRiderId(null);
     }
   };
 
@@ -235,8 +293,59 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
     }
   };
 
-  const activeListSource = listTab === 'blocked' ? blockedRiders : currentRiders;
-  const vipCount = riders.filter((r) => Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount)).length;
+  const discountedRiders = useMemo(
+    () => riders.filter((r) => Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount)),
+    [riders]
+  );
+
+  const handleQuickToggleDiscount = async (r: UserAccount) => {
+    const currentlyDiscounted = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
+    const nextVip = !currentlyDiscounted;
+    setTogglingDiscountId(r.id);
+    try {
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/profile`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          name: r.name,
+          phone: r.phone,
+          email: r.email || '',
+          homeAddress: r.homeAddress || '',
+          billingAddress: r.billingAddress || r.homeAddress || '',
+          referredByName: r.referredByName || r.referredByEmployee || '',
+          isVip: nextVip,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        onError(data.error || `Could not update discount for ${r.name}.`);
+        return;
+      }
+      await onRefresh();
+      onNotice(
+        nextVip
+          ? `Enabled VIP / Discount pricing for ${r.name}.`
+          : `Removed VIP / Discount pricing for ${r.name}.`
+      );
+    } catch {
+      onError(`Network error updating discount for ${r.name}.`);
+    } finally {
+      setTogglingDiscountId(null);
+    }
+  };
+
+  const activeListSource =
+    listTab === 'blocked'
+      ? blockedRiders
+      : listTab === 'discounts'
+        ? discountedRiders
+        : listTab === 'current'
+          ? currentRiders
+          : riders;
+  const vipCount = discountedRiders.length;
   const q = search.trim().toLowerCase();
   const filteredRiders = activeListSource.filter((r) => {
     const isVip = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
@@ -246,7 +355,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
     const blockHay = blocks.map((b) => `${b.address} ${b.reason}`).join(' ').toLowerCase();
     return (
       r.name.toLowerCase().includes(q) ||
-      (r.phone || '').toLowerCase().includes(q) ||
+      matchesPhoneSearch(r.phone, q) ||
       (r.email || '').toLowerCase().includes(q) ||
       (r.homeAddress || '').toLowerCase().includes(q) ||
       blockHay.includes(q)
@@ -274,7 +383,14 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100 cursor-pointer"
             >
               <ArrowLeft className="h-4 w-4" />
-              Back to {listTab === 'blocked' ? 'Blocked Riders' : 'Riders Current'}
+              Back to{' '}
+              {listTab === 'blocked'
+                ? 'Blocked Riders'
+                : listTab === 'discounts'
+                  ? 'Rider Discounts'
+                  : listTab === 'current'
+                    ? 'Riders Current'
+                    : 'All Riders'}
             </button>
             <div>
               <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
@@ -345,9 +461,11 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
               <label className="block font-bold text-slate-700 mb-1">Telephone # *</label>
               <input
                 type="tel"
+                inputMode="tel"
                 required
                 value={editDraft.phone}
                 onChange={(e) => setEditDraft({ ...editDraft, phone: e.target.value })}
+                placeholder="e.g. 4195550112 (no dashes needed)"
                 className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs font-mono tabular-nums"
               />
             </div>
@@ -378,6 +496,38 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                 onChange={(e) => setEditDraft({ ...editDraft, billingAddress: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs"
               />
+            </div>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">Referred By (Optional)</label>
+              <input
+                type="text"
+                value={editDraft.referredByName}
+                onChange={(e) => setEditDraft({ ...editDraft, referredByName: e.target.value })}
+                placeholder="Driver or staff referral name"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs"
+              />
+            </div>
+          </div>
+
+          {/* Payment Method / Credit Card — Admins See Last 4 Digits ONLY */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+              <CreditCard className="h-4 w-4 text-slate-600 shrink-0" />
+              {r.cardAuthorized && r.cardLast4 ? (
+                <span>
+                  Saved Card on File:{' '}
+                  <span className="font-mono text-slate-950">
+                    {r.cardBrand ? `${r.cardBrand} ` : ''}•••• •••• •••• {r.cardLast4}
+                  </span>
+                </span>
+              ) : (
+                <span>No Saved Card on File</span>
+              )}
+            </div>
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+              <Lock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+              Security Protected: Admins can ONLY see the last 4 digits — full card numbers are
+              permanently masked and cannot be viewed or edited by staff.
             </div>
           </div>
 
@@ -523,49 +673,97 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           </div>
         </form>
 
-        {/* Forgotten Password Reset for THIS Single Customer */}
-        <form
-          onSubmit={(e) => handleResetRiderPassword(e, r)}
-          className="border-t border-slate-200 bg-amber-50/40 p-5 space-y-3 text-xs"
-        >
-          <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
-            <KeyRound className="h-4 w-4 text-amber-700" />
-            Reset Forgotten Rider Password (Supervisor Chat Verification)
-          </div>
-          <p className="text-xs text-slate-700">
-            Verify <strong>{r.name}</strong>&apos;s identity in Supervisor Chat, then reset below to
-            send their new temporary password directly into Supervisor Chat.
-          </p>
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-2 font-bold text-amber-950 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={cashOnlyConfirmed}
-                onChange={(e) => setCashOnlyConfirmed(e.target.checked)}
-                className="h-4 w-4 accent-amber-700"
-              />
-              Verified rider identity in Supervisor Chat
-            </label>
-            <button
-              type="submit"
-              disabled={resetBusy || !cashOnlyConfirmed}
-              className="min-h-[40px] rounded-xl bg-amber-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-40 cursor-pointer"
-            >
-              {resetBusy ? 'Resetting...' : 'Reset Password & Send to Chat'}
-            </button>
-          </div>
-          {issuedTempPwds[r.id] && (
-            <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
-              <span>
-                New Temporary Password (sent to Supervisor Chat):{' '}
-                <strong className="font-mono text-sm select-all">{issuedTempPwds[r.id]}</strong>
-              </span>
-              <span className="text-[11px] font-semibold text-emerald-800">
-                Single-use — give to rider
-              </span>
+        {/* Forgotten Password Reset for THIS Single Customer (Full Admins Only — uses Supervisor Chat) */}
+        {canManageSensitiveActions && (
+          <form
+            onSubmit={(e) => handleResetRiderPassword(e, r)}
+            className="border-t border-slate-200 bg-amber-50/40 p-5 space-y-3 text-xs"
+          >
+            <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+              <KeyRound className="h-4 w-4 text-amber-700" />
+              Reset Forgotten Rider Password (Supervisor Chat Verification)
             </div>
-          )}
-        </form>
+            <p className="text-xs text-slate-700">
+              Verify <strong>{r.name}</strong>&apos;s identity in Supervisor Chat, then reset below to
+              send their new temporary password directly into Supervisor Chat.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-2 font-bold text-amber-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cashOnlyConfirmed}
+                  onChange={(e) => setCashOnlyConfirmed(e.target.checked)}
+                  className="h-4 w-4 accent-amber-700"
+                />
+                Verified rider identity in Supervisor Chat
+              </label>
+              <button
+                type="submit"
+                disabled={resetBusy || !cashOnlyConfirmed}
+                className="min-h-[40px] rounded-xl bg-amber-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-40 cursor-pointer"
+              >
+                {resetBusy ? 'Resetting...' : 'Reset Password & Send to Chat'}
+              </button>
+            </div>
+            {issuedTempPwds[r.id] && (
+              <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  New Temporary Password (sent to Supervisor Chat):{' '}
+                  <strong className="font-mono text-sm select-all">{issuedTempPwds[r.id]}</strong>
+                </span>
+                <span className="text-[11px] font-semibold text-emerald-800">
+                  Single-use — give to rider
+                </span>
+              </div>
+            )}
+          </form>
+        )}
+
+        {/* Delete Rider Account (Danger Zone — Full Admins Jack & Mandi Only) */}
+        {canManageSensitiveActions && (
+          <div className="border-t border-red-200 bg-red-50/50 p-5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5">
+              <div className="font-extrabold text-red-950 flex items-center gap-1.5">
+                <Trash2 className="h-4 w-4 text-red-700" />
+                Delete Rider Account
+              </div>
+              <p className="text-xs text-red-900/80">
+                Permanently removes <strong>{r.name}</strong>&apos;s rider account, active sessions,
+                password resets, and chat threads from the system.
+              </p>
+            </div>
+            {confirmDeleteRiderId === r.id ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={deletingRiderId === r.id}
+                  onClick={() => setConfirmDeleteRiderId(null)}
+                  className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingRiderId === r.id}
+                  onClick={() => void handleDeleteRiderAccount(r)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-red-700 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {deletingRiderId === r.id ? 'Deleting...' : 'Confirm Delete Account'}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteRiderId(r.id)}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-300 bg-white px-4 py-2 text-xs font-extrabold text-red-700 hover:bg-red-100 cursor-pointer"
+              >
+                <Trash2 className="h-4 w-4" />
+                Delete Rider Account
+              </button>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -580,11 +778,11 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           <div>
             <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
               <UserCheck className="h-5 w-5 text-blue-700" />
-              Rider Accounts &amp; Blocked Riders
+              All Riders — Edit Information &amp; Account Management
             </h3>
             <p className="mt-0.5 text-xs text-slate-600">
-              Click any customer to open their profile, manage VIP pricing or blocks, and click{' '}
-              <strong>SAVE</strong>.
+              View all riders, update contact/address/VIP details (credit card &amp; payment
+              methods cannot be edited by Admins), or permanently delete a rider account.
             </p>
           </div>
           <div className="text-xs font-extrabold text-amber-900 flex items-center gap-1.5">
@@ -593,8 +791,21 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           </div>
         </div>
 
-        {/* Dedicated Category Buttons: Riders Current | Blocked Riders */}
+        {/* Dedicated Category Buttons: All Riders | Riders Current | Discounts | Blocked Riders */}
         <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setListTab('all')}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl border-2 px-5 py-2 text-xs font-extrabold transition-colors cursor-pointer ${
+              listTab === 'all'
+                ? 'border-slate-900 bg-slate-900 text-white'
+                : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            <UserCheck className="h-4 w-4" />
+            All Riders ({riders.length})
+          </button>
+
           <button
             type="button"
             onClick={() => setListTab('current')}
@@ -606,6 +817,19 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           >
             <UserCheck className="h-4 w-4" />
             Riders Current ({currentRiders.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setListTab('discounts')}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl border-2 px-5 py-2 text-xs font-extrabold transition-colors cursor-pointer ${
+              listTab === 'discounts'
+                ? 'border-amber-600 bg-amber-600 text-white'
+                : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-50'
+            }`}
+          >
+            <Crown className="h-4 w-4" />
+            Discounts ({vipCount})
           </button>
 
           <button
@@ -641,7 +865,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
               className="h-4 w-4 accent-amber-600 cursor-pointer"
             />
             <Crown className="h-3.5 w-3.5 text-amber-600" />
-            VIP Only
+            Discounts / VIP Only
           </label>
         </div>
       </div>
@@ -651,19 +875,23 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           <div className="p-6 text-center text-xs text-slate-500">
             {listTab === 'blocked'
               ? 'No blocked riders on file.'
-              : 'No current riders match your search.'}
+              : listTab === 'discounts'
+                ? 'No riders currently have a VIP / Discount applied.'
+                : riders.length === 0
+                  ? 'No rider accounts registered yet.'
+                  : 'No riders match your search.'}
           </div>
         ) : (
           filteredRiders.map((r) => {
             const isVip = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
             const blocks = activeBlocksByRider.get(r.id) || [];
             const riderIsBlocked = isRiderCurrentlyBlocked(r);
+            const isConfirmingDelete = confirmDeleteRiderId === r.id;
+            const isDeleting = deletingRiderId === r.id;
             return (
-              <button
+              <div
                 key={r.id}
-                type="button"
-                onClick={() => openCustomerRecord(r)}
-                className={`w-full flex flex-wrap items-center justify-between gap-4 px-5 py-4 text-left transition-colors cursor-pointer ${
+                className={`w-full flex flex-wrap items-center justify-between gap-4 px-5 py-4 transition-colors ${
                   riderIsBlocked
                     ? 'bg-red-50/35 hover:bg-red-50/75'
                     : isVip
@@ -704,6 +932,12 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                       </span>
                       <span>·</span>
                       <span>{r.email || 'No email'}</span>
+                      {r.homeAddress && (
+                        <>
+                          <span>·</span>
+                          <span className="text-slate-500">{r.homeAddress}</span>
+                        </>
+                      )}
                     </div>
                     {riderIsBlocked && (
                       <div className="text-[11px] text-red-800 flex flex-wrap items-center gap-1.5 pt-0.5 font-semibold">
@@ -720,10 +954,64 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-5">
-                  <span className="font-bold text-blue-700">Open Customer →</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={togglingDiscountId === r.id}
+                    onClick={() => void handleQuickToggleDiscount(r)}
+                    className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer disabled:opacity-50 ${
+                      isVip
+                        ? 'border-amber-400 bg-amber-100 text-amber-950 hover:bg-amber-200'
+                        : 'border-slate-300 bg-white text-slate-700 hover:bg-amber-50 hover:border-amber-300'
+                    }`}
+                  >
+                    <Crown className={`h-3.5 w-3.5 ${isVip ? 'text-amber-700' : 'text-slate-400'}`} />
+                    {togglingDiscountId === r.id
+                      ? 'Saving...'
+                      : isVip
+                        ? 'Discount Active'
+                        : 'Add Discount'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCustomerRecord(r)}
+                    className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                  >
+                    Edit Info
+                  </button>
+                  {canManageSensitiveActions &&
+                    (isConfirmingDelete ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => setConfirmDeleteRiderId(null)}
+                          className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => void handleDeleteRiderAccount(r)}
+                          className="inline-flex items-center gap-1 rounded-xl bg-red-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {isDeleting ? 'Deleting...' : 'Confirm Delete'}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteRiderId(r.id)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete User
+                      </button>
+                    ))}
                 </div>
-              </button>
+              </div>
             );
           })
         )}

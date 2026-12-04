@@ -5,10 +5,6 @@ import { DOWNTOWN_MANSFIELD, SERVICE_RADIUS_MILES, estimateLegMetrics } from '..
 import {
   buildGoogleMapsAppUrls,
   buildGoogleMapsAreaUrls,
-  buildNavigationUrl,
-  getNavAppLabel,
-  getOsDefaultNavApp,
-  resolveOsFreeMapLinks,
 } from '../utils/alarmAudio';
 
 interface LiveMapProps {
@@ -40,11 +36,10 @@ export const LiveMap: React.FC<LiveMapProps> = ({
   originPoint,
   selectedDriverId,
   onSelectDriver,
-  navApp,
+  navApp: _navApp,
   heightClass = 'h-[360px]',
   showAllRides = false,
 }) => {
-  const effectiveNavApp: NavAppPreference = navApp || getOsDefaultNavApp();
   const visibleDrivers = useMemo(
     () =>
       drivers.filter(
@@ -318,35 +313,40 @@ export const LiveMap: React.FC<LiveMapProps> = ({
         {showAllRides && <span className="text-red-700 font-semibold">Locked</span>}
       </div>
 
-      {/* Free OS-Matched Apple Maps & Google Maps Launcher Bar ($0 — Zero API Charges) */}
+      {/* 100% Free Google Maps Launcher Bar (Auto-shows on CarPlay & Android Auto when attached) */}
       {(() => {
-        const googleHref = freeNavUrls ? freeNavUrls.universalUrl : freeAreaUrls.universalUrl;
-        const appleHref = freeNavUrls ? freeNavUrls.appleMapsUrl : freeAreaUrls.appleMapsUrl;
-        const mapChoice = resolveOsFreeMapLinks(googleHref, appleHref, effectiveNavApp);
+        const mapHref = freeNavUrls ? freeNavUrls.primaryUrl : freeAreaUrls.universalUrl;
+        const webHref = freeNavUrls ? freeNavUrls.universalUrl : freeAreaUrls.universalUrl;
+        const isNativeScheme =
+          mapHref.startsWith('comgooglemaps') ||
+          mapHref.startsWith('google.navigation:') ||
+          mapHref.startsWith('intent://');
         return (
           <div className="absolute bottom-2.5 left-2.5 right-2.5 z-30 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/95 px-2.5 py-2 shadow-md border border-blue-200">
             <a
-              href={mapChoice.primaryUrl}
-              target="_blank"
+              href={mapHref}
+              target={isNativeScheme ? undefined : '_blank'}
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-blue-800"
             >
               <Navigation className="h-3.5 w-3.5" />
-              Open in {mapChoice.primaryAppName} (Free)
+              {freeNavUrls
+                ? 'Free Google Maps Directions (CarPlay / Android Auto)'
+                : 'Open Free Google Maps'}
               <ExternalLink className="h-3 w-3 opacity-80" />
             </a>
 
-            <div className="flex items-center gap-1.5 text-[11px] font-bold">
+            {isNativeScheme && (
               <a
-                href={mapChoice.secondaryUrl}
+                href={webHref}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-white hover:bg-slate-800"
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
               >
-                {mapChoice.secondaryAppName} (Free)
+                Google Maps Web
                 <ExternalLink className="h-3 w-3 opacity-80" />
               </a>
-            </div>
+            )}
           </div>
         );
       })()}

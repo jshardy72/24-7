@@ -265,6 +265,20 @@ export function round2(val: number): number {
   return Math.round((val + Number.EPSILON) * 100) / 100;
 }
 
+/**
+ * Authoritative Daily Driver Payout & Total Board Formula:
+ *   Credit Cards + Tips - Cash = Net
+ * - Negative (< 0): Cash owed to Admins
+ * - Positive (> 0): Owed to Driver for Admin payout
+ */
+export function calculateDriverDailyNet(
+  creditCards: number,
+  tips: number,
+  cash: number
+): number {
+  return round2(Number(creditCards || 0) + Number(tips || 0) - Number(cash || 0));
+}
+
 export function normalizeAddress(address: string): string {
   return address
     .trim()
@@ -943,6 +957,22 @@ export function calculateCancellationFee(params: {
 }
 
 export function getBusinessDateString(date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (y && m && d) {
+      return `${y}-${m}-${d}`;
+    }
+  } catch {
+    // Fallback to local clock if Intl timezone data is unavailable
+  }
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');

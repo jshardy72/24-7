@@ -51,6 +51,7 @@ export type CancelReason =
   | 'no_child_seat'
   | 'no_show'
   | 'rider_cancelled'
+  | 'rider_cancelled_in_motion'
   | 'admin_cancelled'
   | null;
 
@@ -78,6 +79,9 @@ export interface UserAccount {
   facePhoto?: string | null;
   cardLast4: string | null;
   cardBrand: string | null;
+  cardExpMonth?: string | null;
+  cardExpYear?: string | null;
+  cardBillingAddress?: string | null;
   cardAuthorized?: boolean;
   cardEncrypted?: boolean;
   hasPasswordSet?: boolean;
@@ -169,11 +173,6 @@ export interface DriverProfile {
   // Daily 5-point vehicle safety & cleanliness inspection status for current business date
   dailySafetyChecklistCompletedToday?: boolean;
   dailySafetyChecklistCompletedAt?: string | null;
-  stripeAccountId?: string | null;
-  stripeOnboardingComplete?: boolean;
-  stripeChargesEnabled?: boolean;
-  stripePayoutsEnabled?: boolean;
-  stripeAccountStatus?: 'not_connected' | 'pending' | 'active' | 'restricted';
 }
 
 export type DailySafetyChecklistKey =
@@ -297,11 +296,10 @@ export interface RideRecord {
   receiptPreference: ReceiptPreference;
   cardLast4: string | null;
   cardBrand?: string | null;
-  paymentProvider?: 'card' | 'cash' | 'stripe';
-  stripePaymentIntentId?: string | null;
-  stripeReceiptUrl?: string | null;
-  stripeTransferId?: string | null;
-  stripeRefundId?: string | null;
+  paymentProvider?: 'card' | 'cash' | 'square';
+  squarePaymentId?: string | null;
+  squareReceiptUrl?: string | null;
+  squareRefundId?: string | null;
   status: RideStatus;
   cancelReason: CancelReason;
   cancelledBy: string | null;
@@ -414,23 +412,22 @@ export interface SettlementRecord {
   payoutMethod:
     | 'direct_settlement'
     | 'cash_pickup'
-    | 'cash_paid_to_admin'
-    | 'stripe_connect';
+    | 'cash_paid_to_admin';
   atmFee: number;
   status: 'pending' | 'paid';
   payoutDestinationLabel?: string | null;
-  stripeTransferId?: string | null;
   selfCheckout?: boolean;
   markedPaidByAdminId: string | null;
   markedPaidAt: string | null;
   createdAt: string;
 }
 
-export interface StripePublicConfig {
+export interface SquarePublicConfig {
   configured: boolean;
-  publishableKey: string | null;
-  mode: 'test' | 'live' | 'unconfigured';
-  connectEnabled: boolean;
+  applicationId: string | null;
+  locationId: string | null;
+  environment: 'sandbox' | 'production' | 'unconfigured';
+  locationName?: string | null;
 }
 
 export interface EmployeeOption {
@@ -601,16 +598,21 @@ export interface AdminTransactionsResponse {
 export interface LaunchReadinessSnapshot {
   ok: boolean;
   sandboxMode: boolean;
-  stripe: {
+  square: {
     configured: boolean;
-    mode: 'test' | 'live' | 'unconfigured';
-    webhookConfigured: boolean;
-    suggestedWebhookUrl: string;
+    environment: 'sandbox' | 'production' | 'unconfigured';
+    hasAccessToken: boolean;
+    hasApplicationId: boolean;
+    locationId: string | null;
+    locationName: string | null;
+    payoutMode: 'manual';
   };
   appUrl: {
     configured: boolean;
     value: string | null;
     suggestedOrigin: string;
+    publicDomain?: string;
+    hostingOrigin?: string | null;
   };
   firebase: {
     configured: boolean;
@@ -633,11 +635,6 @@ export interface LaunchReadinessSnapshot {
     isApproved: boolean;
     hasPassword: boolean;
     mustChangePassword: boolean;
-    stripeAccountId: string | null;
-    stripeAccountStatus: string;
-    stripeOnboardingComplete: boolean;
-    stripePayoutsEnabled: boolean;
-    stripeChargesEnabled: boolean;
   }>;
   database: {
     engine: string;
@@ -649,5 +646,20 @@ export interface LaunchReadinessSnapshot {
       transactions: number;
     };
     ephemeralHostingWarning: boolean;
+  };
+  sandboxCleanup: {
+    protectedAccounts: Array<{
+      id: string;
+      name: string;
+      role: UserRole;
+      hasDriverProfile: boolean;
+    }>;
+    removableRidersCount: number;
+    removableDriversCount: number;
+    removableOtherUsersCount: number;
+    removableRidesCount: number;
+    removableBlocksCount: number;
+    removableSettlementsCount: number;
+    removableChatsCount: number;
   };
 }
