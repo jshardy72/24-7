@@ -293,6 +293,7 @@ export const QRShareModal: React.FC<QRShareModalProps> = ({
     try {
       const res = await fetch('/api/admin/share-links', {
         method: 'PUT',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminAuthToken}`,

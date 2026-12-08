@@ -52,6 +52,7 @@ export type CancelReason =
   | 'no_show'
   | 'rider_cancelled'
   | 'rider_cancelled_in_motion'
+  | 'rider_requested_after_arrival'
   | 'admin_cancelled'
   | null;
 
@@ -84,23 +85,29 @@ export interface UserAccount {
   cardBillingAddress?: string | null;
   cardAuthorized?: boolean;
   cardEncrypted?: boolean;
+  hasSquareCardOnFile?: boolean;
   hasPasswordSet?: boolean;
   idType?: string | null;
   idDob?: string | null;
   idExpirationDate?: string | null;
   idVerified?: boolean;
   idRedactedImage?: string | null;
-  // Admin-only VIP flag: enables Senior Citizen & Veterans pricing ($10 first 30 mi) no matter what & routes to VIP queue
+  // Admin-only VIP checkmark: enables Senior & Veteran VIP pricing (first 20 mi included, 50% mileage after 20 mi, $0 booking/card/per-min fees) & routes to VIP queue
   isVip?: boolean;
+  // Jack Hardy (admin-2) ONLY MJSDDS discount: custom dollar amount off, 100% dispatched to Jack only, 100% of fare paid to Jack
+  mjsddsEnabled?: boolean;
+  mjsddsDiscountAmount?: number;
   seniorDiscount: boolean;
   militaryDiscount: boolean;
   preferredDriverId: string | null;
   isBlocked: boolean;
   unpaidBalance: number;
   isBanned: boolean;
+  blockReason?: string | null;
   referredByName: string | null;
   referredByEmployee: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface DriverProfile {
@@ -277,6 +284,15 @@ export interface RideRecord {
   isScheduled: boolean;
   scheduledFor: string | null;
   scheduledAccepted: boolean;
+  scheduledAcceptedAt?: string | null;
+  scheduledActiveDispatchedAt?: string | null;
+  scheduledReminder2hSentAt?: string | null;
+  scheduledReminder2hStatus?: 'pending' | 'sent_sms' | 'sent_in_app' | 'skipped' | null;
+  scheduledReminder2hMessage?: string | null;
+  scheduledDispatchLeadMinutes?: number | null;
+  scheduledRedispatch15mAt?: string | null;
+  scheduledRedispatch15mDriverAckAt?: string | null;
+  scheduledRedispatch15mRiderAckAt?: string | null;
   pickupAddress: string;
   pickupLat: number;
   pickupLng: number;
@@ -315,11 +331,18 @@ export interface RideRecord {
   baseMileageFee: number;
   baseTimeFee: number;
   pickupDistanceFee: number;
+  pickupZoneFee?: number;
+  dropoffZoneFee?: number;
   outOfRangeFee: number;
   outOfRangeLabel: string | null;
+  needsCarSeat?: boolean;
+  carSeatFee?: number;
+  cleanupFee?: number;
+  vehicleDamageFee?: number;
   bookingFee: number;
-  discountType: 'senior' | 'military' | 'vip' | null;
+  discountType: 'senior' | 'military' | 'vip' | 'mjsdds' | null;
   isVipRide?: boolean;
+  isMjsddsRide?: boolean;
   discountAmount: number;
   cardProcessingFee: number;
   tipAmount: number;
@@ -337,6 +360,9 @@ export interface RideRecord {
   refundIssuedAt?: string | null;
   receiptNumber?: string | null;
   refundReceiptNumber?: string | null;
+  receiptSentAt?: string | null;
+  receiptSmsStatus?: 'sent' | 'not_configured' | 'failed' | 'no_phone' | null;
+  receiptEmailStatus?: 'sent' | 'not_configured' | 'failed' | 'no_email' | null;
   adminAdjustedNote: string | null;
   rating: number | null;
   ratingComment: string | null;
@@ -352,7 +378,12 @@ export interface CancellationLog {
   riderId: string;
   riderName: string;
   pickupAddress: string;
-  reason: 'no_child_seat' | 'no_show' | 'rider_cancelled';
+  reason:
+    | 'no_child_seat'
+    | 'no_show'
+    | 'rider_cancelled'
+    | 'rider_cancelled_in_motion'
+    | 'rider_requested_after_arrival';
   childrenWithoutSeat?: number;
   attemptedEntryWithoutSeat?: boolean;
   isOutOfRange: boolean;
@@ -365,6 +396,28 @@ export interface CancellationLog {
   reviewedAt: string | null;
   adminNotes: string | null;
   createdAt: string;
+}
+
+export interface IncidentChargeRecord {
+  id: string;
+  rideId: string;
+  riderId: string;
+  riderName: string;
+  driverId: string | null;
+  driverName: string | null;
+  type: 'cleanup' | 'vehicle_damage';
+  status: 'reported' | 'charged' | 'unpaid_blocked';
+  driverNotes: string;
+  vendorName: string | null;
+  quoteNotes: string | null;
+  amount: number;
+  driverShare: number;
+  companyShare: number;
+  squarePaymentId: string | null;
+  createdAt: string;
+  chargedAt: string | null;
+  chargedByAdminId: string | null;
+  chargedByAdminName: string | null;
 }
 
 export interface ChatMessage {
@@ -422,14 +475,6 @@ export interface SettlementRecord {
   createdAt: string;
 }
 
-export interface SquarePublicConfig {
-  configured: boolean;
-  applicationId: string | null;
-  locationId: string | null;
-  environment: 'sandbox' | 'production' | 'unconfigured';
-  locationName?: string | null;
-}
-
 export interface EmployeeOption {
   id: string;
   name: string;
@@ -450,7 +495,10 @@ export interface FareQuoteInput {
   seniorDiscount?: boolean;
   militaryDiscount?: boolean;
   isVip?: boolean;
+  isMjsdds?: boolean;
+  mjsddsDiscountAmount?: number;
   waitMinutes?: number;
+  needsCarSeat?: boolean;
   isSupervisorVetSrDriver?: boolean;
 }
 
@@ -469,15 +517,20 @@ export interface FareQuoteResult {
   baseMileageFee: number;
   baseTimeFee: number;
   pickupDistanceFee: number;
+  pickupZoneFee: number;
+  dropoffZoneFee: number;
   outOfRangeFee: number;
   outOfRangeLabel: string | null;
+  carSeatFee: number;
   bookingFee: number;
   waitFee: number;
-  discountType: 'senior' | 'military' | 'vip' | null;
+  estimatedTripFare: number;
+  discountType: 'senior' | 'military' | 'vip' | 'mjsdds' | null;
   discountAmount: number;
   isSeniorOrVeteranFare?: boolean;
   isSupervisorVetSrFullPayout?: boolean;
   isVipFullDriverPayout?: boolean;
+  isMjsddsFullDriverPayout?: boolean;
   companyAssumedCharityFees?: number;
   flatFirst30Fee?: number;
   extraMilesOver30?: number;
@@ -488,6 +541,7 @@ export interface FareQuoteResult {
   subtotalBeforeCardFeeAndTip: number;
   cardProcessingFee: number;
   tipAmount: number;
+  cashRoundingDelta?: number;
   totalFare: number;
   driverShare: number;
   companyShare: number;
@@ -522,12 +576,12 @@ export interface AppStateSnapshot {
   serverTime: string;
   businessDate: string;
   companyContact: string;
-  sandboxMode?: boolean;
   users: UserAccount[];
   drivers: DriverProfile[];
   rides: RideRecord[];
   blockedAddresses: BlockedAddress[];
   cancellationLogs: CancellationLog[];
+  incidentCharges?: IncidentChargeRecord[];
   chatMessages: ChatMessage[];
   chatSessions: ChatSession[];
   settlements: SettlementRecord[];
@@ -546,7 +600,7 @@ export interface AppStateSnapshot {
   }>;
 }
 
-export type AdminTransactionRange = '90d' | '12m';
+export type AdminTransactionRange = 'daily' | '90d' | '12m';
 
 export type AdminTransactionType = 'ride_payment' | 'refund' | 'driver_payout';
 
@@ -582,6 +636,7 @@ export interface AdminTransactionRecord {
 export interface AdminTransactionsResponse {
   ok: boolean;
   range: AdminTransactionRange;
+  businessDate?: string;
   isMainAdmin: boolean;
   retentionDays: number;
   cutoffDate: string;
@@ -595,17 +650,37 @@ export interface AdminTransactionsResponse {
   transactions: AdminTransactionRecord[];
 }
 
+export interface SquarePublicConfig {
+  configured: boolean;
+  environment: 'production';
+  applicationId: string | null;
+  locationId: string | null;
+  locationName: string | null;
+  sdkUrl: string;
+  environmentMismatch?: boolean;
+  missingFields?: string[];
+  error?: string | null;
+}
+
 export interface LaunchReadinessSnapshot {
   ok: boolean;
-  sandboxMode: boolean;
+  payments: {
+    cardCheckoutEnabled: boolean;
+    payoutMode: 'manual';
+  };
   square: {
     configured: boolean;
-    environment: 'sandbox' | 'production' | 'unconfigured';
+    connected: boolean;
+    environment: 'production';
     hasAccessToken: boolean;
     hasApplicationId: boolean;
+    hasLocationId: boolean;
+    hasEnvironment: boolean;
     locationId: string | null;
     locationName: string | null;
-    payoutMode: 'manual';
+    cardProcessingEnabled: boolean;
+    environmentMismatch: boolean;
+    error: string | null;
   };
   appUrl: {
     configured: boolean;
@@ -646,20 +721,5 @@ export interface LaunchReadinessSnapshot {
       transactions: number;
     };
     ephemeralHostingWarning: boolean;
-  };
-  sandboxCleanup: {
-    protectedAccounts: Array<{
-      id: string;
-      name: string;
-      role: UserRole;
-      hasDriverProfile: boolean;
-    }>;
-    removableRidersCount: number;
-    removableDriversCount: number;
-    removableOtherUsersCount: number;
-    removableRidesCount: number;
-    removableBlocksCount: number;
-    removableSettlementsCount: number;
-    removableChatsCount: number;
   };
 }

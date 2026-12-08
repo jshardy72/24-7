@@ -514,7 +514,10 @@ export function getNavAppLabel(navApp: NavAppPreference): string {
 }
 
 /**
- * Computes live 5-minute free countdown & accruing $0.75/min wait charge.
+ * Computes live free-wait countdown & accruing $0.75/min wait charge.
+ * On scheduled rides where the driver arrives early, ALL extra minutes before
+ * `scheduledFor` PLUS the 5 free minutes after `scheduledFor` are free and tick
+ * down live together (e.g., 10 min early + 5 free min = 15:00 live countdown).
  */
 export function computeLiveWaitTimer(
   arrivedAtIso: string | null | undefined,
@@ -527,6 +530,11 @@ export function computeLiveWaitTimer(
   billableMinutes: number;
   liveWaitFee: number;
   formattedCountdown: string;
+  isEarlyScheduledArrival: boolean;
+  earlyArrivalSeconds: number;
+  earlyArrivalMinutes: number;
+  totalFreeMinutes: number;
+  freeWaitEndsAtMs: number | null;
 } {
   if (!arrivedAtIso) {
     return {
@@ -536,20 +544,33 @@ export function computeLiveWaitTimer(
       billableMinutes: 0,
       liveWaitFee: 0,
       formattedCountdown: '05:00',
+      isEarlyScheduledArrival: false,
+      earlyArrivalSeconds: 0,
+      earlyArrivalMinutes: 0,
+      totalFreeMinutes: FREE_WAIT_MINUTES,
+      freeWaitEndsAtMs: null,
     };
   }
 
-  let startMs = new Date(arrivedAtIso).getTime();
-  if (scheduledForIso) {
-    const schedMs = new Date(scheduledForIso).getTime();
-    if (schedMs > startMs) startMs = schedMs;
-  }
+  const arrivedMs = new Date(arrivedAtIso).getTime();
+  const schedMs = scheduledForIso ? new Date(scheduledForIso).getTime() : NaN;
+  const isEarlyScheduledArrival = Number.isFinite(schedMs) && schedMs > arrivedMs;
+  const earlyArrivalSeconds = isEarlyScheduledArrival
+    ? Math.max(0, Math.round((schedMs - arrivedMs) / 1000))
+    : 0;
+  const earlyArrivalMinutes = isEarlyScheduledArrival
+    ? Math.max(1, Math.round(earlyArrivalSeconds / 60))
+    : 0;
 
-  const elapsedSeconds = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  const billingBaseMs = isEarlyScheduledArrival ? schedMs : arrivedMs;
   const freeTotalSec = FREE_WAIT_MINUTES * 60;
-  const freeRemainingSeconds = Math.max(0, freeTotalSec - elapsedSeconds);
-  const isChargingWait = elapsedSeconds > freeTotalSec;
-  const overSeconds = Math.max(0, elapsedSeconds - freeTotalSec);
+  const freeWaitEndsAtMs = billingBaseMs + freeTotalSec * 1000;
+  const totalFreeMinutes = Math.round((earlyArrivalSeconds + freeTotalSec) / 60);
+
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - arrivedMs) / 1000));
+  const freeRemainingSeconds = Math.max(0, Math.floor((freeWaitEndsAtMs - nowMs) / 1000));
+  const overSeconds = Math.max(0, Math.floor((nowMs - freeWaitEndsAtMs) / 1000));
+  const isChargingWait = nowMs > freeWaitEndsAtMs && overSeconds > 0;
   const billableMinutes = isChargingWait ? Math.ceil(overSeconds / 60) : 0;
   const liveWaitFee = round2(billableMinutes * WAIT_RATE_PER_MIN);
 
@@ -564,5 +585,10 @@ export function computeLiveWaitTimer(
     billableMinutes,
     liveWaitFee,
     formattedCountdown: `${mm}:${ss}`,
+    isEarlyScheduledArrival,
+    earlyArrivalSeconds,
+    earlyArrivalMinutes,
+    totalFreeMinutes,
+    freeWaitEndsAtMs,
   };
 }

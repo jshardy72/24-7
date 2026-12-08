@@ -12,7 +12,14 @@ import {
   X,
 } from 'lucide-react';
 import type { AppStateSnapshot, UserRole } from './shared/types';
-import { canDriverReceiveRide, isScheduledRideReadyForDispatch } from './shared/pricing';
+import {
+  canDriverReceiveRide,
+  getRideStatusLifecycleRank,
+  isRideStatusTerminal,
+  isScheduledRideIn15MinRedispatchWindow,
+  isScheduledRidePastExpired,
+  isScheduledRideReadyForDispatch,
+} from './shared/pricing';
 import { RiderView } from './components/RiderView';
 import { RiderAuthGate, type RiderAuthSession } from './components/RiderAuthGate';
 import { DriverView } from './components/DriverView';
@@ -38,20 +45,30 @@ import { usePhoneOrientation } from './hooks/usePhoneOrientation';
 import { useStayAwake } from './hooks/useStayAwake';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
+import { PublicLandingSimulator } from './components/PublicLandingSimulator';
+import { getSessionRequestHeaders } from './utils/sessionHeaders';
 
-type AppWorkspace = 'rider' | 'driver' | 'admin';
+type AppWorkspace = 'home' | 'rider' | 'driver' | 'admin';
 
 export default function App() {
-  // Detect deep link from QR code (?app=driver, ?app=rider, ?app=admin)
+  // Detect deep link from QR code (?app=driver, ?app=rider, ?app=admin); default front page is Price Estimator ('home')
   const initialWorkspace = useMemo<AppWorkspace>(() => {
-    if (typeof window === 'undefined') return 'rider';
+    if (typeof window === 'undefined') return 'home';
     const params = new URLSearchParams(window.location.search);
     const appParam = params.get('app');
     if (appParam === 'driver' || appParam === 'carplay' || appParam === 'androidplay') {
       return 'driver';
     }
     if (appParam === 'admin') return 'admin';
-    return 'rider';
+    if (appParam === 'rider' || appParam === 'signup') return 'rider';
+    return 'home';
+  }, []);
+
+  const initialRiderAuthTab = useMemo<'login' | 'signup'>(() => {
+    if (typeof window === 'undefined') return 'login';
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('app') === 'signup' || params.get('mode') === 'signup') return 'signup';
+    return 'login';
   }, []);
 
   const autoInstallPlatform = useMemo<'ios' | 'android' | null>(() => {
@@ -64,6 +81,8 @@ export default function App() {
   }, []);
 
   const [workspace, setWorkspace] = useState<AppWorkspace>(initialWorkspace);
+  const [riderAuthInitialTab, setRiderAuthInitialTab] =
+    useState<'login' | 'signup'>(initialRiderAuthTab);
   const phone = usePhoneOrientation();
   const isPhoneCompact = phone.isPhone && workspace !== 'admin';
 
@@ -96,12 +115,16 @@ export default function App() {
             ? '24/7 Admin — 24/7 Rides'
             : '24/7 Rides — Mansfield, Ohio';
 
-    if (workspace === 'rider' || workspace === 'driver' || workspace === 'admin') {
-      const url = new URL(window.location.href);
-      if (url.searchParams.get('app') !== workspace) {
-        url.searchParams.set('app', workspace);
+    const url = new URL(window.location.href);
+    if (workspace === 'home') {
+      if (url.searchParams.has('app') || url.searchParams.has('mode')) {
+        url.searchParams.delete('app');
+        url.searchParams.delete('mode');
         window.history.replaceState(null, '', url.pathname + url.search + url.hash);
       }
+    } else if (url.searchParams.get('app') !== workspace) {
+      url.searchParams.set('app', workspace);
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
     }
   }, [workspace]);
 
@@ -123,12 +146,31 @@ export default function App() {
   const [qrOpen, setQrOpen] = useState(false);
   const [qrDefaultTab, setQrDefaultTab] = useState<QRShareTab>('website');
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
-  const { user: firebaseUser } = useFirebase();
+  const {
+    user: firebaseUser,
+    isCloudAdminVerified,
+    cloudScheduledRides,
+    cloudScheduledRidesLoaded,
+    saveCloudScheduledRideRecord,
+  } = useFirebase();
+
+  const cloudTerminalScheduledRideIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const sr of cloudScheduledRides) {
+      if (sr.rideId && isRideStatusTerminal(sr.status)) {
+        ids.add(sr.rideId);
+      }
+    }
+    return ids;
+  }, [cloudScheduledRides]);
+
+  const syncedTerminalToCloudRef = useRef<Set<string>>(new Set());
+  const syncedTerminalFromCloudRef = useRef<Set<string>>(new Set());
 
   const roleForFetch: UserRole =
     workspace === 'admin' && adminAuth && !adminAuth.mustChangePassword
       ? adminAuth.role
-      : workspace === 'rider'
+      : workspace === 'rider' || workspace === 'home'
         ? 'rider'
         : 'driver';
 
@@ -175,39 +217,58 @@ export default function App() {
     }
   }, []);
 
-  const restoreSessionFromServer = useCallback(async (maxAttempts = 3) => {
+  const restoreSessionFromServer = useCallback(async (maxAttempts = 6) => {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         const res = await fetch('/api/auth/restore-session', {
           credentials: 'same-origin',
           cache: 'no-store',
+          headers: getSessionRequestHeaders(),
         });
+        // Server rebooting / updating / cold-starting (5xx or 429) — retry cleanly instead of logging user out!
+        if (res.status >= 500 || res.status === 429) {
+          if (attempt < maxAttempts - 1) {
+            await new Promise((resolve) =>
+              window.setTimeout(resolve, Math.min(3500, 700 * (attempt + 1)))
+            );
+            continue;
+          }
+          return false;
+        }
         if (!res.ok) return false;
         const data = (await res.json()) as {
           driver?: DriverAuthSession | null;
           admin?: AdminAuthSession | null;
         } | null;
         if (data?.driver) {
-          setDriverAuth((prev) => prev ?? data.driver ?? null);
+          setDriverAuth((prev) => {
+            if (!prev) return data.driver ?? null;
+            return { ...prev, ...data.driver };
+          });
         }
         if (data?.admin) {
-          setAdminAuth((prev) => prev ?? data.admin ?? null);
+          setAdminAuth((prev) => {
+            if (!prev) return data.admin ?? null;
+            return { ...prev, ...data.admin };
+          });
         }
         return Boolean(data?.driver || data?.admin);
       } catch {
-        // Phone may still be reconnecting cellular/Wi-Fi after wake — retry cleanly
+        // Server reboot or phone still reconnecting cellular/Wi-Fi after wake — retry cleanly
         if (attempt < maxAttempts - 1) {
-          await new Promise((resolve) => window.setTimeout(resolve, 800 * (attempt + 1)));
+          await new Promise((resolve) =>
+            window.setTimeout(resolve, Math.min(3500, 750 * (attempt + 1)))
+          );
         }
       }
     }
     return false;
   }, []);
 
-  // Silently restore any active Driver or Admin session from HttpOnly keep-alive cookie on reload/tab-wake
+  // Silently restore any active Driver or Admin session from HttpOnly keep-alive cookie on reload/tab-wake/reboot
   useEffect(() => {
     let active = true;
-    restoreSessionFromServer(3).finally(() => {
+    restoreSessionFromServer(6).finally(() => {
       if (active) setRestoringSession(false);
     });
     return () => {
@@ -282,9 +343,9 @@ export default function App() {
               method: 'POST',
               credentials: 'same-origin',
               cache: 'no-store',
-              headers: {
+              headers: getSessionRequestHeaders({
                 Authorization: `Bearer ${tok}`,
-              },
+              }),
             });
             if (res.ok) {
               const data = (await res.json()) as { appVersion?: string };
@@ -293,10 +354,10 @@ export default function App() {
               }
             } else if (res.status === 401) {
               // Attempt silent cookie-backed session healing before ever letting a session lapse
-              await restoreSessionFromServer(1);
+              await restoreSessionFromServer(2);
             }
           } catch {
-            // Transient network blip — never log user out on temporary offline drop
+            // Transient network blip or server reboot — never log user out on temporary offline drop
           }
         })
       );
@@ -341,7 +402,7 @@ export default function App() {
     fetchState();
   }, [fetchState, roleForFetch, riderAuth, driverAuth, adminAuth]);
 
-  // Live Mode authentication is permanently enforced across Rider, Driver, and Admin portals (Sandbox Mode deactivated).
+  // Full password authentication is always enforced across Rider, Driver, and Admin portals.
 
   // Real-time WebSocket subscription with 25s ping/pong keep-alive & instant wake reconnect
   useEffect(() => {
@@ -368,6 +429,12 @@ export default function App() {
             }
           }
         }, 25_000);
+        // Whenever the server reconnects after a reboot or update, refresh live state and silently heal/re-confirm sessions
+        void fetchState();
+        void sendKeepAliveRef.current();
+        if (!currentDriverIdRef.current) {
+          void restoreSessionFromServer(2);
+        }
       };
       ws.onmessage = (event) => {
         try {
@@ -448,7 +515,7 @@ export default function App() {
       if (pingTimer) window.clearInterval(pingTimer);
       if (ws) ws.close();
     };
-  }, [fetchState]);
+  }, [fetchState, restoreSessionFromServer]);
 
   const riders = useMemo(
     () => (state ? state.users.filter((u) => u.role === 'rider') : []),
@@ -477,10 +544,18 @@ export default function App() {
     return admins.find((a) => a.id === adminAuth.adminId) || null;
   }, [state, adminAuth]);
 
-  // 10-second dispatch clock so scheduled rides automatically alert drivers right at T-30 min before pickup
+  // 10-second dispatch clock so scheduled rides automatically alert drivers & riders right at T-15 min (and lead window)
   const [dispatchNowMs, setDispatchNowMs] = useState<number>(() => Date.now());
   const hasPendingScheduledRides = useMemo(
-    () => Boolean(state?.rides.some((r) => r.status === 'requested' && r.isScheduled && r.scheduledFor)),
+    () =>
+      Boolean(
+        state?.rides.some(
+          (r) =>
+            r.isScheduled &&
+            r.scheduledFor &&
+            ['requested', 'accepted', 'queued'].includes(r.status)
+        )
+      ),
     [state?.rides]
   );
   useEffect(() => {
@@ -491,27 +566,66 @@ export default function App() {
   }, [hasPendingScheduledRides]);
 
   // Determine if current authenticated Driver should receive full-screen flashing incoming ride alert
+  // STRICT #1 PRIORITY: 15-minute scheduled ride redispatches ALWAYS surface first (even if driver is on another ride)
   const incomingRideForDriver = useMemo(() => {
     if (!state || !currentDriver || !driverAuth || driverAuth.mustChangePassword) return null;
     if (workspace !== 'driver') return null;
     if (!currentDriver.isApproved) return null;
     if (currentDriver.status !== 'available' && currentDriver.status !== 'on_ride') return null;
-    if (currentDriver.activeRideId && currentDriver.queuedRideId) return null;
 
-    return (
-      state.rides.find((r) => {
-        if (r.status !== 'requested') return false;
-        if (r.declinedByDriverIds.includes(currentDriver.userId)) return false;
-        // Scheduled rides only enter active dispatch 30 minutes prior to pickup so a driver is never late
-        if (r.isScheduled && !isScheduledRideReadyForDispatch(r, dispatchNowMs)) return false;
-        // Enforce 2-checkmark onboarding queue rules:
-        // - Regular-only drivers NEVER receive VIP/Senior/Veteran rides
-        // - Only Jack, Mandi, or drivers with BOTH Driver + VIP Rides checked receive VIP rides
-        if (!canDriverReceiveRide(currentDriver, r)) return false;
-        if (r.requestedDriverId) {
-          if (r.requestedDriverId === currentDriver.userId) return true;
-          // If the chosen driver is offline, ineligible, already declined, or pickup is <=15m away,
-          // automatically fall back to the first available eligible driver so a driver is never late!
+    // 1. Check for ANY assigned scheduled ride in the 15-minute pre-pickup redispatch window not yet acknowledged by this driver
+    const assigned15mRedispatch = state.rides
+      .filter(
+        (r) =>
+          r.isScheduled &&
+          r.scheduledFor &&
+          !cloudTerminalScheduledRideIds.has(r.id) &&
+          r.driverId === currentDriver.userId &&
+          ['requested', 'accepted', 'queued'].includes(r.status) &&
+          isScheduledRideIn15MinRedispatchWindow(r, dispatchNowMs) &&
+          !r.scheduledRedispatch15mDriverAckAt
+      )
+      .sort(
+        (a, b) =>
+          Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt)
+      );
+    if (assigned15mRedispatch.length > 0) {
+      return assigned15mRedispatch[0];
+    }
+
+    const currentQueuedRide = currentDriver.queuedRideId
+      ? state.rides.find((r) => r.id === currentDriver.queuedRideId) || null
+      : null;
+    const queueFullWithScheduled = Boolean(
+      currentDriver.activeRideId && currentDriver.queuedRideId && currentQueuedRide?.isScheduled
+    );
+
+    const candidates = state.rides.filter((r) => {
+      if (r.status !== 'requested') return false;
+      if (cloudTerminalScheduledRideIds.has(r.id)) return false;
+      if (r.declinedByDriverIds.includes(currentDriver.userId)) return false;
+      if (!canDriverReceiveRide(currentDriver, r)) return false;
+
+      if (r.isScheduled && r.scheduledFor) {
+        // Never flash or re-dispatch past/expired scheduled rides when signing in on another device
+        if (isScheduledRidePastExpired(r, dispatchNowMs)) return false;
+        // Scheduled rides can bump a non-scheduled queued ride, so only skip if queue is already filled with another scheduled ride
+        if (queueFullWithScheduled) return false;
+        const minsUntilPickup = (Date.parse(r.scheduledFor) - dispatchNowMs) / 60_000;
+        const in15mWindow = isScheduledRideIn15MinRedispatchWindow(r, dispatchNowMs);
+        // Already accepted onto a driver's schedule: stay quiet until distance-based active dispatch or 15-min redispatch window opens!
+        if (r.scheduledAccepted && r.driverId) {
+          if (!in15mWindow && !isScheduledRideReadyForDispatch(r, dispatchNowMs)) return false;
+          if (r.driverId !== currentDriver.userId) {
+            const assigned = state.drivers.find((d) => d.userId === r.driverId);
+            const assignedOnline =
+              assigned && (assigned.status === 'available' || assigned.status === 'on_ride');
+            if (assignedOnline && minsUntilPickup > 15) return false;
+          }
+          return true;
+        }
+        // Unaccepted scheduled ride: FIRST PRIORITY — dispatch immediately upon booking to available drivers!
+        if (r.requestedDriverId && r.requestedDriverId !== currentDriver.userId) {
           const chosen = state.drivers.find((d) => d.userId === r.requestedDriverId);
           const chosenCanTake =
             Boolean(chosen) &&
@@ -519,38 +633,196 @@ export default function App() {
             (chosen!.status === 'available' || chosen!.status === 'on_ride') &&
             !r.declinedByDriverIds.includes(r.requestedDriverId) &&
             canDriverReceiveRide(chosen!, r);
-          const minsUntilPickup =
-            r.isScheduled && r.scheduledFor
-              ? (Date.parse(r.scheduledFor) - dispatchNowMs) / 60_000
-              : Infinity;
-          if (chosenCanTake && !(r.isScheduled && minsUntilPickup <= 15)) {
-            return false;
-          }
-        }
-        const anyEligibleAvailableDrivers = state.drivers.some(
-          (d) => d.isApproved && d.status === 'available' && canDriverReceiveRide(d, r)
-        );
-        if (currentDriver.status === 'on_ride' && anyEligibleAvailableDrivers) {
-          return false;
+          if (chosenCanTake && minsUntilPickup > 15) return false;
         }
         return true;
-      }) || null
-    );
-  }, [state, currentDriver, driverAuth, workspace, dispatchNowMs]);
+      }
 
-  // Determine if current Rider (or Guest Rider in Rider workspace) should receive full-screen flashing arrival alert
+      // Regular non-scheduled rides cannot be offered if driver already has 1 active + 1 queued ride
+      if (currentDriver.activeRideId && currentDriver.queuedRideId) return false;
+
+      if (r.requestedDriverId && r.requestedDriverId !== currentDriver.userId) {
+        const chosen = state.drivers.find((d) => d.userId === r.requestedDriverId);
+        const chosenCanTake =
+          Boolean(chosen) &&
+          Boolean(chosen!.isApproved) &&
+          (chosen!.status === 'available' || chosen!.status === 'on_ride') &&
+          !r.declinedByDriverIds.includes(r.requestedDriverId) &&
+          canDriverReceiveRide(chosen!, r);
+        if (chosenCanTake) return false;
+      }
+      const anyEligibleAvailableDrivers = state.drivers.some(
+        (d) => d.isApproved && d.status === 'available' && canDriverReceiveRide(d, r)
+      );
+      if (currentDriver.status === 'on_ride' && anyEligibleAvailableDrivers) {
+        return false;
+      }
+      return true;
+    });
+
+    if (candidates.length === 0) return null;
+    // Strict First-Priority Sorting:
+    // 0. 15-min scheduled redispatches (assigned or urgent)
+    // 1. Active scheduled pickups ready to head out NOW
+    // 2. Newly booked unaccepted scheduled rides (immediate advance accept)
+    // 3. Regular on-demand rides
+    candidates.sort((a, b) => {
+      const rank = (r: typeof a) => {
+        if (r.isScheduled && isScheduledRideIn15MinRedispatchWindow(r, dispatchNowMs)) return 0;
+        if (r.isScheduled && r.scheduledAccepted) return 1;
+        if (r.isScheduled) return 2;
+        return 3;
+      };
+      const diff = rank(a) - rank(b);
+      if (diff !== 0) return diff;
+      return Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt);
+    });
+    return candidates[0];
+  }, [state, currentDriver, driverAuth, workspace, dispatchNowMs, cloudTerminalScheduledRideIds]);
+
+  // Keep completed/cancelled scheduled rides synchronized across Phone & Computer even without opening Admin Portal
+  useEffect(() => {
+    if (!isCloudAdminVerified || !cloudScheduledRidesLoaded || !state) return;
+    const cloudById = new Map(cloudScheduledRides.map((c) => [c.rideId, c]));
+
+    // 1. If a scheduled ride was just completed/cancelled on this device (e.g. phone Driver Console),
+    // immediately mirror that terminal status to Cloud Firestore so other devices stop dispatching it.
+    const terminalLocalToMirror = state.rides.filter((r) => {
+      if (!r.isScheduled || !isRideStatusTerminal(r.status)) return false;
+      const existingCloud = cloudById.get(r.id);
+      if (existingCloud && getRideStatusLifecycleRank(existingCloud.status) >= getRideStatusLifecycleRank(r.status)) {
+        return false;
+      }
+      const key = `${r.id}|${r.status}`;
+      return !syncedTerminalToCloudRef.current.has(key);
+    });
+
+    if (terminalLocalToMirror.length > 0) {
+      void (async () => {
+        for (const r of terminalLocalToMirror) {
+          const key = `${r.id}|${r.status}`;
+          syncedTerminalToCloudRef.current.add(key);
+          const ok = await saveCloudScheduledRideRecord({
+            rideId: r.id,
+            riderId: r.riderId,
+            riderName: r.riderName,
+            riderPhone: r.riderPhone,
+            isGuest: r.isGuest,
+            driverId: r.driverId || '',
+            driverName: r.driverName || '',
+            requestedDriverId: r.requestedDriverId || '',
+            pickupAddress: r.pickupAddress,
+            pickupLat: r.pickupLat,
+            pickupLng: r.pickupLng,
+            dropoffAddress: r.dropoffAddress,
+            dropoffLat: r.dropoffLat,
+            dropoffLng: r.dropoffLng,
+            scheduledFor: r.scheduledFor || r.createdAt,
+            scheduledAccepted: Boolean(r.scheduledAccepted),
+            scheduledAcceptedAt: r.scheduledAcceptedAt || '',
+            scheduledDispatchLeadMinutes: r.scheduledDispatchLeadMinutes || 30,
+            status: r.status,
+            paymentMethod: r.paymentMethod,
+            distanceMiles: r.distanceMiles,
+            durationMinutes: r.durationMinutes,
+            pickupDistanceFromMansfield: r.pickupDistanceFromMansfield,
+            dropoffDistanceFromMansfield: r.dropoffDistanceFromMansfield,
+            baseMileageFee: Number(r.baseMileageFee || 0),
+            baseTimeFee: Number(r.baseTimeFee || 0),
+            pickupZoneFee: Number(r.pickupZoneFee || 0),
+            dropoffZoneFee: Number(r.dropoffZoneFee || 0),
+            needsCarSeat: Boolean(r.needsCarSeat),
+            carSeatFee: Number(r.carSeatFee || 0),
+            outOfRangeFee: Number(r.outOfRangeFee || 0),
+            bookingFee: Number(r.bookingFee || 0),
+            discountType: r.discountType || '',
+            discountAmount: Number(r.discountAmount || 0),
+            tipAmount: Number(r.tipAmount || 0),
+            totalFare: Number(r.totalFare || 0),
+            driverShare: Number(r.driverShare || 0),
+            companyShare: Number(r.companyShare || 0),
+            receiptNumber: r.receiptNumber || '',
+            businessDate: r.businessDate || '',
+            bookedAt: r.createdAt,
+          });
+          if (!ok) {
+            syncedTerminalToCloudRef.current.delete(key);
+          }
+        }
+      })();
+    }
+
+    // 2. If Cloud Firestore already marks a scheduled ride completed/cancelled while this server still has it open,
+    // immediately push that terminal status into this server's DB when an Admin session is active.
+    if (adminAuth?.token && !adminAuth.mustChangePassword) {
+      const localById = new Map(state.rides.map((r) => [r.id, r]));
+      const terminalCloudToPull = cloudScheduledRides.filter((rec) => {
+        if (!rec.rideId || !isRideStatusTerminal(rec.status)) return false;
+        const localRide = localById.get(rec.rideId);
+        if (!localRide || isRideStatusTerminal(localRide.status)) return false;
+        const key = `${rec.rideId}|${rec.status}`;
+        return !syncedTerminalFromCloudRef.current.has(key);
+      });
+      if (terminalCloudToPull.length > 0) {
+        for (const rec of terminalCloudToPull) {
+          syncedTerminalFromCloudRef.current.add(`${rec.rideId}|${rec.status}`);
+        }
+        void fetch('/api/admin/scheduled-rides/sync-from-cloud', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: getSessionRequestHeaders({
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminAuth.token}`,
+          }),
+          body: JSON.stringify({ records: terminalCloudToPull }),
+        })
+          .then((resp) => {
+            if (resp.ok) void fetchState();
+          })
+          .catch(() => {});
+      }
+    }
+  }, [
+    isCloudAdminVerified,
+    cloudScheduledRidesLoaded,
+    cloudScheduledRides,
+    state,
+    adminAuth,
+    saveCloudScheduledRideRecord,
+    fetchState,
+  ]);
+
+  // Determine if current Rider (or Guest Rider in Rider workspace) should receive full-screen flashing alert:
+  // 1) Driver has arrived at pickup (status === 'arrived' && !riderOnWayOut)
+  // 2) Permanent 15-Minute Scheduled Ride Redispatch (within 15 min of pickup && !scheduledRedispatch15mRiderAckAt)
   const arrivedRideForRider = useMemo(() => {
     if (!state || workspace !== 'rider') return null;
     if (!currentRider && !riderGuestMode) return null;
-    return (
-      state.rides.find(
-        (r) =>
-          ((currentRider && r.riderId === currentRider.id) || (riderGuestMode && r.isGuest)) &&
-          r.status === 'arrived' &&
-          !r.riderOnWayOut
-      ) || null
+    const isMyRide = (r: AppStateSnapshot['rides'][number]) =>
+      (Boolean(currentRider) && r.riderId === currentRider!.id) || (riderGuestMode && r.isGuest);
+
+    const arrived = state.rides.find(
+      (r) => isMyRide(r) && r.status === 'arrived' && !r.riderOnWayOut
     );
-  }, [state, currentRider, riderGuestMode, workspace]);
+    if (arrived) return arrived;
+
+    const scheduled15m = state.rides
+      .filter(
+        (r) =>
+          isMyRide(r) &&
+          r.isScheduled &&
+          r.scheduledFor &&
+          !cloudTerminalScheduledRideIds.has(r.id) &&
+          ['requested', 'accepted', 'queued'].includes(r.status) &&
+          isScheduledRideIn15MinRedispatchWindow(r, dispatchNowMs) &&
+          !r.scheduledRedispatch15mRiderAckAt
+      )
+      .sort(
+        (a, b) =>
+          Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt)
+      );
+    return scheduled15m[0] || null;
+  }, [state, currentRider, riderGuestMode, workspace, dispatchNowMs, cloudTerminalScheduledRideIds]);
 
   // Driver active ride (used for Supervisor Chat ride reference)
   const driverActiveRide = useMemo(() => {
@@ -601,7 +873,7 @@ export default function App() {
         const res = await fetch('/api/auth/driver-logout', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { Authorization: `Bearer ${driverAuth.token}` },
+          headers: getSessionRequestHeaders({ Authorization: `Bearer ${driverAuth.token}` }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -631,7 +903,7 @@ export default function App() {
         await fetch('/api/auth/admin-logout', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { Authorization: `Bearer ${adminAuth.token}` },
+          headers: getSessionRequestHeaders({ Authorization: `Bearer ${adminAuth.token}` }),
         });
       } catch {
         // Best-effort sign-out
@@ -649,10 +921,10 @@ export default function App() {
     const res = await fetch('/api/admin/driver-session', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: {
+      headers: getSessionRequestHeaders({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${adminAuth.token}`,
-      },
+      }),
       body: JSON.stringify({ adminId: currentAdmin.id }),
     });
     if (res.ok) {
@@ -692,7 +964,7 @@ export default function App() {
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setWorkspace('rider')}
+            onClick={() => setWorkspace('home')}
             className="flex items-center gap-2 text-left whitespace-nowrap shrink-0 cursor-pointer"
           >
             <img
@@ -714,11 +986,12 @@ export default function App() {
           {/* Zone 2: Concise Single-Line Workspace Navigation Links */}
           <nav
             className={`flex items-center ${
-              isPhoneCompact ? 'gap-3.5 text-xs sm:text-sm' : 'gap-5 sm:gap-7 text-sm'
+              isPhoneCompact ? 'gap-3 text-xs sm:text-sm' : 'gap-5 sm:gap-7 text-sm'
             } font-semibold text-slate-600 overflow-x-auto`}
           >
             {(
               [
+                { id: 'home', label: 'Price Estimator' },
                 { id: 'rider', label: 'Rider App' },
                 { id: 'driver', label: 'Driver App' },
                 { id: 'admin', label: 'Admin App' },
@@ -727,7 +1000,10 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setWorkspace(item.id)}
+                onClick={() => {
+                  if (item.id === 'rider') setRiderAuthInitialTab('login');
+                  setWorkspace(item.id);
+                }}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
                   workspace === item.id
                     ? 'border-blue-700 text-blue-800 font-bold'
@@ -742,10 +1018,18 @@ export default function App() {
           {/* Zone 3: 1 Primary Action (Home Screen Shortcut Icon for Chrome & Safari) */}
           <div className="shrink-0">
             <PWAInstallButton
-              workspace={workspace}
+              workspace={workspace === 'home' ? 'rider' : workspace}
               autoPromptPlatform={autoInstallPlatform}
               onOpenQRModal={() => {
-                setQrDefaultTab(workspace === 'driver' ? 'driver' : 'rider');
+                setQrDefaultTab(
+                  workspace === 'driver'
+                    ? 'driver'
+                    : workspace === 'admin'
+                      ? 'admin'
+                      : workspace === 'home'
+                        ? 'website'
+                        : 'rider'
+                );
                 setQrOpen(true);
               }}
             />
@@ -1005,14 +1289,34 @@ export default function App() {
       >
         {workspace !== 'admin' && !(phone.isPhone && phone.isLandscape) && (
           <MobileAppInstallBanner
-            workspace={workspace}
+            workspace={workspace === 'home' ? 'rider' : workspace}
             onOpenQRModal={() => {
-              setQrDefaultTab(workspace === 'driver' ? 'driver' : 'rider');
+              setQrDefaultTab(
+                workspace === 'driver' ? 'driver' : workspace === 'home' ? 'website' : 'rider'
+              );
               setQrOpen(true);
             }}
           />
         )}
-        {loading || !state ? (
+        {workspace === 'home' ? (
+          <PublicLandingSimulator
+            onOpenRiderSignUp={() => {
+              setRiderAuthInitialTab('signup');
+              setRiderGuestMode(false);
+              setWorkspace('rider');
+            }}
+            onOpenRiderApp={() => {
+              setRiderAuthInitialTab('login');
+              setWorkspace('rider');
+            }}
+            onOpenDriverApp={() => setWorkspace('driver')}
+            onOpenAdminApp={() => setWorkspace('admin')}
+            onOpenQR={() => {
+              setQrDefaultTab('website');
+              setQrOpen(true);
+            }}
+          />
+        ) : loading || !state ? (
           <div className="space-y-4">
             <div className="h-24 animate-pulse rounded-2xl bg-slate-200" />
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1025,6 +1329,7 @@ export default function App() {
             <RiderAuthGate
               auth={riderAuth}
               employees={state.employees}
+              initialTab={riderAuthInitialTab}
               onAuthenticated={(session) => {
                 setRiderGuestMode(false);
                 setRiderAuth(session);
@@ -1059,9 +1364,9 @@ export default function App() {
           )
         ) : workspace === 'driver' ? (
           !driverAuth || driverAuth.mustChangePassword || !currentDriver ? (
-            restoringSession ? (
+            restoringSession || (Boolean(driverAuth) && !driverAuth?.mustChangePassword && !currentDriver) ? (
               <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm font-bold text-slate-600 shadow-xs">
-                Restoring active Driver session...
+                {restoringSession ? 'Restoring active Driver session...' : 'Syncing Driver Console...'}
               </div>
             ) : (
               <DriverAuthGate
@@ -1098,9 +1403,9 @@ export default function App() {
           )
         ) : workspace === 'admin' ? (
           !adminAuth || adminAuth.mustChangePassword || !currentAdmin ? (
-            restoringSession ? (
+            restoringSession || (Boolean(adminAuth) && !adminAuth?.mustChangePassword && !currentAdmin) ? (
               <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm font-bold text-slate-600 shadow-xs">
-                Restoring active Admin session...
+                {restoringSession ? 'Restoring active Admin session...' : 'Syncing Admin Portal...'}
               </div>
             ) : (
               <AdminAuthGate
@@ -1207,7 +1512,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             <span className="font-bold text-slate-800">24/7 Rides</span>
             <span>·</span>
-            <span>Mansfield, Ohio (30-Mile Pickup Zone)</span>
+            <span>Mansfield, Ohio (20-Mile Pickup Zone)</span>
             <span>·</span>
             <button
               type="button"
@@ -1289,12 +1594,27 @@ export default function App() {
       {/* MANDATORY NON-DISABLEABLE FULL-SCREEN FLASHING ALERTS + CLASSIC IPHONE ALARM */}
       <DriverIncomingFlashOverlay
         ride={incomingRideForDriver}
+        driverHasActiveRide={Boolean(currentDriver?.activeRideId)}
+        driverActiveRideId={currentDriver?.activeRideId || null}
         onAccept={async (rideId) => {
           const acceptedRide = incomingRideForDriver;
-          await postJson(`/api/rides/${rideId}/accept`, { driverId: currentDriver?.userId }, true);
-          // Automatically launch Free Google Maps turn-by-turn directions to Pickup
-          // (auto-displays on Apple CarPlay on iOS & Android Auto on Android when attached)
-          if (acceptedRide) {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (driverAuth?.token) headers.Authorization = `Bearer ${driverAuth.token}`;
+          const res = await fetch(`/api/rides/${rideId}/accept`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers,
+            body: JSON.stringify({ driverId: currentDriver?.userId }),
+          });
+          const data = await res.json().catch(() => ({}));
+          await fetchState();
+          // Launch immediate Google Maps navigation only when ride is now the active 'accepted' pickup and not a past-expired ride
+          if (
+            res.ok &&
+            acceptedRide &&
+            data?.status === 'accepted' &&
+            !isScheduledRidePastExpired(acceptedRide)
+          ) {
             launchFreeGoogleMapsDirections({
               originLat: currentDriver?.lat,
               originLng: currentDriver?.lng,
@@ -1302,6 +1622,21 @@ export default function App() {
               lat: acceptedRide.pickupLat,
               lng: acceptedRide.pickupLng,
             });
+          } else if (res.ok && data?.status === 'queued') {
+            setGlobalNotice({
+              type: 'success',
+              message: acceptedRide?.isScheduled
+                ? 'Scheduled ride locked into your #1 Priority Queue! It will launch automatically right after your current drop-off.'
+                : 'Ride added to your next queue slot.',
+            });
+          } else if (res.ok && data?.status === 'scheduled_accepted') {
+            setGlobalNotice({
+              type: 'success',
+              message:
+                'Scheduled ride added to My Scheduled Rides! It will auto-redispatch 15 minutes before pickup with #1 priority so you are never late.',
+            });
+          } else if (!res.ok && data?.error) {
+            setGlobalNotice({ type: 'error', message: String(data.error) });
           }
         }}
         onDecline={(rideId) =>
@@ -1312,6 +1647,9 @@ export default function App() {
       <RiderArrivalFlashOverlay
         ride={arrivedRideForRider}
         onOnWayOut={(rideId) => postJson(`/api/rides/${rideId}/on-way-out`)}
+        onScheduledRiderOnWay={(rideId) =>
+          postJson(`/api/rides/${rideId}/scheduled-rider-on-way`)
+        }
       />
 
       {/* QR Code & Website / Firebase Web Link Share Modal */}

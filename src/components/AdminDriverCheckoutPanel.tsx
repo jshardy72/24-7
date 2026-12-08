@@ -3,20 +3,14 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
-  DollarSign,
   Lock,
   ShieldCheck,
   Unlock,
   X,
 } from 'lucide-react';
 import type { DriverProfile, SettlementRecord, UserAccount } from '../shared/types';
-import { CASH_PAYOUT_ATM_FEE, calculateDriverDailyNet } from '../shared/pricing';
-import {
-  canApproveCashOwedCheckout,
-  canApproveDriverPayoutCheckout,
-  isJackAdmin,
-  isMandiAdmin,
-} from '../shared/adminPermissions';
+import { calculateDriverDailyNet } from '../shared/pricing';
+import { canApproveCashOwedCheckout } from '../shared/adminPermissions';
 
 interface AdminDriverCheckoutPanelProps {
   activeAdmin: UserAccount;
@@ -30,7 +24,7 @@ interface AdminDriverCheckoutPanelProps {
   ) => Promise<{ ok: boolean; data?: unknown }>;
 }
 
-type CheckoutApprovalTarget =
+type CashCheckoutTarget =
   | {
       kind: 'driver';
       driver: DriverProfile;
@@ -38,12 +32,12 @@ type CheckoutApprovalTarget =
       tips: number;
       cash: number;
       net: number;
-      isCashOwed: boolean;
+      amountOwed: number;
     }
   | {
       kind: 'settlement';
       settlement: SettlementRecord;
-      isCashOwed: boolean;
+      amountOwed: number;
     };
 
 export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> = ({
@@ -53,65 +47,82 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
   settlements,
   callAdminApi,
 }) => {
-  const canPayDrivers = canApproveDriverPayoutCheckout(activeAdmin);
-  const canCheckoutCashOwed = canApproveCashOwedCheckout(activeAdmin);
-  const viewerIsJack = isJackAdmin(activeAdmin);
-  const viewerIsMandi = isMandiAdmin(activeAdmin);
+  const canAccessCashCheckout = canApproveCashOwedCheckout(activeAdmin);
 
-  const [approvalTarget, setApprovalTarget] = useState<CheckoutApprovalTarget | null>(null);
-  const [selectedPayoutMethod, setSelectedPayoutMethod] = useState<
-    'direct_settlement' | 'cash_pickup' | 'cash_paid_to_admin'
-  >('direct_settlement');
+  const [approvalTarget, setApprovalTarget] = useState<CashCheckoutTarget | null>(null);
   const [approvalChecked, setApprovalChecked] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  const driverRows = useMemo(() => {
-    return drivers.map((d) => {
-      const net = calculateDriverDailyNet(
-        d.dailyCreditEarned,
-        d.dailyTips,
-        d.dailyCashCollected
-      );
-      const isLocked = d.status === 'locked_cash_owed';
-      const isCashOwed = net < 0 || (net === 0 && isLocked);
-      const needsCheckout = net !== 0 || isLocked;
-      return { driver: d, net, isLocked, isCashOwed, needsCheckout };
-    });
+  const cashOwedRows = useMemo(() => {
+    return drivers
+      .map((d) => {
+        const net = calculateDriverDailyNet(
+          d.dailyCreditEarned,
+          d.dailyTips,
+          d.dailyCashCollected
+        );
+        const isLocked = d.status === 'locked_cash_owed';
+        const isCashOwed = net < 0 || isLocked;
+        const amountOwed = net < 0 ? Math.abs(net) : 0;
+        return { driver: d, net, isLocked, isCashOwed, amountOwed };
+      })
+      .filter((row) => row.isCashOwed)
+      .sort((a, b) => Number(b.isLocked) - Number(a.isLocked) || b.amountOwed - a.amountOwed);
   }, [drivers]);
 
+  const cashOwedSettlements = useMemo(() => {
+    return settlements.filter((s) => {
+      const isCashOwed = s.netAmount < 0 || s.payoutMethod === 'cash_paid_to_admin';
+      if (!isCashOwed) return false;
+      return s.businessDate === businessDate || s.status === 'pending';
+    });
+  }, [settlements, businessDate]);
+
   const summary = useMemo(() => {
-    let pendingCount = 0;
-    let totalOwedDrivers = 0;
-    let totalCashOwedAdmins = 0;
+    let totalCashOwed = 0;
+    let lockedCount = 0;
     let totalCredit = 0;
     let totalTips = 0;
-    let totalCash = 0;
-    for (const row of driverRows) {
+    let totalCash30 = 0;
+    for (const row of cashOwedRows) {
+      totalCashOwed += row.amountOwed;
+      if (row.isLocked) lockedCount += 1;
       totalCredit += row.driver.dailyCreditEarned;
       totalTips += row.driver.dailyTips;
-      totalCash += row.driver.dailyCashCollected;
-      if (row.needsCheckout) pendingCount += 1;
-      if (row.net > 0) totalOwedDrivers += row.net;
-      if (row.net < 0) totalCashOwedAdmins += Math.abs(row.net);
+      totalCash30 += row.driver.dailyCashCollected;
     }
-    const pendingSettlements = settlements.filter((s) => s.status === 'pending').length;
+    const pendingCashRequests = cashOwedSettlements.filter((s) => s.status === 'pending').length;
     return {
-      pendingCount,
-      totalOwedDrivers,
-      totalCashOwedAdmins,
-      totalCredit,
-      totalTips,
-      totalCash,
-      totalNet: calculateDriverDailyNet(totalCredit, totalTips, totalCash),
-      pendingSettlements,
+      owingDriversCount: cashOwedRows.length,
+      totalCashOwed: Math.round(totalCashOwed * 100) / 100,
+      lockedCount,
+      pendingCashRequests,
+      totalCredit: Math.round(totalCredit * 100) / 100,
+      totalTips: Math.round(totalTips * 100) / 100,
+      totalCash30: Math.round(totalCash30 * 100) / 100,
     };
-  }, [driverRows, settlements]);
+  }, [cashOwedRows, cashOwedSettlements]);
 
-  const openDriverApproval = (
+  if (!canAccessCashCheckout) {
+    return (
+      <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-center space-y-2">
+        <Lock className="h-8 w-8 mx-auto text-red-600" />
+        <h2 className="text-base font-extrabold text-red-950">
+          Restricted Access — Jack Hardy &amp; Mandi Bonnette Only
+        </h2>
+        <p className="text-xs text-red-800 max-w-md mx-auto">
+          Driver Checkout is strictly for collecting cash owed from drivers and is accessible only
+          by Jack Hardy and Mandi Bonnette.
+        </p>
+      </div>
+    );
+  }
+
+  const openDriverCashCollection = (
     driver: DriverProfile,
     net: number,
-    isCashOwed: boolean
+    amountOwed: number
   ) => {
     setApprovalTarget({
       kind: 'driver',
@@ -120,22 +131,18 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
       tips: driver.dailyTips,
       cash: driver.dailyCashCollected,
       net,
-      isCashOwed,
+      amountOwed,
     });
-    setSelectedPayoutMethod(isCashOwed ? 'cash_paid_to_admin' : 'direct_settlement');
     setApprovalChecked(false);
     setApprovalNote('');
   };
 
-  const openSettlementApproval = (settlement: SettlementRecord) => {
-    const isCashOwed =
-      settlement.netAmount < 0 || settlement.payoutMethod === 'cash_paid_to_admin';
+  const openSettlementCashCollection = (settlement: SettlementRecord) => {
     setApprovalTarget({
       kind: 'settlement',
       settlement,
-      isCashOwed,
+      amountOwed: Math.abs(settlement.netAmount),
     });
-    setSelectedPayoutMethod(settlement.payoutMethod);
     setApprovalChecked(false);
     setApprovalNote('');
   };
@@ -147,38 +154,31 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
     setApprovalNote('');
   };
 
-  const handleConfirmCheckoutApproval = async () => {
+  const handleConfirmCashCollection = async () => {
     if (!approvalTarget || !approvalChecked) return;
     setSubmitting(true);
     try {
       if (approvalTarget.kind === 'driver') {
-        const { driver, net, isCashOwed } = approvalTarget;
-        const method = isCashOwed ? 'cash_paid_to_admin' : selectedPayoutMethod;
-        const cashOutAmount = Math.max(0, net - CASH_PAYOUT_ATM_FEE);
-        const msg = isCashOwed
-          ? `Approved Driver Checkout: collected $${Math.abs(net).toFixed(2)} cash owed from ${driver.name} and marked paid out fully.`
-          : method === 'cash_pickup'
-            ? `Approved Driver Checkout: paid ${driver.name} $${cashOutAmount.toFixed(2)} cash payout (+ $${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM fee) in full.`
-            : `Approved Driver Checkout: transferred full $${net.toFixed(2)} payout to ${driver.name} and marked paid out fully.`;
+        const { driver, amountOwed } = approvalTarget;
         const result = await callAdminApi(
           `/api/admin/drivers/${driver.userId}/reconcile`,
           {
-            payoutMethod: method,
+            payoutMethod: 'cash_paid_to_admin',
             adminApproved: true,
             approvalNote: approvalNote.trim() || undefined,
           },
-          msg
+          `Collected $${amountOwed.toFixed(2)} cash owed from ${driver.name} and cleared balance.`
         );
         if (!result.ok) return;
       } else {
-        const { settlement } = approvalTarget;
+        const { settlement, amountOwed } = approvalTarget;
         const result = await callAdminApi(
           `/api/admin/settlements/${settlement.id}/mark-paid`,
           {
             adminApproved: true,
             approvalNote: approvalNote.trim() || undefined,
           },
-          `Approved Driver Checkout and marked settlement paid out fully for ${settlement.driverName}.`
+          `Confirmed $${amountOwed.toFixed(2)} cash owed collected from ${settlement.driverName}.`
         );
         if (!result.ok) return;
       }
@@ -192,44 +192,34 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
   return (
     <div className="space-y-6">
-      {/* Header & Role Permission Notice */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+      {/* Header & Strict Jack/Mandi Access Notice */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
-              <ClipboardCheck className="h-5 w-5 text-blue-700" />
-              Driver Checkout ({businessDate})
+              <ClipboardCheck className="h-5 w-5 text-red-700" />
+              Driver Checkout — Cash Owed Collection ({businessDate})
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-              Every Driver Checkout must be explicitly approved to confirm the driver is{' '}
-              <strong>paid out fully</strong> once credit is transferred or cash owed is collected
-              within the daily calculation formula:{' '}
+              Use this checkout strictly to collect cash owed to the company from drivers whose 30%
+              company cash fare share exceeds their card earnings and card tips (
               <strong className="font-mono text-slate-900">
-                Credit Cards (+) + Tips (+) − Cash (−) = Net
+                Credit Cards + Card Tips − 30% Cash Owed &lt; $0
               </strong>
-              .
+              ). Confirming cash collection clears the driver&apos;s cash owed balance and unlocks
+              their account.
             </p>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs space-y-1 max-w-sm">
-            <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs space-y-1">
+            <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
               <ShieldCheck className="h-4 w-4 text-emerald-700" />
-              Checkout Authorization Rules
+              Authorized Access Only
             </div>
-            <div className="text-[11px] text-slate-700 leading-snug">
-              <strong>Jack Hardy:</strong> Approved to mark paid for{' '}
-              <strong>all drivers</strong> (credit payouts &amp; cash owed).
+            <div className="text-[11px] text-emerald-900">
+              Restricted to <strong>Jack Hardy</strong> &amp; <strong>Mandi Bonnette</strong>
             </div>
-            <div className="text-[11px] text-slate-700 leading-snug">
-              <strong>Mandi Bonnette:</strong> Approved for{' '}
-              <strong>Cash Owed checkouts only</strong>.
-            </div>
-            <div className="pt-0.5 text-[11px] font-bold text-blue-800">
-              Signed in as: {activeAdmin.name}{' '}
-              {viewerIsJack
-                ? '(All Checkouts Enabled)'
-                : viewerIsMandi
-                  ? '(Cash Owed Checkouts Only)'
-                  : '(View Only)'}
+            <div className="text-[11px] font-bold text-slate-700">
+              Signed in as: {activeAdmin.name}
             </div>
           </div>
         </div>
@@ -237,96 +227,92 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="text-xs font-semibold text-slate-500">Drivers Pending Checkout</div>
-          <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
-            {summary.pendingCount}
+        <div className="rounded-2xl border border-red-200 bg-red-50/50 p-4">
+          <div className="text-xs font-semibold text-red-900">Drivers Owing Cash</div>
+          <div className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
+            {summary.owingDriversCount}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
+          <div className="mt-0.5 text-[11px] text-red-800">
             Out of {drivers.length} active drivers
           </div>
         </div>
-        <div className="rounded-2xl border border-blue-200 bg-blue-50/50 p-4">
-          <div className="text-xs font-semibold text-blue-900">
-            Owed to Drivers (Jack Only)
-          </div>
-          <div className="mt-1 font-mono text-2xl font-extrabold text-blue-700 tabular-nums">
-            +${summary.totalOwedDrivers.toFixed(2)}
-          </div>
-          <div className="mt-0.5 text-[11px] text-blue-800">
-            Credit cards + tips exceeding cash collected
-          </div>
-        </div>
-        <div className="rounded-2xl border border-red-200 bg-red-50/50 p-4">
-          <div className="text-xs font-semibold text-red-900">
-            Cash Owed to Admins (Jack &amp; Mandi)
-          </div>
+        <div className="rounded-2xl border border-red-200 bg-white p-4">
+          <div className="text-xs font-semibold text-slate-600">Total Cash Owed to Collect</div>
           <div className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
-            -${summary.totalCashOwedAdmins.toFixed(2)}
+            ${summary.totalCashOwed.toFixed(2)}
           </div>
-          <div className="mt-0.5 text-[11px] text-red-800">
-            Cash collected exceeding card earnings &amp; tips
+          <div className="mt-0.5 text-[11px] text-slate-500">
+            Cash due from drivers to company
           </div>
         </div>
         <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4">
-          <div className="text-xs font-semibold text-amber-950">Pending Settlement Requests</div>
+          <div className="text-xs font-semibold text-amber-950">Locked for Cash Owed</div>
           <div className="mt-1 font-mono text-2xl font-extrabold text-amber-800 tabular-nums">
-            {summary.pendingSettlements}
+            {summary.lockedCount}
           </div>
           <div className="mt-0.5 text-[11px] text-amber-900">
-            Awaiting checkout approval below
+            Unlock automatically once paid
+          </div>
+        </div>
+        <div className="rounded-2xl border border-slate-200 bg-white p-4">
+          <div className="text-xs font-semibold text-slate-600">Pending Cash Checkouts</div>
+          <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
+            {summary.pendingCashRequests}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">
+            Submitted cash-owed settlements
           </div>
         </div>
       </div>
 
-      {/* Main Driver Checkout Table */}
+      {/* Main Cash Owed Collection Table */}
       <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
         <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-extrabold text-slate-900">
-              Driver Checkout Approval Queue ({businessDate})
+              Drivers Owing Cash ({businessDate})
             </h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Verify the exact calculation before approving and marking each driver paid out fully.
+              Only drivers who currently owe cash to the company appear here for collection.
             </p>
           </div>
           <span className="font-mono text-[11px] font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg">
-            Credit Cards + Tips − Cash = Net
+            Credit Cards + Card Tips − 30% Cash Owed = Balance
           </span>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-              <tr>
-                <th className="px-4 py-3 font-semibold">Driver</th>
-                <th className="px-4 py-3 font-semibold text-right">Credit Cards (+)</th>
-                <th className="px-4 py-3 font-semibold text-right">Tips (+)</th>
-                <th className="px-4 py-3 font-semibold text-right">Cash (−)</th>
-                <th className="px-4 py-3 font-semibold text-right">Net Calculation</th>
-                <th className="px-4 py-3 font-semibold">Status</th>
-                <th className="px-4 py-3 font-semibold text-right">Driver Checkout Approval</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {driverRows.map(({ driver: d, net, isLocked, isCashOwed, needsCheckout }) => {
-                const viewerAllowed = isCashOwed ? canCheckoutCashOwed : canPayDrivers;
-                return (
-                  <tr
-                    key={d.userId}
-                    className={
-                      isLocked
-                        ? 'bg-red-50/50'
-                        : needsCheckout
-                          ? 'hover:bg-slate-50'
-                          : 'bg-white'
-                    }
-                  >
+        {cashOwedRows.length === 0 ? (
+          <div className="px-5 py-10 text-center space-y-1.5">
+            <CheckCircle2 className="h-8 w-8 mx-auto text-emerald-600" />
+            <div className="text-sm font-extrabold text-slate-900">
+              No drivers currently owe cash to the company
+            </div>
+            <p className="text-xs text-slate-500">
+              All drivers are caught up on cash owed balances for {businessDate}.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Driver</th>
+                  <th className="px-4 py-3 font-semibold text-right">Credit Cards (+)</th>
+                  <th className="px-4 py-3 font-semibold text-right">Card Tips (+)</th>
+                  <th className="px-4 py-3 font-semibold text-right">Cash Owed — 30% (−)</th>
+                  <th className="px-4 py-3 font-semibold text-right">Cash Needed to Collect</th>
+                  <th className="px-4 py-3 font-semibold">Status</th>
+                  <th className="px-4 py-3 font-semibold text-right">Collect Cash</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {cashOwedRows.map(({ driver: d, net, isLocked, amountOwed }) => (
+                  <tr key={d.userId} className={isLocked ? 'bg-red-50/50' : 'hover:bg-slate-50'}>
                     <td className="px-4 py-3 font-bold text-slate-900">
                       <div>{d.name}</div>
-                      <div className="text-[11px] font-normal text-slate-500">
-                        Out-of-Zone: ${d.dailyOutOfRangeFees.toFixed(2)}
-                      </div>
+                      {d.phone && (
+                        <div className="text-[11px] font-normal text-slate-500">{d.phone}</div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-bold text-emerald-700 tabular-nums">
                       +${d.dailyCreditEarned.toFixed(2)}
@@ -337,20 +323,8 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                     <td className="px-4 py-3 text-right font-mono font-bold text-amber-700 tabular-nums">
                       -${d.dailyCashCollected.toFixed(2)}
                     </td>
-                    <td
-                      className={`px-4 py-3 text-right font-mono font-extrabold tabular-nums ${
-                        net > 0
-                          ? 'text-blue-700'
-                          : net < 0
-                            ? 'text-red-700'
-                            : 'text-emerald-700'
-                      }`}
-                    >
-                      {net > 0
-                        ? `+$${net.toFixed(2)} (Owed to Driver)`
-                        : net < 0
-                          ? `-$${Math.abs(net).toFixed(2)} (Cash Owed to Admins)`
-                          : '$0.00 Paid Out'}
+                    <td className="px-4 py-3 text-right font-mono font-extrabold text-red-700 tabular-nums">
+                      ${amountOwed.toFixed(2)} Owed
                     </td>
                     <td className="px-4 py-3 font-bold">
                       {isLocked ? (
@@ -364,94 +338,58 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      {!needsCheckout ? (
-                        <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-[11px] font-bold text-emerald-800">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Paid Out Fully
-                        </span>
-                      ) : viewerAllowed ? (
-                        <button
-                          type="button"
-                          onClick={() => openDriverApproval(d, net, isCashOwed)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-bold text-white cursor-pointer ${
-                            isCashOwed
-                              ? 'bg-emerald-600 hover:bg-emerald-700'
-                              : 'bg-blue-700 hover:bg-blue-800'
-                          }`}
-                        >
-                          {isCashOwed ? (
-                            <>
-                              <Unlock className="h-3.5 w-3.5" />
-                              Checkout Cash Owed (${Math.abs(net).toFixed(2)})
-                            </>
-                          ) : (
-                            <>
-                              <DollarSign className="h-3.5 w-3.5" />
-                              Approve &amp; Mark Paid (${net.toFixed(2)})
-                            </>
-                          )}
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-600">
-                          <Lock className="h-3 w-3" />
-                          {isCashOwed ? 'Jack or Mandi Only' : 'Jack Hardy Only'}
-                        </span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => openDriverCashCollection(d, net, amountOwed)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        <Unlock className="h-3.5 w-3.5" />
+                        Collect Cash (${amountOwed.toFixed(2)})
+                      </button>
                     </td>
                   </tr>
-                );
-              })}
-            </tbody>
-            <tfoot className="border-t-2 border-slate-300 bg-slate-100/90 font-mono text-xs font-extrabold tabular-nums">
-              <tr>
-                <td className="px-4 py-3 font-sans text-slate-900 uppercase tracking-wide">
-                  Checkout Totals ({drivers.length} Drivers)
-                </td>
-                <td className="px-4 py-3 text-right text-emerald-800">
-                  +${summary.totalCredit.toFixed(2)}
-                </td>
-                <td className="px-4 py-3 text-right text-emerald-800">
-                  +${summary.totalTips.toFixed(2)}
-                </td>
-                <td className="px-4 py-3 text-right text-amber-800">
-                  -${summary.totalCash.toFixed(2)}
-                </td>
-                <td
-                  className={`px-4 py-3 text-right ${
-                    summary.totalNet > 0
-                      ? 'text-blue-800'
-                      : summary.totalNet < 0
-                        ? 'text-red-800'
-                        : 'text-emerald-800'
-                  }`}
-                >
-                  {summary.totalNet > 0
-                    ? `+$${summary.totalNet.toFixed(2)} (Owed to Drivers)`
-                    : summary.totalNet < 0
-                      ? `-$${Math.abs(summary.totalNet).toFixed(2)} (Cash Owed to Admins)`
-                      : '$0.00 Balanced'}
-                </td>
-                <td
-                  colSpan={2}
-                  className="px-4 py-3 text-right font-sans text-[11px] font-semibold text-slate-600"
-                >
-                  Approval required for all payouts
-                </td>
-              </tr>
-            </tfoot>
-          </table>
-        </div>
+                ))}
+              </tbody>
+              <tfoot className="border-t-2 border-slate-300 bg-slate-100/90 font-mono text-xs font-extrabold tabular-nums">
+                <tr>
+                  <td className="px-4 py-3 font-sans text-slate-900 uppercase tracking-wide">
+                    Total Cash to Collect ({cashOwedRows.length} Driver
+                    {cashOwedRows.length === 1 ? '' : 's'})
+                  </td>
+                  <td className="px-4 py-3 text-right text-emerald-800">
+                    +${summary.totalCredit.toFixed(2)}
+                  </td>
+                  <td className="px-4 py-3 text-right text-emerald-800">
+                    +${summary.totalTips.toFixed(2)}
+                  </td>
+                  <td className="px-4 py-3 text-right text-amber-800">
+                    -${summary.totalCash30.toFixed(2)}
+                  </td>
+                  <td className="px-4 py-3 text-right text-red-800">
+                    ${summary.totalCashOwed.toFixed(2)} Owed
+                  </td>
+                  <td
+                    colSpan={2}
+                    className="px-4 py-3 text-right font-sans text-[11px] font-semibold text-slate-600"
+                  >
+                    Jack Hardy &amp; Mandi Bonnette Only
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
       </div>
 
-      {/* Settlement Requests & Paid Out Audit Log */}
-      {settlements.length > 0 && (
+      {/* Cash Owed Collection Requests & Collected Audit (Current Business Day + Pending Only) */}
+      {cashOwedSettlements.length > 0 && (
         <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
           <div className="border-b border-slate-200 px-5 py-3.5">
             <h3 className="text-sm font-extrabold text-slate-900">
-              Driver Checkout Requests &amp; Paid-Out Audit
+              Cash Owed Checkouts &amp; Collected Audit ({businessDate})
             </h3>
             <p className="text-[11px] text-slate-600 mt-0.5">
-              Pending driver checkout requests require Admin approval here before marking fully paid.
+              Shows pending cash-owed checkouts and cash collected today.
             </p>
           </div>
           <div className="overflow-x-auto">
@@ -459,102 +397,77 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
               <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                 <tr>
                   <th className="px-4 py-2.5 font-semibold">Driver / Date</th>
-                  <th className="px-4 py-2.5 font-semibold">Checkout Method &amp; Receipt</th>
-                  <th className="px-4 py-2.5 font-semibold text-right">Net Amount</th>
-                  <th className="px-4 py-2.5 font-semibold text-right">ATM Fee</th>
+                  <th className="px-4 py-2.5 font-semibold">Notes &amp; Receipt</th>
+                  <th className="px-4 py-2.5 font-semibold text-right">Cash Owed</th>
                   <th className="px-4 py-2.5 font-semibold">Status</th>
-                  <th className="px-4 py-2.5 font-semibold text-right">Approval</th>
+                  <th className="px-4 py-2.5 font-semibold text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {settlements.map((s) => {
-                  const isCashOwed =
-                    s.netAmount < 0 || s.payoutMethod === 'cash_paid_to_admin';
-                  const allowed = isCashOwed ? canCheckoutCashOwed : canPayDrivers;
-                  return (
-                    <tr key={s.id}>
-                      <td className="px-4 py-2.5 font-bold text-slate-900">
-                        {s.driverName}{' '}
-                        <span className="font-mono font-normal text-slate-500">
-                          · {s.businessDate}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-700">
-                        <div className="font-semibold">
-                          {s.payoutDestinationLabel ||
-                            `${s.type.replace(/_/g, ' ')} · ${s.payoutMethod.replace(/_/g, ' ')}`}
+                {cashOwedSettlements.map((s) => (
+                  <tr key={s.id}>
+                    <td className="px-4 py-2.5 font-bold text-slate-900">
+                      {s.driverName}{' '}
+                      <span className="font-mono font-normal text-slate-500">
+                        · {s.businessDate}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-700">
+                      <div className="font-semibold">
+                        {s.payoutDestinationLabel || 'Cash Owed Paid to Admin'}
+                      </div>
+                      {s.receiptNumber && (
+                        <div className="font-mono text-[11px] font-extrabold text-slate-900">
+                          Receipt #: {s.receiptNumber}
                         </div>
-                        {s.receiptNumber && (
-                          <div className="font-mono text-[11px] font-extrabold text-slate-900">
-                            Receipt #: {s.receiptNumber}
-                          </div>
-                        )}
-                      </td>
-                      <td
-                        className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums ${
-                          s.netAmount < 0 ? 'text-red-700' : 'text-blue-700'
-                        }`}
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono font-bold text-red-700 tabular-nums">
+                      ${Math.abs(s.netAmount).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-2.5 font-bold uppercase">
+                      <span
+                        className={s.status === 'paid' ? 'text-emerald-700' : 'text-amber-700'}
                       >
-                        {s.netAmount < 0
-                          ? `Owes $${Math.abs(s.netAmount).toFixed(2)}`
-                          : `$${s.netAmount.toFixed(2)}`}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
-                        ${s.atmFee.toFixed(2)}
-                      </td>
-                      <td className="px-4 py-2.5 font-bold uppercase">
-                        <span
-                          className={
-                            s.status === 'paid' ? 'text-emerald-700' : 'text-amber-700'
-                          }
+                        {s.status === 'paid' ? 'CASH COLLECTED' : 'PENDING COLLECTION'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      {s.status === 'pending' ? (
+                        <button
+                          type="button"
+                          onClick={() => openSettlementCashCollection(s)}
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
                         >
-                          {s.status === 'paid' ? 'PAID OUT FULLY' : 'PENDING APPROVAL'}
+                          Confirm Cash Collected
+                        </button>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Collected
                         </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        {s.status === 'pending' ? (
-                          allowed ? (
-                            <button
-                              type="button"
-                              onClick={() => openSettlementApproval(s)}
-                              className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                            >
-                              {isCashOwed ? 'Approve Cash Owed' : 'Approve & Mark Paid'}
-                            </button>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-600">
-                              <Lock className="h-3 w-3" />
-                              {isCashOwed ? 'Jack or Mandi Only' : 'Jack Hardy Only'}
-                            </span>
-                          )
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Approved
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                      )}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
         </div>
       )}
 
-      {/* Mandatory Admin Approval Confirmation Modal */}
+      {/* Mandatory Cash Collection Confirmation Modal */}
       {approvalTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-4">
               <div className="flex items-center gap-2">
-                <ShieldCheck className="h-5 w-5 text-blue-700" />
+                <ShieldCheck className="h-5 w-5 text-emerald-700" />
                 <div>
                   <h3 className="text-sm font-extrabold text-slate-900">
-                    Driver Checkout — Admin Approval Required
+                    Confirm Cash Owed Collection
                   </h3>
                   <p className="text-[11px] text-slate-600">
-                    Approving Admin: <strong>{activeAdmin.name}</strong>
+                    Collecting Admin: <strong>{activeAdmin.name}</strong>
                   </p>
                 </div>
               </div>
@@ -569,86 +482,32 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
             <div className="p-5 space-y-4 text-xs">
               {approvalTarget.kind === 'driver' ? (
-                <>
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                    <div className="flex items-center justify-between font-bold text-slate-900">
-                      <span>Driver</span>
-                      <span>{approvalTarget.driver.name}</span>
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between font-bold text-slate-900">
+                    <span>Driver</span>
+                    <span>{approvalTarget.driver.name}</span>
+                  </div>
+                  <div className="border-t border-slate-200 pt-2 space-y-1 font-mono tabular-nums">
+                    <div className="flex justify-between text-emerald-700">
+                      <span>Credit Cards Earned (+)</span>
+                      <span>+${approvalTarget.credit.toFixed(2)}</span>
                     </div>
-                    <div className="border-t border-slate-200 pt-2 space-y-1 font-mono tabular-nums">
-                      <div className="flex justify-between text-emerald-700">
-                        <span>Credit Cards Earned (+)</span>
-                        <span>+${approvalTarget.credit.toFixed(2)}</span>
-                      </div>
-                      <div className="flex justify-between text-emerald-700">
-                        <span>Driver Tips — 100% (+)</span>
-                        <span>+${approvalTarget.tips.toFixed(2)}</span>
-                      </div>
-                      <div className="flex justify-between text-amber-800">
-                        <span>Cash Collected (−)</span>
-                        <span>-${approvalTarget.cash.toFixed(2)}</span>
-                      </div>
-                      <div className="border-t border-slate-300 pt-1.5 flex justify-between text-sm font-extrabold">
-                        <span className="font-sans text-slate-900">
-                          Net (Cards + Tips − Cash)
-                        </span>
-                        <span
-                          className={
-                            approvalTarget.isCashOwed ? 'text-red-700' : 'text-blue-700'
-                          }
-                        >
-                          {approvalTarget.isCashOwed
-                            ? `-$${Math.abs(approvalTarget.net).toFixed(2)} Cash Owed`
-                            : `+$${approvalTarget.net.toFixed(2)} Owed to Driver`}
-                        </span>
-                      </div>
+                    <div className="flex justify-between text-emerald-700">
+                      <span>Card Tips — 100% (+)</span>
+                      <span>+${approvalTarget.tips.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between text-amber-800">
+                      <span>Cash Owed to Co. — 30% (−)</span>
+                      <span>-${approvalTarget.cash.toFixed(2)}</span>
+                    </div>
+                    <div className="border-t border-slate-300 pt-1.5 flex justify-between text-sm font-extrabold">
+                      <span className="font-sans text-slate-900">Cash Owed to Collect</span>
+                      <span className="text-red-700">
+                        ${approvalTarget.amountOwed.toFixed(2)}
+                      </span>
                     </div>
                   </div>
-
-                  {!approvalTarget.isCashOwed && (
-                    <div className="space-y-2">
-                      <div className="font-bold text-slate-800">
-                        Select Verified Payout Method
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPayoutMethod('direct_settlement')}
-                          className={`rounded-xl border p-3 text-left cursor-pointer transition ${
-                            selectedPayoutMethod === 'direct_settlement'
-                              ? 'border-blue-600 bg-blue-50 text-blue-950'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="font-extrabold">Credit / Transfer Paid in Full</div>
-                          <div className="font-mono text-sm font-extrabold text-blue-700 mt-0.5">
-                            ${approvalTarget.net.toFixed(2)}
-                          </div>
-                          <div className="text-[11px] text-slate-600 mt-0.5">
-                            No ATM fee · full transfer
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPayoutMethod('cash_pickup')}
-                          className={`rounded-xl border p-3 text-left cursor-pointer transition ${
-                            selectedPayoutMethod === 'cash_pickup'
-                              ? 'border-amber-600 bg-amber-50 text-amber-950'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="font-extrabold">Cash Payout (−$5.00 ATM Fee)</div>
-                          <div className="font-mono text-sm font-extrabold text-amber-800 mt-0.5">
-                            ${Math.max(0, approvalTarget.net - CASH_PAYOUT_ATM_FEE).toFixed(2)}
-                          </div>
-                          <div className="text-[11px] text-slate-600 mt-0.5">
-                            ${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM fee deducted
-                          </div>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </>
+                </div>
               ) : (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
                   <div className="flex items-center justify-between font-bold text-slate-900">
@@ -668,15 +527,9 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                     </div>
                   )}
                   <div className="border-t border-slate-200 pt-2 flex items-center justify-between text-sm font-extrabold">
-                    <span className="text-slate-900">Calculated Net Settlement</span>
-                    <span
-                      className={`font-mono ${
-                        approvalTarget.isCashOwed ? 'text-red-700' : 'text-blue-700'
-                      }`}
-                    >
-                      {approvalTarget.settlement.netAmount < 0
-                        ? `-$${Math.abs(approvalTarget.settlement.netAmount).toFixed(2)} Cash Owed`
-                        : `+$${approvalTarget.settlement.netAmount.toFixed(2)} Owed to Driver`}
+                    <span className="text-slate-900">Cash Owed to Collect</span>
+                    <span className="font-mono text-red-700">
+                      ${approvalTarget.amountOwed.toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -684,18 +537,14 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
-                  Transfer / Cash Verification Note (Optional)
+                  Cash Collection Note (Optional)
                 </label>
                 <input
                   type="text"
                   value={approvalNote}
                   onChange={(e) => setApprovalNote(e.target.value)}
                   maxLength={180}
-                  placeholder={
-                    approvalTarget.isCashOwed
-                      ? 'e.g., Full cash verified and handed to Admin'
-                      : 'e.g., Transfer sent via Venmo / Zelle / Cash App ref #'
-                  }
+                  placeholder="e.g., Full cash verified and handed to Admin"
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-600"
                 />
               </div>
@@ -708,61 +557,22 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                   className="mt-0.5 h-4 w-4 rounded border-amber-500 text-blue-700 focus:ring-blue-600"
                 />
                 <span className="text-xs font-semibold text-amber-950 leading-relaxed">
-                  {approvalTarget.kind === 'driver' ? (
-                    approvalTarget.isCashOwed ? (
-                      <>
-                        I approve this Driver Checkout and confirm that the{' '}
-                        <strong>
-                          full cash balance of ${Math.abs(approvalTarget.net).toFixed(2)}
-                        </strong>{' '}
-                        (Credit Cards + Tips − Cash) has been collected in full from{' '}
-                        <strong>{approvalTarget.driver.name}</strong>.
-                      </>
-                    ) : (
-                      <>
-                        I approve this Driver Checkout and confirm that the{' '}
-                        <strong>
-                          full payout of $
-                          {(selectedPayoutMethod === 'cash_pickup'
-                            ? Math.max(0, approvalTarget.net - CASH_PAYOUT_ATM_FEE)
-                            : approvalTarget.net
-                          ).toFixed(2)}
-                        </strong>{' '}
-                        (Credit Cards + Tips − Cash
-                        {selectedPayoutMethod === 'cash_pickup'
-                          ? ` minus $${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM fee`
-                          : ''}
-                        ) has been transferred / paid out in full to{' '}
-                        <strong>{approvalTarget.driver.name}</strong>.
-                      </>
-                    )
-                  ) : approvalTarget.isCashOwed ? (
-                    <>
-                      I approve this Driver Checkout and confirm that the{' '}
-                      <strong>
-                        full cash owed of $
-                        {Math.abs(approvalTarget.settlement.netAmount).toFixed(2)}
-                      </strong>{' '}
-                      has been collected in full from{' '}
-                      <strong>{approvalTarget.settlement.driverName}</strong>.
-                    </>
-                  ) : (
-                    <>
-                      I approve this Driver Checkout and confirm that the{' '}
-                      <strong>
-                        full payout of ${approvalTarget.settlement.netAmount.toFixed(2)}
-                      </strong>{' '}
-                      has been transferred / paid out in full to{' '}
-                      <strong>{approvalTarget.settlement.driverName}</strong>.
-                    </>
-                  )}
+                  I confirm that the{' '}
+                  <strong>full cash owed of ${approvalTarget.amountOwed.toFixed(2)}</strong> has
+                  been collected in full from{' '}
+                  <strong>
+                    {approvalTarget.kind === 'driver'
+                      ? approvalTarget.driver.name
+                      : approvalTarget.settlement.driverName}
+                  </strong>{' '}
+                  and approve clearing their cash owed balance.
                 </span>
               </label>
 
               {!approvalChecked && (
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
-                  Check the approval box above before marking this driver paid out fully.
+                  Check the confirmation box above before marking cash collected.
                 </div>
               )}
             </div>
@@ -779,10 +589,10 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
               <button
                 type="button"
                 disabled={!approvalChecked || submitting}
-                onClick={() => void handleConfirmCheckoutApproval()}
+                onClick={() => void handleConfirmCashCollection()}
                 className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
-                {submitting ? 'Approving…' : 'Approve & Mark Paid Out Fully'}
+                {submitting ? 'Confirming…' : 'Confirm Cash Collected'}
               </button>
             </div>
           </div>

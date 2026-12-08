@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { getSessionRequestHeaders } from '../utils/sessionHeaders';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -142,7 +143,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
       const res = await fetch('/api/auth/admin-login', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getSessionRequestHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ phone: phone.trim(), password }),
       });
       const data = await res.json();

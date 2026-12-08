@@ -127,9 +127,13 @@ export interface CloudStaffRosterRecord {
   updatedByUid: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+  updatedAtMs?: number;
 }
 
-export type SaveCloudStaffInput = Omit<CloudStaffRosterRecord, 'updatedByUid' | 'createdAt' | 'updatedAt'>;
+export type SaveCloudStaffInput = Omit<
+  CloudStaffRosterRecord,
+  'updatedByUid' | 'createdAt' | 'updatedAt' | 'updatedAtMs'
+>;
 
 export interface CloudRiderDirectoryRecord {
   riderId: string;
@@ -139,16 +143,91 @@ export interface CloudRiderDirectoryRecord {
   homeAddress: string;
   billingAddress: string;
   isVip: boolean;
+  mjsddsEnabled?: boolean;
+  mjsddsDiscountAmount?: number;
   isBlocked: boolean;
   isBanned: boolean;
   unpaidBalance: number;
   referredByName: string;
+  passwordHash?: string;
+  mustChangePassword?: boolean;
+  cardLast4?: string;
+  cardBrand?: string;
+  cardAuthorized?: boolean;
+  preferredDriverId?: string;
   updatedByUid: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+  updatedAtMs?: number;
 }
 
-export type SaveCloudRiderInput = Omit<CloudRiderDirectoryRecord, 'updatedByUid' | 'createdAt' | 'updatedAt'>;
+export type SaveCloudRiderInput = Omit<
+  CloudRiderDirectoryRecord,
+  'updatedByUid' | 'createdAt' | 'updatedAt' | 'updatedAtMs'
+>;
+
+export interface CloudScheduledRideRecord {
+  rideId: string;
+  riderId: string;
+  riderName: string;
+  riderPhone: string;
+  isGuest: boolean;
+  driverId: string;
+  driverName: string;
+  requestedDriverId: string;
+  pickupAddress: string;
+  pickupLat: number;
+  pickupLng: number;
+  dropoffAddress: string;
+  dropoffLat: number;
+  dropoffLng: number;
+  scheduledFor: string;
+  scheduledAccepted: boolean;
+  scheduledAcceptedAt: string;
+  scheduledDispatchLeadMinutes: number;
+  status:
+    | 'pending_admin_approval'
+    | 'requested'
+    | 'accepted'
+    | 'queued'
+    | 'arrived'
+    | 'in_progress'
+    | 'at_stop'
+    | 'completed'
+    | 'cancelled_rider'
+    | 'cancelled_driver';
+  paymentMethod: 'card' | 'cash';
+  distanceMiles: number;
+  durationMinutes: number;
+  pickupDistanceFromMansfield: number;
+  dropoffDistanceFromMansfield: number;
+  baseMileageFee: number;
+  baseTimeFee: number;
+  pickupZoneFee: number;
+  dropoffZoneFee: number;
+  needsCarSeat: boolean;
+  carSeatFee: number;
+  outOfRangeFee: number;
+  bookingFee: number;
+  discountType: string;
+  discountAmount: number;
+  tipAmount: number;
+  totalFare: number;
+  driverShare: number;
+  companyShare: number;
+  receiptNumber: string;
+  businessDate: string;
+  bookedAt: string;
+  updatedByUid: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+  updatedAtMs?: number;
+}
+
+export type SaveCloudScheduledRideInput = Omit<
+  CloudScheduledRideRecord,
+  'updatedByUid' | 'createdAt' | 'updatedAt' | 'updatedAtMs'
+>;
 
 interface FirebaseContextValue {
   user: User | null;
@@ -164,6 +243,8 @@ interface FirebaseContextValue {
   cloudStaffLoaded: boolean;
   cloudRiderDirectory: CloudRiderDirectoryRecord[];
   cloudRidersLoaded: boolean;
+  cloudScheduledRides: CloudScheduledRideRecord[];
+  cloudScheduledRidesLoaded: boolean;
   signInWithGoogle: () => Promise<void>;
   signOutFirebase: () => Promise<void>;
   updateWorkspaceRole: (role: 'rider' | 'driver') => Promise<void>;
@@ -179,6 +260,8 @@ interface FirebaseContextValue {
   deleteCloudStaffRecord: (staffId: string) => Promise<boolean>;
   saveCloudRiderRecord: (record: SaveCloudRiderInput) => Promise<boolean>;
   deleteCloudRiderRecord: (riderId: string) => Promise<boolean>;
+  saveCloudScheduledRideRecord: (record: SaveCloudScheduledRideInput) => Promise<boolean>;
+  deleteCloudScheduledRideRecord: (rideId: string) => Promise<boolean>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -214,6 +297,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudStaffLoaded, setCloudStaffLoaded] = useState(false);
   const [cloudRiderDirectory, setCloudRiderDirectory] = useState<CloudRiderDirectoryRecord[]>([]);
   const [cloudRidersLoaded, setCloudRidersLoaded] = useState(false);
+  const [cloudScheduledRides, setCloudScheduledRides] = useState<CloudScheduledRideRecord[]>([]);
+  const [cloudScheduledRidesLoaded, setCloudScheduledRidesLoaded] = useState(false);
 
   const isCloudAdminVerified = Boolean(
     user && user.emailVerified && user.email?.toLowerCase() === 'jshardy72@outlook.com'
@@ -233,6 +318,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         setCloudStaffLoaded(false);
         setCloudRiderDirectory([]);
         setCloudRidersLoaded(false);
+        setCloudScheduledRides([]);
+        setCloudScheduledRidesLoaded(false);
       }
     });
     return () => unsubscribe();
@@ -370,15 +457,35 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
     let unsubStaff: (() => void) | null = null;
     let unsubRiders: (() => void) | null = null;
+    let unsubScheduled: (() => void) | null = null;
     if (isCloudAdminVerified) {
+      const readTimestampMs = (ts: unknown): number => {
+        if (!ts) return 0;
+        if (typeof (ts as { toMillis?: () => number }).toMillis === 'function') {
+          try {
+            return Number((ts as { toMillis: () => number }).toMillis()) || 0;
+          } catch {
+            return 0;
+          }
+        }
+        if (typeof (ts as { seconds?: number }).seconds === 'number') {
+          return Math.round((ts as { seconds: number }).seconds * 1000);
+        }
+        return 0;
+      };
+
       const staffPath = 'staffRoster';
       unsubStaff = onSnapshot(
         collection(db, 'staffRoster'),
         (snap) => {
-          const next: CloudStaffRosterRecord[] = snap.docs.map((d) => ({
-            ...(d.data() as CloudStaffRosterRecord),
-            staffId: d.id,
-          }));
+          const next: CloudStaffRosterRecord[] = snap.docs.map((d) => {
+            const raw = d.data() as CloudStaffRosterRecord;
+            return {
+              ...raw,
+              staffId: d.id,
+              updatedAtMs: readTimestampMs(raw.updatedAt) || readTimestampMs(raw.createdAt),
+            };
+          });
           setCloudStaffRoster(next);
           setCloudStaffLoaded(true);
         },
@@ -392,10 +499,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       unsubRiders = onSnapshot(
         collection(db, 'riderDirectory'),
         (snap) => {
-          const next: CloudRiderDirectoryRecord[] = snap.docs.map((d) => ({
-            ...(d.data() as CloudRiderDirectoryRecord),
-            riderId: d.id,
-          }));
+          const next: CloudRiderDirectoryRecord[] = snap.docs.map((d) => {
+            const raw = d.data() as CloudRiderDirectoryRecord;
+            return {
+              ...raw,
+              riderId: d.id,
+              updatedAtMs: readTimestampMs(raw.updatedAt) || readTimestampMs(raw.createdAt),
+            };
+          });
           setCloudRiderDirectory(next);
           setCloudRidersLoaded(true);
         },
@@ -404,11 +515,34 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           handleFirestoreError(error, OperationType.LIST, ridersPath);
         }
       );
+
+      const scheduledPath = 'scheduledRides';
+      unsubScheduled = onSnapshot(
+        collection(db, 'scheduledRides'),
+        (snap) => {
+          const next: CloudScheduledRideRecord[] = snap.docs.map((d) => {
+            const raw = d.data() as CloudScheduledRideRecord;
+            return {
+              ...raw,
+              rideId: d.id,
+              updatedAtMs: readTimestampMs(raw.updatedAt) || readTimestampMs(raw.createdAt),
+            };
+          });
+          setCloudScheduledRides(next);
+          setCloudScheduledRidesLoaded(true);
+        },
+        (error) => {
+          setCloudScheduledRidesLoaded(true);
+          handleFirestoreError(error, OperationType.LIST, scheduledPath);
+        }
+      );
     } else {
       setCloudStaffRoster([]);
       setCloudStaffLoaded(false);
       setCloudRiderDirectory([]);
       setCloudRidersLoaded(false);
+      setCloudScheduledRides([]);
+      setCloudScheduledRidesLoaded(false);
     }
 
     return () => {
@@ -418,6 +552,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       unsubRides();
       if (unsubStaff) unsubStaff();
       if (unsubRiders) unsubRiders();
+      if (unsubScheduled) unsubScheduled();
     };
   }, [authReady, user, profileBootstrapped, isCloudAdminVerified]);
 
@@ -692,7 +827,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       const rawBalance = Number(record.unpaidBalance);
       const unpaidBalance = Number.isFinite(rawBalance) ? Math.min(10000, Math.max(0, rawBalance)) : 0;
 
-      const mutableFields = {
+      const mutableFields: Record<string, unknown> = {
         name: cleanName,
         phone: cleanPhone,
         email: clampString(record.email || '', 160),
@@ -706,6 +841,39 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         updatedByUid: user.uid,
         updatedAt: serverTimestamp(),
       };
+
+      if (typeof record.mjsddsEnabled === 'boolean') {
+        mutableFields.mjsddsEnabled = record.mjsddsEnabled;
+      }
+      if (typeof record.mjsddsDiscountAmount === 'number' && Number.isFinite(record.mjsddsDiscountAmount)) {
+        mutableFields.mjsddsDiscountAmount = Math.min(
+          10000,
+          Math.max(0, Math.round(record.mjsddsDiscountAmount * 100) / 100)
+        );
+      }
+      if (typeof record.passwordHash === 'string') {
+        const cleanHash = record.passwordHash.trim().slice(0, 256);
+        if (/^[a-zA-Z0-9_:$+=/.\\-]*$/.test(cleanHash)) {
+          mutableFields.passwordHash = cleanHash;
+        }
+      }
+      if (typeof record.mustChangePassword === 'boolean') {
+        mutableFields.mustChangePassword = record.mustChangePassword;
+      }
+      if (typeof record.cardLast4 === 'string') {
+        const cleanLast4 = record.cardLast4.replace(/\D/g, '').slice(-4);
+        mutableFields.cardLast4 = cleanLast4;
+      }
+      if (typeof record.cardBrand === 'string') {
+        mutableFields.cardBrand = clampString(record.cardBrand, 40);
+      }
+      if (typeof record.cardAuthorized === 'boolean') {
+        mutableFields.cardAuthorized = record.cardAuthorized;
+      }
+      if (typeof record.preferredDriverId === 'string') {
+        const cleanPref = record.preferredDriverId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+        mutableFields.preferredDriverId = cleanPref;
+      }
 
       const path = `riderDirectory/${safeRiderId}`;
       const ref = doc(db, 'riderDirectory', safeRiderId);
@@ -745,6 +913,152 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     [user, isCloudAdminVerified]
   );
 
+  const saveCloudScheduledRideRecord = useCallback(
+    async (record: SaveCloudScheduledRideInput): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeRideId = sanitizeId(record.rideId);
+      const safeRiderId = sanitizeId(record.riderId || 'rider-unknown');
+      const allowedStatuses = new Set([
+        'pending_admin_approval',
+        'requested',
+        'accepted',
+        'queued',
+        'arrived',
+        'in_progress',
+        'at_stop',
+        'completed',
+        'cancelled_rider',
+        'cancelled_driver',
+      ]);
+      const clampNum = (v: unknown, min: number, max: number, fallback = 0) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+      };
+      const cleanOptionalId = (val: string) =>
+        String(val || '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, 128);
+
+      const mutableFields = {
+        riderName: clampString(record.riderName || 'Rider', 120) || 'Rider',
+        riderPhone: sanitizePhone(record.riderPhone || ''),
+        isGuest: Boolean(record.isGuest),
+        driverId: cleanOptionalId(record.driverId),
+        driverName: clampString(record.driverName || '', 120),
+        requestedDriverId: cleanOptionalId(record.requestedDriverId),
+        pickupAddress: clampString(record.pickupAddress || 'Mansfield Pickup', 240) || 'Mansfield Pickup',
+        pickupLat: clampNum(record.pickupLat, -90, 90, 40.7584),
+        pickupLng: clampNum(record.pickupLng, -180, 180, -82.5154),
+        dropoffAddress: clampString(record.dropoffAddress || 'Mansfield Dropoff', 240) || 'Mansfield Dropoff',
+        dropoffLat: clampNum(record.dropoffLat, -90, 90, 40.7584),
+        dropoffLng: clampNum(record.dropoffLng, -180, 180, -82.5154),
+        scheduledFor: clampString(record.scheduledFor || new Date().toISOString(), 40) || new Date().toISOString(),
+        scheduledAccepted: Boolean(record.scheduledAccepted),
+        scheduledAcceptedAt: clampString(record.scheduledAcceptedAt || '', 40),
+        scheduledDispatchLeadMinutes: clampNum(record.scheduledDispatchLeadMinutes, 0, 180, 30),
+        status: allowedStatuses.has(record.status) ? record.status : 'requested',
+        paymentMethod: record.paymentMethod === 'cash' ? 'cash' : 'card',
+        distanceMiles: clampNum(record.distanceMiles, 0, 2000, 0),
+        durationMinutes: clampNum(record.durationMinutes, 0, 2000, 0),
+        pickupDistanceFromMansfield: clampNum(record.pickupDistanceFromMansfield, 0, 2000, 0),
+        dropoffDistanceFromMansfield: clampNum(record.dropoffDistanceFromMansfield, 0, 2000, 0),
+        baseMileageFee: clampNum(record.baseMileageFee, 0, 10000, 0),
+        baseTimeFee: clampNum(record.baseTimeFee, 0, 10000, 0),
+        pickupZoneFee: clampNum(record.pickupZoneFee, 0, 1000, 0),
+        dropoffZoneFee: clampNum(record.dropoffZoneFee, 0, 1000, 0),
+        needsCarSeat: Boolean(record.needsCarSeat),
+        carSeatFee: clampNum(record.carSeatFee, 0, 500, 0),
+        outOfRangeFee: clampNum(record.outOfRangeFee, 0, 1000, 0),
+        bookingFee: clampNum(record.bookingFee, 0, 100, 0),
+        discountType: clampString(record.discountType || '', 32),
+        discountAmount: clampNum(record.discountAmount, 0, 10000, 0),
+        tipAmount: clampNum(record.tipAmount, 0, 10000, 0),
+        totalFare: clampNum(record.totalFare, 0, 10000, 0),
+        driverShare: clampNum(record.driverShare, 0, 10000, 0),
+        companyShare: clampNum(record.companyShare, 0, 10000, 0),
+        receiptNumber: clampString(record.receiptNumber || '', 64),
+        businessDate: clampString(record.businessDate || '', 20),
+        bookedAt: clampString(record.bookedAt || new Date().toISOString(), 40),
+        updatedByUid: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+
+      const fullCreateDoc = {
+        rideId: safeRideId,
+        riderId: safeRiderId,
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+      };
+
+      const expectedKeys = new Set([
+        'rideId',
+        'riderId',
+        'createdAt',
+        ...Object.keys(mutableFields),
+      ]);
+
+      const path = `scheduledRides/${safeRideId}`;
+      const ref = doc(db, 'scheduledRides', safeRideId);
+      try {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) {
+          const existingData = existingSnap.data() as Record<string, unknown>;
+          const existingKeys = Object.keys(existingData);
+          const hasOnlyExpectedKeys = existingKeys.every((k) => expectedKeys.has(k));
+          const hasValidImmutableFields =
+            existingData.rideId === safeRideId &&
+            existingData.riderId === safeRiderId &&
+            Boolean(existingData.createdAt);
+
+          if (hasOnlyExpectedKeys && hasValidImmutableFields) {
+            try {
+              await updateDoc(ref, mutableFields);
+              return true;
+            } catch (updateErr) {
+              const code =
+                typeof updateErr === 'object' && updateErr !== null && 'code' in updateErr
+                  ? String((updateErr as { code?: unknown }).code || '')
+                  : '';
+              const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+              if (!code.includes('permission-denied') && !msg.includes('Missing or insufficient permissions')) {
+                throw updateErr;
+              }
+              // Fall through to cleanly recreate legacy/mismatched admin backup doc
+            }
+          }
+
+          await deleteDoc(ref);
+          await setDoc(ref, fullCreateDoc);
+        } else {
+          await setDoc(ref, fullCreateDoc);
+        }
+        return true;
+      } catch (error) {
+        console.error('Failed to mirror scheduled ride to Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const deleteCloudScheduledRideRecord = useCallback(
+    async (rideId: string): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeRideId = sanitizeId(rideId);
+      const path = `scheduledRides/${safeRideId}`;
+      try {
+        await deleteDoc(doc(db, 'scheduledRides', safeRideId));
+        return true;
+      } catch (error) {
+        console.error('Failed to delete scheduled ride record from Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
   return (
     <FirebaseContext.Provider
       value={{
@@ -761,6 +1075,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         cloudStaffLoaded,
         cloudRiderDirectory,
         cloudRidersLoaded,
+        cloudScheduledRides,
+        cloudScheduledRidesLoaded,
         signInWithGoogle,
         signOutFirebase,
         updateWorkspaceRole,
@@ -772,6 +1088,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         deleteCloudStaffRecord,
         saveCloudRiderRecord,
         deleteCloudRiderRecord,
+        saveCloudScheduledRideRecord,
+        deleteCloudScheduledRideRecord,
       }}
     >
       {children}

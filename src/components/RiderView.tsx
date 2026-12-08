@@ -19,6 +19,7 @@ import {
   Plus,
   QrCode,
   Radio,
+  Receipt,
   Search,
   ShieldAlert,
   Smartphone,
@@ -36,6 +37,7 @@ import type {
   UserAccount,
 } from '../shared/types';
 import { RideProgressIndicator } from './RideProgressIndicator';
+import { ReceiptCardModal } from './ReceiptCardModal';
 import { SquareCardForm, type SquareCardFormHandle } from './SquareCardForm';
 import {
   CARD_PRIVACY_REMINDER,
@@ -48,15 +50,31 @@ import {
 import {
   AIRPORT_FEE_MAX_DRIVE_MINUTES,
   AIRPORT_PRESETS,
+  CASH_ROUNDING_NOTICE,
+  DISTANCE_RATE_PER_MILE,
+  DRIVER_CASH_LIMIT_NOTICE,
+  LONG_DISTANCE_PERIMETER_MAX_MILES,
+  MID_RIDE_CANCEL_FEE,
+  RIDER_KEEP_APP_OPEN_NOTICE,
+  RIDER_NO_FACIAL_COVERINGS_NOTICE,
+  RIDER_VIDEO_RECORDING_NOTICE,
   SCHEDULED_DISPATCH_LEAD_MINUTES,
+  SENIOR_VETERAN_FLAT_MILES,
+  SERVICE_RADIUS_MILES,
+  TIME_RATE_PER_MIN,
+  calculateCancellationFee,
+  calculateEstimatedTripFare,
   calculateRideQuote,
   canDriverReceiveRide,
+  combineHouseStreetZip,
   estimateLegMetrics,
   extractZipCode,
   getMinutesUntilScheduledDispatch,
   getScheduledDispatchOpenAt,
+  isScheduledRideIn15MinRedispatchWindow,
   isScheduledRideReadyForDispatch,
   normalizeAddress,
+  parseHouseStreetZip,
   resolveAddressCoordinates,
 } from '../shared/pricing';
 import {
@@ -84,22 +102,6 @@ import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
 import { RIDER_PRIVACY_DISCLAIMER } from './RiderAuthGate';
 import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
-
-function isSafeSquareReceiptUrl(url?: string | null): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === 'https:' &&
-      (parsed.hostname === 'squareup.com' ||
-        parsed.hostname.endsWith('.squareup.com') ||
-        parsed.hostname === 'squareupsandbox.com' ||
-        parsed.hostname.endsWith('.squareupsandbox.com'))
-    );
-  } catch {
-    return false;
-  }
-}
 
 function toLocalDateTimeInputValue(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -153,7 +155,10 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const riderOsNavApp = useMemo(() => getOsDefaultNavApp(), []);
   const riderDefaultMapName = useMemo(() => getOsDefaultMapLabel(riderDeviceOs), [riderDeviceOs]);
 
-  // Booking form state — Single-box Pickup & Dropoff accepting street, business name, and/or ZIP code
+  // Booking form state — Structured GPS Address Entry (House Number, Street, ZIP Code) synced with full address
+  const [pickupHouse, setPickupHouse] = useState('');
+  const [pickupStreet, setPickupStreet] = useState('');
+  const [pickupZip, setPickupZip] = useState('');
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupLocated, setPickupLocated] = useState<GeocodedLocation | null>(null);
   const [pickupLocating, setPickupLocating] = useState(false);
@@ -163,6 +168,13 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const [gpsStatusMsg, setGpsStatusMsg] = useState<string | null>(null);
   const [gpsErrorMsg, setGpsErrorMsg] = useState<string | null>(null);
   const [riderPhoneGps, setRiderPhoneGps] = useState<PhoneGpsReading | null>(null);
+  const [deviceGpsSuggestion, setDeviceGpsSuggestion] = useState<GeocodedLocation | null>(null);
+  const [deviceGpsDetectStatus, setDeviceGpsDetectStatus] = useState<
+    'idle' | 'detecting' | 'ready' | 'unavailable'
+  >('idle');
+  const [dropoffHouse, setDropoffHouse] = useState('');
+  const [dropoffStreet, setDropoffStreet] = useState('');
+  const [dropoffZip, setDropoffZip] = useState('');
   const [dropoffAddress, setDropoffAddress] = useState('');
   const [dropoffLocated, setDropoffLocated] = useState<GeocodedLocation | null>(null);
   const [dropoffLocating, setDropoffLocating] = useState(false);
@@ -180,7 +192,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
     getDefaultScheduledDateTimeLocal()
   );
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('card');
-  const [receiptPreference, setReceiptPreference] = useState<ReceiptPreference>('both');
+  const [receiptPreference] = useState<ReceiptPreference>('none');
   const [tipMode, setTipMode] = useState<'none' | '15' | '20' | '25' | 'custom'>('15');
   const [customTip, setCustomTip] = useState('');
   const [postTipMode, setPostTipMode] = useState<'none' | '15' | '20' | '25' | 'custom'>('20');
@@ -190,23 +202,13 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const [postTipErr, setPostTipErr] = useState<string | null>(null);
   const [childSeatAck, setChildSeatAck] = useState(false);
   const [cashDisclaimerAck, setCashDisclaimerAck] = useState(false);
+  const [cancelConfirmRide, setCancelConfirmRide] = useState<RideRecord | null>(null);
+  const [cancellingBusy, setCancellingBusy] = useState(false);
   const [bookingError, setBookingError] = useState<string | null>(null);
   const [bookingSuccess, setBookingSuccess] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [showLiveChat, setShowLiveChat] = useState(false);
   const [activeGuestThreadKey, setActiveGuestThreadKey] = useState<string | null>(null);
-
-  // Square Up Web Payments configuration & card input refs
-  const [squareConfig, setSquareConfig] = useState<SquarePublicConfig>({
-    configured: false,
-    applicationId: null,
-    locationId: null,
-    environment: 'unconfigured',
-    locationName: null,
-  });
-  const bookingSquareCardRef = useRef<SquareCardFormHandle | null>(null);
-  const balanceSquareCardRef = useRef<SquareCardFormHandle | null>(null);
-  const postTipSquareCardRef = useRef<SquareCardFormHandle | null>(null);
   const [payingBalanceBusy, setPayingBalanceBusy] = useState(false);
   const [payingBalanceError, setPayingBalanceError] = useState<string | null>(null);
 
@@ -221,9 +223,29 @@ export const RiderView: React.FC<RiderViewProps> = ({
     currentRider?.cardBillingAddress || currentRider?.billingAddress || currentRider?.homeAddress || ''
   );
   const [removingSavedCard, setRemovingSavedCard] = useState(false);
+  const [squareConfig, setSquareConfig] = useState<SquarePublicConfig | null>(null);
+  const bookingSquareCardRef = useRef<SquareCardFormHandle | null>(null);
+  const balanceSquareCardRef = useRef<SquareCardFormHandle | null>(null);
+  const tipSquareCardRef = useRef<SquareCardFormHandle | null>(null);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/payments/square/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setSquareConfig(data as SquarePublicConfig);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const squareLive = Boolean(squareConfig?.configured);
   const hasSavedCard =
     !isGuestMode && Boolean(currentRider?.cardAuthorized && currentRider?.cardLast4);
+  const canUseSavedCardDirectly =
+    hasSavedCard && (!squareLive || Boolean(currentRider?.hasSquareCardOnFile));
 
   useEffect(() => {
     if (!cardBillingInput && currentRider) {
@@ -234,14 +256,14 @@ export const RiderView: React.FC<RiderViewProps> = ({
   }, [currentRider, cardBillingInput]);
 
   useEffect(() => {
-    if (!hasSavedCard) {
+    if (!canUseSavedCardDirectly) {
       setCardUseChoice('new_card');
       setReplaceSavedChoice('ask');
     } else {
       setCardUseChoice('ask');
       setReplaceSavedChoice('ask');
     }
-  }, [hasSavedCard, currentRider?.cardLast4]);
+  }, [canUseSavedCardDirectly, currentRider?.cardLast4]);
 
   const handleRemoveSavedCard = async () => {
     if (!riderAuthToken) return;
@@ -262,35 +284,36 @@ export const RiderView: React.FC<RiderViewProps> = ({
     }
   };
 
-  useEffect(() => {
-    let active = true;
-    fetch('/api/payments/square/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: SquarePublicConfig | null) => {
-        if (active && data) {
-          setSquareConfig(data);
-        }
-      })
-      .catch(() => {
-        // Keep unconfigured fallback
-      });
-    return () => {
-      active = false;
-    };
-  }, [state.serverTime]);
-
   // Rider Profile Panel (Strictly Name, Home/Billing Address, Phone, Email, Face Photo — zero payment info stored)
   const [showProfilePanel, setShowProfilePanel] = useState(false);
+  const [profileDriverChoice, setProfileDriverChoice] = useState<string>(
+    currentRider?.preferredDriverId || ''
+  );
+  const [savingPreferredDriver, setSavingPreferredDriver] = useState(false);
+  const [saveDriverChoiceToProfileOnOrder, setSaveDriverChoiceToProfileOnOrder] = useState(false);
+  const [receiptModalRide, setReceiptModalRide] = useState<RideRecord | null>(null);
 
   // Rating state
   const [ratingStars, setRatingStars] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
 
   useEffect(() => {
-    setSelectedDriverId(currentRider?.preferredDriverId || '');
+    setProfileDriverChoice(currentRider?.preferredDriverId || '');
   }, [currentRider?.id, currentRider?.preferredDriverId, isGuestMode]);
 
-  const isVipAccount = !isGuestMode && Boolean(currentRider?.isVip);
+  const isMjsddsAccount = !isGuestMode && Boolean(currentRider?.mjsddsEnabled);
+  const mjsddsCustomerPrice = isMjsddsAccount
+    ? Math.max(0, Number(currentRider?.mjsddsDiscountAmount || 0))
+    : 0;
+  const isVipAccount = !isMjsddsAccount && !isGuestMode && Boolean(currentRider?.isVip);
+  const riderDispatchEligibility = useMemo(
+    () => ({
+      isMjsddsRide: isMjsddsAccount,
+      isVipRide: isVipAccount,
+      discountType: isMjsddsAccount ? 'mjsdds' : isVipAccount ? 'vip' : null,
+    }),
+    [isMjsddsAccount, isVipAccount]
+  );
 
   const onlineDrivers = useMemo(
     () =>
@@ -298,9 +321,9 @@ export const RiderView: React.FC<RiderViewProps> = ({
         (d) =>
           d.isApproved &&
           (d.status === 'available' || d.status === 'on_ride') &&
-          canDriverReceiveRide(d, { isVipRide: isVipAccount })
+          canDriverReceiveRide(d, riderDispatchEligibility)
       ),
-    [state.drivers, isVipAccount]
+    [state.drivers, riderDispatchEligibility]
   );
 
   // For scheduled rides, riders may pick ANY approved eligible active driver (even if offline right now)
@@ -314,12 +337,64 @@ export const RiderView: React.FC<RiderViewProps> = ({
           !d.docsExpiredLocked &&
           d.status !== 'locked_cash_owed' &&
           d.status !== 'locked_expired_docs' &&
-          canDriverReceiveRide(d, { isVipRide: isVipAccount })
+          canDriverReceiveRide(d, riderDispatchEligibility)
       ),
-    [state.drivers, isVipAccount]
+    [state.drivers, riderDispatchEligibility]
   );
 
   const selectableDrivers = isScheduled ? schedulableDrivers : onlineDrivers;
+
+  // Saved preferred driver object from Rider Profile (stays preserved even when that driver is currently offline)
+  const savedPreferredDriverObj = useMemo(
+    () =>
+      !isGuestMode && currentRider?.preferredDriverId
+        ? state.drivers.find((d) => d.userId === currentRider.preferredDriverId) || null
+        : null,
+    [isGuestMode, currentRider?.preferredDriverId, state.drivers]
+  );
+
+  // Auto-apply saved Rider Profile preferred driver on login, profile save, or Scheduled/On-Demand switch,
+  // WITHOUT overriding a manual driver choice during live WebSocket GPS updates:
+  const lastDriverPrefSyncKeyRef = useRef<string>('');
+  const savedPrefOnlineNow = Boolean(
+    savedPreferredDriverObj &&
+      onlineDrivers.some((d) => d.userId === savedPreferredDriverObj.userId)
+  );
+  const savedPrefSchedulableNow = Boolean(
+    savedPreferredDriverObj &&
+      schedulableDrivers.some((d) => d.userId === savedPreferredDriverObj.userId)
+  );
+  useEffect(() => {
+    if (isGuestMode) {
+      setSelectedDriverId('');
+      lastDriverPrefSyncKeyRef.current = 'guest';
+      return;
+    }
+    const prefId = currentRider?.preferredDriverId || '';
+    const syncKey = `${currentRider?.id || ''}|${prefId}|${isScheduled ? 'sched' : 'ondemand'}|${savedPrefOnlineNow ? 'on' : 'off'}|${savedPrefSchedulableNow ? 'sc' : 'no'}`;
+    if (lastDriverPrefSyncKeyRef.current === syncKey) return;
+    lastDriverPrefSyncKeyRef.current = syncKey;
+
+    if (!prefId) return;
+    if (isScheduled) {
+      if (savedPrefSchedulableNow) {
+        setSelectedDriverId(prefId);
+      }
+    } else if (savedPrefOnlineNow) {
+      setSelectedDriverId(prefId);
+    } else if (selectedDriverId === prefId) {
+      // Saved driver is offline right now; keep dropdown on First Available Online Driver without overwriting Rider Profile preference
+      setSelectedDriverId('');
+    }
+  }, [
+    currentRider?.id,
+    currentRider?.preferredDriverId,
+    isGuestMode,
+    isScheduled,
+    savedPrefOnlineNow,
+    savedPrefSchedulableNow,
+    selectedDriverId,
+  ]);
 
   const hasPickup = pickupAddress.trim().length > 0;
 
@@ -370,6 +445,46 @@ export const RiderView: React.FC<RiderViewProps> = ({
     };
   }, [pickupAddress, pickupLocated]);
 
+  // Detect user's exact device GPS location in the background to suggest for Pickup (never pre-filling or defaulting the input)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setDeviceGpsDetectStatus('unavailable');
+      return;
+    }
+    let cancelled = false;
+    setDeviceGpsDetectStatus('detecting');
+    getPhoneGpsPosition()
+      .then(async (gps) => {
+        if (cancelled) return;
+        setRiderPhoneGps(gps);
+        const located = await reverseGeocodeCoords(gps.lat, gps.lng);
+        if (cancelled) return;
+        setDeviceGpsSuggestion(located);
+        setDeviceGpsDetectStatus('ready');
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDeviceGpsDetectStatus('unavailable');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleApplyDeviceGpsSuggestionAsPickup = (located: GeocodedLocation) => {
+    setPickupLocated(located);
+    syncPickupFromFull(located.formattedAddress);
+    setPickupShowSuggestions(false);
+    setPickupSuggestions([]);
+    setGpsErrorMsg(null);
+    setGpsStatusMsg(
+      riderPhoneGps?.accuracyMeters
+        ? `Phone GPS locked (±${Math.round(riderPhoneGps.accuracyMeters)}m): ${located.formattedAddress}`
+        : `Pickup set from your device GPS: ${located.formattedAddress}`
+    );
+  };
+
   // Live free address / business / ZIP autocomplete for Destination / Dropoff Address
   useEffect(() => {
     const q = dropoffAddress.trim();
@@ -396,8 +511,42 @@ export const RiderView: React.FC<RiderViewProps> = ({
     };
   }, [dropoffAddress, dropoffLocated]);
 
+  const syncPickupFromFull = (fullAddr: string) => {
+    setPickupAddress(fullAddr);
+    const parts = parseHouseStreetZip(fullAddr);
+    setPickupHouse(parts.houseNumber);
+    setPickupStreet(parts.street);
+    setPickupZip(parts.zip);
+  };
+
+  const syncDropoffFromFull = (fullAddr: string) => {
+    setDropoffAddress(fullAddr);
+    const parts = parseHouseStreetZip(fullAddr);
+    setDropoffHouse(parts.houseNumber);
+    setDropoffStreet(parts.street);
+    setDropoffZip(parts.zip);
+  };
+
+  const handlePickupPartChange = (house: string, street: string, zip: string) => {
+    setPickupHouse(house);
+    setPickupStreet(street);
+    setPickupZip(zip);
+    setPickupAddress(combineHouseStreetZip(house, street, zip));
+    setPickupLocated(null);
+    setPickupShowSuggestions(true);
+  };
+
+  const handleDropoffPartChange = (house: string, street: string, zip: string) => {
+    setDropoffHouse(house);
+    setDropoffStreet(street);
+    setDropoffZip(zip);
+    setDropoffAddress(combineHouseStreetZip(house, street, zip));
+    setDropoffLocated(null);
+    setDropoffShowSuggestions(true);
+  };
+
   const handleSelectPickupSuggestion = (s: AddressSuggestion) => {
-    setPickupAddress(s.formattedAddress);
+    syncPickupFromFull(s.formattedAddress);
     setPickupLocated({
       formattedAddress: s.formattedAddress,
       streetAddress: s.streetAddress,
@@ -407,16 +556,16 @@ export const RiderView: React.FC<RiderViewProps> = ({
       placeId: s.id,
       source: 'zip_street_locator',
       distanceFromMansfieldMiles: s.distanceFromMansfieldMiles,
-      isOutOfRange: s.distanceFromMansfieldMiles > 30,
+      isOutOfRange: s.distanceFromMansfieldMiles > SERVICE_RADIUS_MILES,
     });
     setPickupShowSuggestions(false);
     setPickupSuggestions([]);
     setGpsErrorMsg(null);
-    setGpsStatusMsg(`Pickup address verified: ${s.formattedAddress}`);
+    setGpsStatusMsg(`Pickup GPS verified: ${s.formattedAddress}`);
   };
 
   const handleSelectDropoffSuggestion = (s: AddressSuggestion) => {
-    setDropoffAddress(s.formattedAddress);
+    syncDropoffFromFull(s.formattedAddress);
     setDropoffLocated({
       formattedAddress: s.formattedAddress,
       streetAddress: s.streetAddress,
@@ -426,29 +575,30 @@ export const RiderView: React.FC<RiderViewProps> = ({
       placeId: s.id,
       source: 'zip_street_locator',
       distanceFromMansfieldMiles: s.distanceFromMansfieldMiles,
-      isOutOfRange: s.distanceFromMansfieldMiles > 30,
+      isOutOfRange: s.distanceFromMansfieldMiles > SERVICE_RADIUS_MILES,
     });
     setDropoffShowSuggestions(false);
     setDropoffSuggestions([]);
     setGpsErrorMsg(null);
-    setGpsStatusMsg(`Destination verified: ${s.formattedAddress}`);
+    setGpsStatusMsg(`Destination GPS verified: ${s.formattedAddress}`);
   };
 
   const handleLocatePickupByAddress = async () => {
-    if (!pickupAddress.trim()) {
-      setGpsErrorMsg('Enter a pickup street address, business name, or ZIP code to locate.');
+    const combined = combineHouseStreetZip(pickupHouse, pickupStreet, pickupZip) || pickupAddress.trim();
+    if (!combined) {
+      setGpsErrorMsg('Enter house number, street, and ZIP code to locate pickup by GPS.');
       return;
     }
     setGpsErrorMsg(null);
     setGpsStatusMsg(null);
     setPickupLocating(true);
     try {
-      const zip = extractZipCode(pickupAddress) || '';
-      const located = await geocodeStreetAndZip(pickupAddress.trim(), zip);
+      const zip = pickupZip.trim() || extractZipCode(combined) || '';
+      const located = await geocodeStreetAndZip(combined, zip);
       setPickupLocated(located);
-      setPickupAddress(located.formattedAddress);
+      syncPickupFromFull(located.formattedAddress);
       setPickupShowSuggestions(false);
-      setGpsStatusMsg(`Located pickup address: ${located.formattedAddress}`);
+      setGpsStatusMsg(`Located pickup by GPS: ${located.formattedAddress}`);
     } catch (err) {
       setGpsErrorMsg(err instanceof Error ? err.message : 'Unable to locate pickup address.');
     } finally {
@@ -464,13 +614,16 @@ export const RiderView: React.FC<RiderViewProps> = ({
       const gps = await getPhoneGpsPosition();
       setRiderPhoneGps(gps);
       const located = await reverseGeocodeCoords(gps.lat, gps.lng);
+      setDeviceGpsSuggestion(located);
+      setDeviceGpsDetectStatus('ready');
       setPickupLocated(located);
-      setPickupAddress(located.formattedAddress);
+      syncPickupFromFull(located.formattedAddress);
       setPickupShowSuggestions(false);
       setGpsStatusMsg(
         `Phone GPS locked (±${Math.round(gps.accuracyMeters)}m): ${located.formattedAddress}`
       );
     } catch (err) {
+      setDeviceGpsDetectStatus('unavailable');
       setGpsErrorMsg(err instanceof Error ? err.message : 'Unable to access phone GPS.');
     } finally {
       setPickupLocating(false);
@@ -496,19 +649,42 @@ export const RiderView: React.FC<RiderViewProps> = ({
   };
 
   const handleLocateDropoff = async () => {
-    if (!dropoffAddress.trim()) return;
+    const combined = combineHouseStreetZip(dropoffHouse, dropoffStreet, dropoffZip) || dropoffAddress.trim();
+    if (!combined) {
+      setGpsErrorMsg('Enter house number, street, and ZIP code to locate destination by GPS.');
+      return;
+    }
     setGpsErrorMsg(null);
     setDropoffLocating(true);
     try {
-      const zip = extractZipCode(dropoffAddress) || '';
-      const located = await geocodeStreetAndZip(dropoffAddress.trim(), zip);
+      const zip = dropoffZip.trim() || extractZipCode(combined) || '';
+      const located = await geocodeStreetAndZip(combined, zip);
       setDropoffLocated(located);
-      setDropoffAddress(located.formattedAddress);
-      setGpsStatusMsg(`Located destination: ${located.formattedAddress}`);
+      syncDropoffFromFull(located.formattedAddress);
+      setDropoffShowSuggestions(false);
+      setGpsStatusMsg(`Located destination by GPS: ${located.formattedAddress}`);
     } catch (err) {
       setGpsErrorMsg(err instanceof Error ? err.message : 'Unable to locate destination.');
     } finally {
       setDropoffLocating(false);
+    }
+  };
+
+  const handleLocateStopByGps = async (idx: number) => {
+    const raw = (stops[idx] || '').trim();
+    if (!raw) return;
+    setGpsErrorMsg(null);
+    try {
+      const zip = extractZipCode(raw) || '';
+      const located = await geocodeStreetAndZip(raw, zip);
+      setStops((prev) => prev.map((s, i) => (i === idx ? located.formattedAddress : s)));
+      setStopCoordsMap((prev) => ({
+        ...prev,
+        [located.formattedAddress]: { lat: located.lat, lng: located.lng },
+      }));
+      setGpsStatusMsg(`Located Stop ${idx + 1} by GPS: ${located.formattedAddress}`);
+    } catch (err) {
+      setGpsErrorMsg(err instanceof Error ? err.message : 'Unable to locate stop address.');
     }
   };
 
@@ -519,8 +695,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
       const gps = await getPhoneGpsPosition();
       setRiderPhoneGps(gps);
       const located = await reverseGeocodeCoords(gps.lat, gps.lng);
+      setDeviceGpsSuggestion(located);
+      setDeviceGpsDetectStatus('ready');
       setDropoffLocated(located);
-      setDropoffAddress(located.formattedAddress);
+      syncDropoffFromFull(located.formattedAddress);
+      setDropoffShowSuggestions(false);
       setGpsStatusMsg(`Destination set from Phone GPS: ${located.formattedAddress}`);
     } catch (err) {
       setGpsErrorMsg(err instanceof Error ? err.message : 'Unable to access phone GPS.');
@@ -590,28 +769,26 @@ export const RiderView: React.FC<RiderViewProps> = ({
       stops: stops
         .filter((s) => s.trim().length > 0)
         .map((s) => stopCoordsMap[s.trim()] || resolveAddressCoordinates(s)),
-      driverPickupMinutes: driverEta.minutes,
-      driverPickupMiles: driverEta.miles,
       paymentMethod,
       tipPercent:
         tipMode === '15' ? 15 : tipMode === '20' ? 20 : tipMode === '25' ? 25 : null,
       customTipAmount: tipMode === 'custom' ? Number(customTip || 0) : undefined,
+      isMjsdds: isMjsddsAccount,
+      mjsddsDiscountAmount: mjsddsCustomerPrice,
       isVip: isVipAccount,
-      seniorDiscount: !isGuestMode && Boolean(currentRider?.seniorDiscount),
-      militaryDiscount: !isGuestMode && Boolean(currentRider?.militaryDiscount),
+      seniorDiscount: false,
+      militaryDiscount: false,
     });
   }, [
     pickupCoords,
     dropoffCoords,
     stops,
-    driverEta,
     paymentMethod,
     tipMode,
     customTip,
-    isGuestMode,
+    isMjsddsAccount,
+    mjsddsCustomerPrice,
     isVipAccount,
-    currentRider?.seniorDiscount,
-    currentRider?.militaryDiscount,
   ]);
 
   // Active & recent rides for current rider (or guest)
@@ -622,15 +799,37 @@ export const RiderView: React.FC<RiderViewProps> = ({
     return state.rides.filter((r) => r.riderId === currentRider.id);
   }, [state.rides, currentRider, isGuestMode]);
 
-  const activeRide: RideRecord | null = useMemo(
+  const upcomingScheduledRides: RideRecord[] = useMemo(
     () =>
-      myRides.find((r) =>
-        ['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived', 'in_progress', 'at_stop'].includes(
-          r.status
+      myRides
+        .filter(
+          (r) =>
+            r.isScheduled &&
+            !['completed', 'cancelled_rider', 'cancelled_driver'].includes(r.status)
         )
-      ) || null,
+        .sort(
+          (a, b) =>
+            Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt)
+        ),
     [myRides]
   );
+
+  const activeRide: RideRecord | null = useMemo(() => {
+    const openRides = myRides.filter((r) =>
+      ['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived', 'in_progress', 'at_stop'].includes(
+        r.status
+      )
+    );
+    if (openRides.length === 0) return null;
+    // Prioritize an active in-progress/accepted/immediate ride first so future scheduled rides never vanish or block it
+    const immediateOrDispatched = openRides.find(
+      (r) =>
+        !r.isScheduled ||
+        ['accepted', 'queued', 'arrived', 'in_progress', 'at_stop'].includes(r.status) ||
+        isScheduledRideReadyForDispatch(r, nowMs)
+    );
+    return immediateOrDispatched || openRides[0] || null;
+  }, [myRides, nowMs]);
 
   // Live Rider Route / Destination / Mid-Trip Stop Editor (available at all times during an active ride)
   const [editingRouteRideId, setEditingRouteRideId] = useState<string | null>(null);
@@ -728,22 +927,29 @@ export const RiderView: React.FC<RiderViewProps> = ({
       dropoffLat: resolvedDrop.lat,
       dropoffLng: resolvedDrop.lng,
       stops: previewStops,
-      driverPickupMinutes: activeRide.driverPickupMinutes || 0,
-      driverPickupMiles: activeRide.driverPickupMiles || 0,
       paymentMethod: activeRide.paymentMethod,
       tipPercent: activeRide.tipPercent ?? null,
       customTipAmount: activeRide.tipPercent === null ? activeRide.tipAmount : 0,
+      needsCarSeat: Boolean(activeRide.needsCarSeat),
       seniorDiscount: activeRide.discountType === 'senior',
       militaryDiscount: activeRide.discountType === 'military',
+      isMjsdds: Boolean(activeRide.isMjsddsRide || activeRide.discountType === 'mjsdds'),
+      mjsddsDiscountAmount:
+        activeRide.isMjsddsRide || activeRide.discountType === 'mjsdds'
+          ? Math.max(0, Number(currentRider?.mjsddsDiscountAmount ?? activeRide.totalFare - activeRide.tipAmount))
+          : 0,
       isVip: Boolean(activeRide.isVipRide || activeRide.discountType === 'vip'),
       waitMinutes: activeRide.waitMinutes || 0,
     });
-    const extraStopWaitFee = activeRide.stops.reduce((acc, s) => acc + (s.waitFee || 0), 0);
+    const extraStopWaitFee =
+      activeRide.isMjsddsRide || activeRide.discountType === 'mjsdds'
+        ? 0
+        : activeRide.stops.reduce((acc, s) => acc + (s.waitFee || 0), 0);
     return {
       ...q,
       totalFare: Number((q.totalFare + extraStopWaitFee).toFixed(2)),
     };
-  }, [activeRide, editingRouteRideId, routeEditDropoff, routeEditDropoffCoords, routeEditStops]);
+  }, [activeRide, currentRider?.mjsddsDiscountAmount, editingRouteRideId, routeEditDropoff, routeEditDropoffCoords, routeEditStops]);
 
   const handleSaveRouteUpdate = async () => {
     if (!activeRide) return;
@@ -794,6 +1000,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
       }
       const resp = await fetch(`/api/rides/${encodeURIComponent(activeRide.id)}/route`, {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers,
         body: JSON.stringify({
           dropoffAddress: cleanDropoff,
@@ -840,7 +1047,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
     return null;
   }, [activeRide, nowMs]);
 
-  const submitRideRequest = async (overrideSquareSourceId?: string) => {
+  const submitRideRequest = async () => {
     setBookingError(null);
     setBookingSuccess(null);
 
@@ -903,24 +1110,10 @@ export const RiderView: React.FC<RiderViewProps> = ({
         tipMode === '15' ? 15 : tipMode === '20' ? 20 : tipMode === '25' ? 25 : null;
       const customTipVal = tipMode === 'custom' ? Number(customTip || 0) : 0;
 
-      let squareSourceId: string | null = null;
       let cardRequestBody: Record<string, unknown> = {};
 
       if (paymentMethod === 'card') {
-        const squareLive =
-          squareConfig.configured &&
-          squareConfig.applicationId &&
-          squareConfig.locationId &&
-          squareConfig.environment !== 'unconfigured';
-
-        if (overrideSquareSourceId) {
-          squareSourceId = overrideSquareSourceId;
-          cardRequestBody = {
-            useSavedCard: false,
-            cardAction: 'one_time',
-            cardBillingAddress: cardBillingInput.trim(),
-          };
-        } else if (hasSavedCard) {
+        if (canUseSavedCardDirectly) {
           if (cardUseChoice === 'ask') {
             setBookingError(
               `Please click YES to use your saved card ending in ${currentRider?.cardLast4}, or click NO to enter a different debit/credit card.`
@@ -941,23 +1134,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
             }
             const cardAction = replaceSavedChoice === 'replace' ? 'replace_saved' : 'one_time';
             if (squareLive) {
-              if (!bookingSquareCardRef.current?.isReady()) {
-                setBookingError(
-                  'Square secure card entry is still loading. Please wait a moment and enter your card details.'
-                );
+              if (!bookingSquareCardRef.current) {
+                setBookingError('Secure Square card input is still loading. Please try again.');
                 return;
               }
               const tokenized = await bookingSquareCardRef.current.tokenize();
-              if (tokenized.error || !tokenized.token) {
-                setBookingError(
-                  tokenized.error || 'Please enter valid card details via Square before booking.'
-                );
-                return;
-              }
-              squareSourceId = tokenized.token;
               cardRequestBody = {
                 useSavedCard: false,
                 cardAction,
+                squareSourceId: tokenized.sourceId,
+                cardLast4: tokenized.cardLast4,
+                cardBrand: tokenized.cardBrand,
+                cardExpMonth: tokenized.expMonth,
+                cardExpYear: tokenized.expYear,
                 cardBillingAddress: cardBillingInput.trim(),
               };
             } else {
@@ -985,23 +1174,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
         } else {
           const cardAction = !isGuestMode && saveFirstCard ? 'save_new' : 'one_time';
           if (squareLive) {
-            if (!bookingSquareCardRef.current?.isReady()) {
-              setBookingError(
-                'Square secure card entry is still loading. Please wait a moment and enter your card details.'
-              );
+            if (!bookingSquareCardRef.current) {
+              setBookingError('Secure Square card input is still loading. Please try again.');
               return;
             }
             const tokenized = await bookingSquareCardRef.current.tokenize();
-            if (tokenized.error || !tokenized.token) {
-              setBookingError(
-                tokenized.error || 'Please enter valid card details via Square before booking.'
-              );
-              return;
-            }
-            squareSourceId = tokenized.token;
             cardRequestBody = {
               useSavedCard: false,
               cardAction,
+              squareSourceId: tokenized.sourceId,
+              cardLast4: tokenized.cardLast4,
+              cardBrand: tokenized.cardBrand,
+              cardExpMonth: tokenized.expMonth,
+              cardExpYear: tokenized.expYear,
               cardBillingAddress: cardBillingInput.trim(),
             };
           } else {
@@ -1044,6 +1229,12 @@ export const RiderView: React.FC<RiderViewProps> = ({
           dropoffLng: dropoffCoords.lng,
           stops: serializedStops,
           requestedDriverId: selectedDriverId || null,
+          savePreferredDriverToProfile: Boolean(
+            !isGuestMode &&
+              currentRider &&
+              selectedDriverId &&
+              (saveDriverChoiceToProfileOnOrder || !currentRider.preferredDriverId)
+          ),
           isScheduled,
           scheduledFor: scheduledForIso,
           paymentMethod,
@@ -1052,19 +1243,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
           customTipAmount: customTipVal,
           childSeatAcknowledged: childSeatAck,
           ...cardRequestBody,
-          ...(squareSourceId ? { squareSourceId } : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         setBookingError(data.error || 'Unable to place ride request.');
       } else {
-        // Immediately wipe raw card entry inputs from memory so full card number is never visible again after use
+        // Immediately wipe raw card entry inputs from memory and reset embedded Square card form
         setCardNumberInput('');
         setCardExpiryInput('');
         setCardCvvInput('');
         setReplaceSavedChoice('ask');
         setCardUseChoice('ask');
+        void bookingSquareCardRef.current?.reset();
         const openAtLabel =
           data.dispatchOpensAt && !data.readyForDispatchNow
             ? new Date(data.dispatchOpensAt).toLocaleString([], {
@@ -1092,7 +1283,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
               ? openAtLabel
                 ? `Scheduled ride confirmed for ${new Date(scheduledForIso).toLocaleString()}! Dispatch opens at ${openAtLabel} (30 min before pickup) so your driver is never late.`
                 : `Scheduled ride confirmed for ${new Date(scheduledForIso).toLocaleString()}! Drivers are being dispatched now.`
-              : 'Ride dispatched! Drivers are being alerted now.'
+              : 'Ride dispatched! Keep the Rider App open until your ride is finished so you receive arrival notifications.'
           );
           setChildSeatAck(false);
           setIsScheduled(false);
@@ -1113,41 +1304,56 @@ export const RiderView: React.FC<RiderViewProps> = ({
     await submitRideRequest();
   };
 
-  const handlePayUnpaidBalanceWithSquare = async (overrideSquareSourceId?: string) => {
+  const handlePayUnpaidBalance = async () => {
     if (!currentRider || currentRider.unpaidBalance <= 0) return;
     setPayingBalanceError(null);
-    if (
-      !squareConfig.configured ||
-      !squareConfig.applicationId ||
-      !squareConfig.locationId ||
-      squareConfig.environment === 'unconfigured'
-    ) {
-      setPayingBalanceError('Square Up credit card processing is not configured yet.');
-      return;
-    }
-    if (!overrideSquareSourceId && !balanceSquareCardRef.current?.isReady()) {
-      setPayingBalanceError('Square card entry is still loading. Please wait a moment.');
-      return;
-    }
     setPayingBalanceBusy(true);
     try {
-      let tokenToCharge = overrideSquareSourceId || '';
-      if (!tokenToCharge) {
-        const tokenized = await balanceSquareCardRef.current!.tokenize();
-        if (tokenized.error || !tokenized.token) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (riderAuthToken) headers.Authorization = `Bearer ${riderAuthToken}`;
+
+      let payload: Record<string, unknown>;
+      if (canUseSavedCardDirectly) {
+        payload = { useSavedCard: true };
+      } else if (squareLive) {
+        if (!balanceSquareCardRef.current) {
+          setPayingBalanceError('Secure Square card input is still loading. Please try again.');
+          return;
+        }
+        const tokenized = await balanceSquareCardRef.current.tokenize();
+        payload = {
+          useSavedCard: false,
+          squareSourceId: tokenized.sourceId,
+          cardLast4: tokenized.cardLast4,
+          cardBrand: tokenized.cardBrand,
+        };
+      } else {
+        const check = validateCardEntry({
+          cardNumber: cardNumberInput,
+          expiry: cardExpiryInput,
+          cvv: cardCvvInput,
+          billingAddress: cardBillingInput,
+        });
+        if (!check.valid) {
           setPayingBalanceError(
-            tokenized.error || 'Enter your complete card number, expiration, CVV, and ZIP code.'
+            check.error || 'Please enter valid debit or credit card details below to pay your balance.'
           );
           return;
         }
-        tokenToCharge = tokenized.token;
+        payload = {
+          useSavedCard: false,
+          cardLast4: check.last4,
+          cardBrand: check.brand,
+          cardExpMonth: check.expMonth,
+          cardExpYear: check.expYear,
+          cardBillingAddress: check.billingAddress,
+        };
       }
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (riderAuthToken) headers.Authorization = `Bearer ${riderAuthToken}`;
+
       const payRes = await fetch(`/api/riders/${currentRider.id}/pay-balance`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ squareSourceId: tokenToCharge }),
+        body: JSON.stringify(payload),
       });
       const payData = await payRes.json().catch(() => ({}));
       if (!payRes.ok) {
@@ -1155,19 +1361,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
         return;
       }
       setBookingSuccess(
-        `Paid $${Number(payData.paidAmount || currentRider.unpaidBalance).toFixed(2)} via Square — your account and pickup address are now unlocked!`
+        `Paid $${Number(payData.paidAmount || currentRider.unpaidBalance).toFixed(2)} — your account and pickup address are now unlocked!`
       );
       await onRefresh();
     } catch (err) {
       setPayingBalanceError(
-        err instanceof Error ? err.message : 'Unable to process Square card payment.'
+        err instanceof Error ? err.message : 'Unable to process card balance payment.'
       );
     } finally {
       setPayingBalanceBusy(false);
     }
   };
 
-  const handleApplyPostRideTip = async (ride: RideRecord, overrideSquareSourceId?: string) => {
+  const handleApplyPostRideTip = async (ride: RideRecord) => {
     setPostTipErr(null);
     setPostTipMsg(null);
     setPostTipBusy(true);
@@ -1181,37 +1387,27 @@ export const RiderView: React.FC<RiderViewProps> = ({
         0,
         ride.totalFare - ride.tipAmount - ride.cardProcessingFee
       );
-      const desiredTip =
+      const targetTip =
         postTipMode === '15' || postTipMode === '20' || postTipMode === '25'
           ? Math.round(preTipSubtotal * Number(postTipMode)) / 100
           : postTipMode === 'custom'
             ? Math.max(0, Math.round(Number(postCustomTip || 0) * 100) / 100)
             : 0;
-      const tipDelta = Math.round((desiredTip - ride.tipAmount) * 100) / 100;
+      const tipDelta = Math.round((targetTip - ride.tipAmount) * 100) / 100;
 
-      let squareSourceId: string | null = overrideSquareSourceId || null;
+      let squareSourceId: string | undefined;
       if (
-        !squareSourceId &&
+        squareLive &&
         ride.paymentMethod === 'card' &&
         tipDelta > 0 &&
-        squareConfig.configured &&
-        squareConfig.applicationId &&
-        squareConfig.locationId &&
-        squareConfig.environment !== 'unconfigured' &&
-        ride.squarePaymentId
+        !canUseSavedCardDirectly
       ) {
-        if (!postTipSquareCardRef.current?.isReady()) {
-          setPostTipErr('Enter your card details below to pay the added driver tip via Square.');
+        if (!tipSquareCardRef.current) {
+          setPostTipErr('Secure Square card input is still loading. Please try again.');
           return;
         }
-        const tokenized = await postTipSquareCardRef.current.tokenize();
-        if (tokenized.error || !tokenized.token) {
-          setPostTipErr(
-            tokenized.error || 'Please verify your card details to charge the added tip.'
-          );
-          return;
-        }
-        squareSourceId = tokenized.token;
+        const tokenized = await tipSquareCardRef.current.tokenize();
+        squareSourceId = tokenized.sourceId;
       }
 
       const res = await fetch(`/api/rides/${ride.id}/tip`, {
@@ -1243,23 +1439,64 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
   const handleSavePreferredDriver = async (driverId: string) => {
     if (isGuestMode || !currentRider) return;
+    setBookingError(null);
+    setSavingPreferredDriver(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (riderAuthToken) headers.Authorization = `Bearer ${riderAuthToken}`;
+      const resp = await fetch(`/api/users/${currentRider.id}/profile`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ preferredDriverId: driverId || null }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setBookingError(data.error || 'Could not save preferred driver right now.');
+        return;
+      }
+      setProfileDriverChoice(driverId || '');
+      setSaveDriverChoiceToProfileOnOrder(false);
+      const savedDriverName = driverId
+        ? state.drivers.find((d) => d.userId === driverId)?.name || 'Selected driver'
+        : null;
+      setBookingSuccess(
+        savedDriverName
+          ? `${savedDriverName} saved to your Rider Profile! Your preference will be kept for both scheduled and on-demand rides.`
+          : 'Preferred driver preference cleared from your Rider Profile.'
+      );
+      await onRefresh();
+    } finally {
+      setSavingPreferredDriver(false);
+    }
+  };
+
+  const handleConfirmScheduledRiderOnWay = async (rideId: string) => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (riderAuthToken) headers.Authorization = `Bearer ${riderAuthToken}`;
-    await fetch(`/api/users/${currentRider.id}/profile`, {
-      method: 'PATCH',
+    await fetch(`/api/rides/${rideId}/scheduled-rider-on-way`, {
+      method: 'POST',
+      credentials: 'same-origin',
       headers,
-      body: JSON.stringify({ preferredDriverId: driverId || null }),
+      body: JSON.stringify({}),
     });
+    setBookingSuccess('Confirmed! Your driver has been notified that you are on your way.');
     await onRefresh();
   };
 
   const handleCancelRider = async (rideId: string, simulateLateCancel = false) => {
-    await fetch(`/api/rides/${rideId}/cancel-rider`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ simulateLateCancel }),
-    });
-    await onRefresh();
+    setCancellingBusy(true);
+    try {
+      await fetch(`/api/rides/${rideId}/cancel-rider`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ simulateLateCancel }),
+      });
+      setCancelConfirmRide(null);
+      await onRefresh();
+    } finally {
+      setCancellingBusy(false);
+    }
   };
 
   const handleSubmitRating = async (rideId: string) => {
@@ -1305,7 +1542,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
             {isGuestMode ? 'One-Time Guest Checkout (Admin Live Chat Approval)' : `Welcome, ${currentRider?.name}`}
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
-            <span>30-Mi Radius from Downtown Mansfield, Ohio</span>
+            <span>{SERVICE_RADIUS_MILES}-Mi Radius from Downtown Mansfield, Ohio</span>
             <span aria-hidden="true">·</span>
             <span>Zero Surge Pricing</span>
             <span aria-hidden="true">·</span>
@@ -1476,11 +1713,69 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 </button>
               )}
             </div>
+            <div className="md:col-span-2 rounded-xl border border-blue-200 bg-blue-50/50 px-3.5 py-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-slate-700 flex items-center gap-1.5">
+                  <Heart className="h-3.5 w-3.5 text-blue-700" />
+                  Preferred Driver (Saved to Rider Profile — Kept for Scheduled &amp; On-Demand Rides)
+                </div>
+                {savedPreferredDriverObj && (
+                  <span className="rounded-md bg-blue-100 px-2 py-0.5 text-[10px] font-extrabold text-blue-900">
+                    Saved: {savedPreferredDriverObj.name} (
+                    {savedPreferredDriverObj.status === 'available' ||
+                    savedPreferredDriverObj.status === 'on_ride'
+                      ? 'Online Now'
+                      : 'Offline'}
+                    )
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <select
+                  value={profileDriverChoice}
+                  onChange={(e) => setProfileDriverChoice(e.target.value)}
+                  className="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900"
+                >
+                  <option value="">No Preferred Driver (First Available Driver)</option>
+                  {schedulableDrivers.map((d) => {
+                    const isOnline = d.status === 'available' || d.status === 'on_ride';
+                    return (
+                      <option key={d.userId} value={d.userId}>
+                        {d.name} · {isOnline ? 'Online Now' : 'Offline'} · ★{d.ratingAvg.toFixed(1)}
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  disabled={
+                    savingPreferredDriver ||
+                    profileDriverChoice === (currentRider.preferredDriverId || '')
+                  }
+                  onClick={() => void handleSavePreferredDriver(profileDriverChoice)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <Heart className="h-3.5 w-3.5" />
+                  {savingPreferredDriver
+                    ? 'Saving...'
+                    : profileDriverChoice === (currentRider.preferredDriverId || '')
+                      ? 'Saved in Profile'
+                      : 'Save to Profile'}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-600">
+                Your preferred driver stays permanently saved in your Rider Profile and automatically pre-selects whenever you order an on-demand ride (when online) or schedule a ride.
+              </p>
+            </div>
           </div>
 
           <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3 text-[11px] font-bold text-slate-800 leading-relaxed space-y-1">
             <div>{RIDER_PRIVACY_DISCLAIMER}</div>
-            <div className="text-emerald-900">{CARD_PRIVACY_REMINDER}</div>
+            <div className="text-emerald-900">
+              {CARD_PRIVACY_REMINDER} Only you (the rider) may change or remove the credit card on
+              your own account — Admins are never allowed to remove or replace a rider&apos;s credit
+              card.
+            </div>
           </div>
         </div>
       )}
@@ -1532,38 +1827,45 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   Contact Supervisor Chat
                 </button>
               </div>
-              {squareConfig.configured &&
-                squareConfig.applicationId &&
-                squareConfig.locationId &&
-                squareConfig.environment !== 'unconfigured' && (
-                  <div className="border-t border-slate-200 pt-3 space-y-2.5">
+              <div className="border-t border-slate-200 pt-3 space-y-2.5">
+                {payingBalanceError && (
+                  <div className="text-xs font-bold text-red-700">{payingBalanceError}</div>
+                )}
+                {canUseSavedCardDirectly ? (
+                  <button
+                    type="button"
+                    disabled={payingBalanceBusy}
+                    onClick={() => void handlePayUnpaidBalance()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:bg-slate-400 cursor-pointer"
+                  >
+                    <CreditCard className="h-3.5 w-3.5" />
+                    {payingBalanceBusy
+                      ? 'Processing Payment...'
+                      : `Pay $${currentRider.unpaidBalance.toFixed(2)} with Saved Card (•••• ${currentRider.cardLast4}) & Unlock Now`}
+                  </button>
+                ) : squareLive && squareConfig ? (
+                  <div className="space-y-2.5">
                     <SquareCardForm
                       ref={balanceSquareCardRef}
-                      applicationId={squareConfig.applicationId}
-                      locationId={squareConfig.locationId}
-                      environment={squareConfig.environment}
-                      label={`Pay $${currentRider.unpaidBalance.toFixed(2)} Balance & Unlock Account Immediately`}
+                      config={squareConfig}
+                      postalCode={cardBillingInput.match(/\b(\d{5})\b/)?.[1]}
                       disabled={payingBalanceBusy}
-                      applePayAmount={currentRider.unpaidBalance}
-                      applePayLabel="24/7 Rides Balance"
-                      onApplePayTokenized={(token) => handlePayUnpaidBalanceWithSquare(token)}
+                      compact
                     />
-                    {payingBalanceError && (
-                      <div className="text-xs font-bold text-red-700">{payingBalanceError}</div>
-                    )}
                     <button
                       type="button"
                       disabled={payingBalanceBusy}
-                      onClick={() => void handlePayUnpaidBalanceWithSquare()}
+                      onClick={() => void handlePayUnpaidBalance()}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:bg-slate-400 cursor-pointer"
                     >
                       <CreditCard className="h-3.5 w-3.5" />
                       {payingBalanceBusy
-                        ? 'Processing Square Payment...'
-                        : `Pay $${currentRider.unpaidBalance.toFixed(2)} & Unlock Now`}
+                        ? 'Processing Payment...'
+                        : `Pay $${currentRider.unpaidBalance.toFixed(2)} Now & Unlock Account`}
                     </button>
                   </div>
-                )}
+                ) : null}
+              </div>
             </div>
           )}
         </div>
@@ -1639,6 +1941,14 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   >
                     Submit Rating
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setReceiptModalRide(unratedCompletedRide)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-white px-3.5 py-2 text-xs font-bold text-blue-800 hover:bg-blue-50 cursor-pointer"
+                  >
+                    <Receipt className="h-3.5 w-3.5" />
+                    View Receipt
+                  </button>
                 </div>
               </div>
 
@@ -1700,26 +2010,18 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </div>
                 )}
 
-                {unratedCompletedRide.paymentMethod === 'card' &&
-                  squareConfig.configured &&
-                  squareConfig.applicationId &&
-                  squareConfig.locationId &&
-                  squareConfig.environment !== 'unconfigured' &&
-                  Boolean(unratedCompletedRide.squarePaymentId) &&
-                  selectedPostTip > unratedCompletedRide.tipAmount && (
-                    <div className="border-t border-slate-200 pt-2.5">
+                {squareLive &&
+                  squareConfig &&
+                  unratedCompletedRide.paymentMethod === 'card' &&
+                  selectedPostTip > unratedCompletedRide.tipAmount &&
+                  !canUseSavedCardDirectly && (
+                    <div className="pt-1">
                       <SquareCardForm
-                        ref={postTipSquareCardRef}
-                        applicationId={squareConfig.applicationId}
-                        locationId={squareConfig.locationId}
-                        environment={squareConfig.environment}
-                        label={`Charge Additional Tip ($${(selectedPostTip - unratedCompletedRide.tipAmount).toFixed(2)}) via Square`}
+                        ref={tipSquareCardRef}
+                        config={squareConfig}
+                        postalCode={cardBillingInput.match(/\b(\d{5})\b/)?.[1]}
                         disabled={postTipBusy}
-                        applePayAmount={selectedPostTip - unratedCompletedRide.tipAmount}
-                        applePayLabel="24/7 Rides Driver Tip"
-                        onApplePayTokenized={(token) =>
-                          handleApplyPostRideTip(unratedCompletedRide, token)
-                        }
+                        compact
                       />
                     </div>
                   )}
@@ -1813,6 +2115,67 @@ export const RiderView: React.FC<RiderViewProps> = ({
         );
       })()}
 
+      {/* Recent In-App Payment Receipts */}
+      {(() => {
+        const paidRides = myRides
+          .filter(
+            (r) =>
+              r.status === 'completed' ||
+              r.paymentMethod === 'card' ||
+              r.cashPaidUpfront ||
+              Boolean(r.receiptSentAt)
+          )
+          .slice(0, 4);
+        if (paidRides.length === 0) return null;
+        return (
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-slate-800">
+                <Receipt className="h-4 w-4 text-blue-700 shrink-0" />
+                My Payment Receipts ({paidRides.length})
+              </div>
+              <span className="text-[11px] font-semibold text-slate-500">
+                View or print your receipt anytime in app
+              </span>
+            </div>
+            <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+              {paidRides.map((pr) => (
+                <div
+                  key={pr.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 truncate">
+                      {pr.receiptNumber ? `Receipt #${pr.receiptNumber}` : 'Payment Receipt'} ·{' '}
+                      <span className="font-mono text-emerald-700">
+                        ${pr.totalFare.toFixed(2)}
+                      </span>
+                      {pr.tipAmount > 0 && (
+                        <span className="text-slate-500 font-normal">
+                          {' '}
+                          (incl. ${pr.tipAmount.toFixed(2)} tip)
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {pr.pickupAddress} → {pr.dropoffAddress}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReceiptModalRide(pr)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-bold text-blue-800 hover:bg-blue-100 cursor-pointer shrink-0"
+                  >
+                    <Receipt className="h-3.5 w-3.5" />
+                    View Receipt
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Main 2-Column Workspace: Booking / Active Ride on Left, Live Map & Available Drivers on Right */}
       <div
         className={
@@ -1829,6 +2192,96 @@ export const RiderView: React.FC<RiderViewProps> = ({
               : 'lg:col-span-7 space-y-4 lg:space-y-6'
           }
         >
+          {/* Always-Visible Upcoming Scheduled Rides List (NEVER disappears until completed, even when multiple rides are booked) */}
+          {upcomingScheduledRides.length > 0 && (
+            <div className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-amber-950">
+                  <Calendar className="h-4 w-4 text-amber-700 shrink-0" />
+                  My Upcoming Scheduled Rides ({upcomingScheduledRides.length})
+                </div>
+                <span className="text-[11px] font-bold text-amber-900">
+                  Safeguarded until completed
+                </span>
+              </div>
+              <div className="space-y-2.5">
+                {upcomingScheduledRides.map((sr) => {
+                  const in15mWindow = isScheduledRideIn15MinRedispatchWindow(sr, nowMs);
+                  return (
+                    <div
+                      key={sr.id}
+                      className="rounded-xl border border-amber-200 bg-white p-3 text-xs space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-amber-950">
+                            {sr.status === 'requested'
+                              ? sr.scheduledAccepted
+                                ? 'Confirmed with Driver'
+                                : 'Scheduled · First Priority'
+                              : sr.status.replace(/_/g, ' ')}
+                          </span>
+                          {in15mWindow && (
+                            <span className="rounded-md bg-red-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-red-900">
+                              15-Min Redispatch Active
+                            </span>
+                          )}
+                          {sr.scheduledRedispatch15mRiderAckAt && (
+                            <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-emerald-900">
+                              Confirmed: I am on my way
+                            </span>
+                          )}
+                          <span className="font-extrabold text-slate-900">
+                            {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'Scheduled Pickup'}
+                          </span>
+                        </div>
+                        <span className="font-mono font-extrabold text-slate-900 tabular-nums">
+                          ${sr.totalFare.toFixed(2)} ({sr.paymentMethod.toUpperCase()})
+                        </span>
+                      </div>
+                      <div className="text-slate-700">
+                        <span className="font-semibold text-slate-900">{sr.pickupAddress}</span> →{' '}
+                        <span className="font-semibold text-slate-900">{sr.dropoffAddress}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[11px] text-slate-600">
+                          {sr.driverName ? (
+                            <>
+                              Assigned Driver: <strong className="text-emerald-800">{sr.driverName}</strong>
+                              {' · '}Auto-redispatches 15 min before pickup (#1 priority)
+                            </>
+                          ) : (
+                            'Dispatched #1 priority · Auto-redispatches 15 min before pickup'
+                          )}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {in15mWindow && !sr.scheduledRedispatch15mRiderAckAt && (
+                            <button
+                              type="button"
+                              onClick={() => void handleConfirmScheduledRiderOnWay(sr.id)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-blue-800 cursor-pointer"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              I am on my way
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setCancelConfirmRide(sr)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-800 hover:bg-red-100 cursor-pointer"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            Cancel Scheduled Ride
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Active Ride Live Card */}
           {activeRide && (
             <div
@@ -1883,24 +2336,24 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       ? activeRide.cashPaidUpfront
                         ? 'Cash Collected Confirmed'
                         : 'Cash Due Upfront at Pickup'
-                      : activeRide.squarePaymentId
-                        ? `Paid via Square${activeRide.cardLast4 ? ` (${activeRide.cardBrand || 'Card'} •••• ${activeRide.cardLast4})` : ''}`
-                        : 'Card Ride'}
+                      : `Card Ride${activeRide.cardLast4 ? ` (${activeRide.cardBrand || 'Card'} •••• ${activeRide.cardLast4})` : ''}`}
                   </div>
                   {activeRide.receiptNumber && (
                     <div className="mt-0.5 font-mono text-[11px] font-bold text-blue-800">
                       Receipt #{activeRide.receiptNumber}
                     </div>
                   )}
-                  {isSafeSquareReceiptUrl(activeRide.squareReceiptUrl) && (
-                    <a
-                      href={activeRide.squareReceiptUrl!}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:underline"
+                  {(activeRide.paymentMethod === 'card' ||
+                    activeRide.cashPaidUpfront ||
+                    activeRide.receiptSentAt) && (
+                    <button
+                      type="button"
+                      onClick={() => setReceiptModalRide(activeRide)}
+                      className="mt-1 inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-100 cursor-pointer"
                     >
-                      Square Receipt <ExternalLink className="h-3 w-3" />
-                    </a>
+                      <Receipt className="h-3 w-3" />
+                      View Receipt
+                    </button>
                   )}
                 </div>
               </div>
@@ -2152,23 +2605,35 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         <span className="font-mono text-[11px] text-blue-800">
                           {activeRide.driverId
                             ? 'Driver Assigned'
-                            : readyNow
-                              ? '30-Min Early Dispatch Active'
-                              : `Dispatches in ${minsToOpen}m`}
+                            : activeRide.scheduledAccepted && activeRide.driverName
+                              ? `Confirmed: ${activeRide.driverName}`
+                              : readyNow
+                                ? 'First-Priority Active Dispatch'
+                                : 'First-Priority Dispatch Sent'}
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-700">
-                        Driver Preference:{' '}
-                        <span className="font-bold text-slate-900">
-                          {chosenDrv ? chosenDrv.name : 'First Available Driver at Pickup Time'}
-                        </span>
-                        {openAt && (
+                        {activeRide.scheduledAccepted && activeRide.driverName ? (
                           <>
-                            {' '}· Early Dispatch Opens:{' '}
-                            <span className="font-mono font-semibold">
-                              {openAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
-                            </span>{' '}
-                            ({SCHEDULED_DISPATCH_LEAD_MINUTES} min prior so your driver is never late)
+                            Assigned Driver:{' '}
+                            <span className="font-bold text-emerald-800">{activeRide.driverName}</span>
+                            {' · '}Driver receives a 2-hour Driver App reminder &amp; heads your way{' '}
+                            {activeRide.scheduledDispatchLeadMinutes || SCHEDULED_DISPATCH_LEAD_MINUTES} min prior based on distance.
+                          </>
+                        ) : (
+                          <>
+                            Driver Preference:{' '}
+                            <span className="font-bold text-slate-900">
+                              {chosenDrv ? chosenDrv.name : 'First-Priority Available Driver (Dispatched Immediately)'}
+                            </span>
+                            {openAt && (
+                              <>
+                                {' · '}Active Pickup Dispatch:{' '}
+                                <span className="font-mono font-semibold">
+                                  {openAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                                </span>
+                              </>
+                            )}
                           </>
                         )}
                       </div>
@@ -2377,13 +2842,15 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 );
               })()}
 
-              {/* Live 5-Min Countdown / $0.75/min Wait Notification (Req 33, 41, 43, 44) */}
+              {/* Live Wait Countdown (Supports Scheduled Early-Arrival Extra Minutes + 5 Free Min!) */}
               {activeWaitTimer && (
                 <div
                   className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
                     activeWaitTimer.isChargingWait
                       ? 'border-red-400 bg-red-50 text-red-950'
-                      : 'border-amber-400 bg-amber-50 text-amber-950'
+                      : activeWaitTimer.isEarlyScheduledArrival
+                        ? 'border-emerald-400 bg-emerald-50 text-emerald-950'
+                        : 'border-amber-400 bg-amber-50 text-amber-950'
                   }`}
                 >
                   <div>
@@ -2392,12 +2859,20 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         ? 'Wait Charges Active — $0.75 / Minute'
                         : activeRide.status === 'at_stop'
                           ? 'At Intermediate Stop — 5 Free Minutes'
-                          : 'Driver Arrived — 5 Free Minutes Countdown'}
+                          : activeWaitTimer.isEarlyScheduledArrival
+                            ? `Driver Arrived ${activeWaitTimer.earlyArrivalMinutes} Min Early + 5 Free Min (${activeWaitTimer.totalFreeMinutes} Min Total Free)`
+                            : 'Driver Arrived — 5 Free Minutes Countdown'}
                     </div>
                     <p className="text-xs mt-0.5">
                       {activeWaitTimer.isChargingWait
                         ? `Live wait fee added: +$${activeWaitTimer.liveWaitFee.toFixed(2)} (${activeWaitTimer.billableMinutes} min billable)`
-                        : 'You have 5 free minutes before $0.75/min automatic wait charges begin.'}
+                        : activeWaitTimer.isEarlyScheduledArrival
+                          ? `Your driver is here ${activeWaitTimer.earlyArrivalMinutes} min early! You get those ${activeWaitTimer.earlyArrivalMinutes} extra min PLUS 5 free min after your scheduled time — no wait fee until${
+                              activeWaitTimer.freeWaitEndsAtMs
+                                ? ` ${new Date(activeWaitTimer.freeWaitEndsAtMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                                : ' 5 min past scheduled pickup'
+                            }.`
+                          : 'You have 5 free minutes before $0.75/min automatic wait charges begin.'}
                     </p>
                   </div>
                   <div className="font-mono text-2xl font-extrabold tabular-nums">
@@ -2406,7 +2881,13 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 </div>
               )}
 
-              {/* Rider Cancellation Controls — Available at ALL times including in-motion (alerts driver to pull over & let rider out) */}
+              {/* Section 6.0 Req 17: Remind rider to keep app open until finished */}
+              <div className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-950 flex items-center gap-2">
+                <Smartphone className="h-4 w-4 text-blue-700 shrink-0" />
+                <span>{RIDER_KEEP_APP_OPEN_NOTICE}</span>
+              </div>
+
+              {/* Rider Cancellation Controls — Opens Mandatory In-App Yes/No Fee Confirmation Modal (Req 7 & 9) */}
               {[
                 'pending_admin_approval',
                 'requested',
@@ -2415,31 +2896,44 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 'arrived',
                 'in_progress',
                 'at_stop',
-              ].includes(activeRide.status) && (
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
-                  <span className="text-xs text-slate-600">
-                    {activeRide.status === 'in_progress' || activeRide.status === 'at_stop'
-                      ? `Cancelling in motion immediately alerts your driver to pull over safely and let you out (50% fare fee: $${(activeRide.totalFare * 0.5).toFixed(2)}).`
-                      : activeRide.status === 'arrived'
-                        ? `Cancel after arrival fee: 50% ($${(activeRide.totalFare * 0.5).toFixed(2)})`
-                        : ['pending_admin_approval', 'requested'].includes(activeRide.status)
-                          ? 'Free cancellation before a driver accepts'
-                          : 'Cancel fee: $7.50 (≤5 min) or $10.00 (>5 min after driver accepts)'}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleCancelRider(activeRide.id, false)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-100 cursor-pointer"
-                    >
-                      <XCircle className="h-4 w-4" />
-                      {activeRide.status === 'in_progress' || activeRide.status === 'at_stop'
-                        ? 'Cancel Ride (Stop & Let Me Out)'
-                        : 'Cancel Ride'}
-                    </button>
+              ].includes(activeRide.status) && (() => {
+                const isMidRide =
+                  activeRide.status === 'in_progress' || activeRide.status === 'at_stop';
+                const estTrip = calculateEstimatedTripFare(
+                  activeRide.distanceMiles,
+                  activeRide.durationMinutes
+                );
+                const afterArrival90 = (estTrip * 0.9).toFixed(2);
+                const distFeeLabel =
+                  activeRide.pickupDistanceFromMansfield <= SERVICE_RADIUS_MILES
+                    ? '$10.00 (within 30 mi)'
+                    : activeRide.pickupDistanceFromMansfield <= LONG_DISTANCE_PERIMETER_MAX_MILES
+                      ? '$20.00 (>30–45 mi)'
+                      : '$35.00 (>45 mi)';
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
+                    <span className="text-xs text-slate-600">
+                      {isMidRide
+                        ? `Active ride in progress — cancelling during the ride charges a $${MID_RIDE_CANCEL_FEE.toFixed(2)} fee and alerts your driver to pull over safely.`
+                        : activeRide.status === 'arrived'
+                          ? `Driver has arrived — cancelling after arrival charges 90% of the estimated fare ($${afterArrival90}).`
+                          : ['pending_admin_approval', 'requested'].includes(activeRide.status)
+                            ? 'Free cancellation before a driver accepts (and within 5 minutes of dispatch).'
+                            : `Free within 5 min of dispatch; ${distFeeLabel} if cancelled >5 min after dispatch.`}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCancelConfirmRide(activeRide)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-100 cursor-pointer"
+                      >
+                        <XCircle className="h-4 w-4" />
+                        {isMidRide ? 'Cancel Ride (Active Ride — $50 Fee)' : 'Cancel Ride'}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
           )}
 
@@ -2453,27 +2947,51 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 Book a Ride — 24/7 Rides Mansfield
               </h2>
               <span className="text-xs font-mono text-slate-500">
-                $1.25/mi in-zone · $1.50/mi out-of-zone · $0.50/min
+                ${DISTANCE_RATE_PER_MILE.toFixed(2)}/mi · ${TIME_RATE_PER_MIN.toFixed(2)}/min · 0% card fee
               </span>
             </div>
 
-            {/* MANDATORY FLASHING RED CHILD SEAT DISCLAIMER (Req 44, 57, Latest — Booking end of Rider App ONLY!) */}
+            {/* SECTION 5.0 & 6.0 MANDATORY RIDER NOTICES (Recording/Consent, Never Posted Online, No Facial Coverings, Keep App Open, Cash Change Limit) */}
+            <div className="rounded-2xl border-2 border-slate-800 bg-slate-900 text-white p-4 space-y-2.5 text-xs">
+              <div className="font-extrabold uppercase tracking-wide text-amber-300 flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                Important Rider Safety, Recording &amp; Payment Notices
+              </div>
+              <ul className="space-y-1.5 text-slate-100 leading-relaxed list-disc pl-5">
+                <li>
+                  <strong>Video &amp; Audio Recording:</strong> {RIDER_VIDEO_RECORDING_NOTICE}
+                </li>
+                <li>
+                  <strong>Facial Coverings Prohibited:</strong> {RIDER_NO_FACIAL_COVERINGS_NOTICE}
+                </li>
+                <li>
+                  <strong>Keep App Open:</strong> {RIDER_KEEP_APP_OPEN_NOTICE}
+                </li>
+                <li>
+                  <strong>Driver Cash Change Limit &amp; Rounding:</strong> {DRIVER_CASH_LIMIT_NOTICE}{' '}
+                  {CASH_ROUNDING_NOTICE}
+                </li>
+              </ul>
+            </div>
+
+            {/* MANDATORY FLASHING RED CHILD SEAT & CANCELLATION DISCLAIMER */}
             <div className="rounded-2xl border-2 p-4 animate-child-seat-flash">
               <div className="flex items-start gap-3">
                 <ShieldAlert className="h-6 w-6 shrink-0 mt-0.5" />
                 <div className="space-y-1.5">
                   <div className="text-sm font-extrabold uppercase tracking-wide">
-                    MANDATORY OHIO LAW: CHILD CAR SEAT REQUIREMENT
+                    MANDATORY OHIO LAW: CHILD CAR SEAT &amp; CANCELLATION POLICY
                   </div>
                   <p className="text-xs font-bold leading-relaxed">
                     Passengers legally required to ride in a child car seat or booster seat MUST
-                    provide and install a proper child seat. By accepting these front-page terms, if
-                    you attempt to enter the vehicle without a required child seat upon driver
-                    arrival, the driver WILL CANCEL THE RIDE and you will be charged a{' '}
-                    <strong>$50.00 flat fee</strong>. Cancelling after driver arrival for
-                    any other reason charges <strong>50% of the fare</strong>. Any unpaid
-                    cancellation fee immediately blocks BOTH your account AND pickup address until
-                    paid or overridden by an Admin.
+                    provide their own; if attempting to enter the vehicle without one, the driver
+                    will cancel upon arrival and charge a <strong>$50.00 flat fee</strong>.
+                    Cancellation more than 5 minutes after dispatch:
+                    <strong> $10</strong> (within 30 mi), <strong>$20</strong> (30–45 mi), or{' '}
+                    <strong>$35</strong> (&gt;45 mi). Cancelling after driver arrival charges{' '}
+                    <strong>90%</strong> of the estimated fare; <strong>NO SHOW</strong> charges{' '}
+                    <strong>75%</strong>; cancelling mid-ride charges <strong>$50.00</strong>.
+                    Unpaid fees immediately block both your account and pickup address.
                   </p>
                 </div>
               </div>
@@ -2526,7 +3044,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     <button
                       key={airport.code}
                       type="button"
-                      onClick={() => setDropoffAddress(airport.address)}
+                      onClick={() => syncDropoffFromFull(airport.address)}
                       className={`rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer ${
                         isSelected
                           ? 'border-blue-700 bg-blue-50 text-blue-950'
@@ -2544,23 +3062,21 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       <div className="text-[11px] font-medium text-slate-600 truncate mt-0.5">
                         {airport.name}
                       </div>
-                      {airport.showTwentyFiveFeeHeadsUp && (
-                        <div className="mt-1 text-[11px] font-bold text-amber-800">
-                          Heads up: +$25 airport fee
-                        </div>
-                      )}
+                      <div className="mt-1 text-[11px] font-bold text-amber-800">
+                        &gt;45 mi from Mansfield: +$25 drop-off fee
+                      </div>
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            {/* Manual Pickup (Any Street + ZIP + Google Maps + Phone GPS), Stops, Dropoff (Manual ONLY — No Dropdown) */}
+            {/* Section 7.0 Req 18: GPS Address Entry using House Number, Street, and ZIP Code */}
             <div className="space-y-3">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-bold text-slate-700">
-                    Pickup Address (Street, Business Name, or ZIP Code — Auto-Complete &amp; {riderDefaultMapName})
+                    Pickup Address — Located by GPS (House #, Street, and ZIP Code)
                   </label>
                   <button
                     type="button"
@@ -2573,67 +3089,167 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </button>
                 </div>
                 <div className="relative">
-                  <div className="flex gap-2">
+                  <div className="grid grid-cols-12 gap-2">
                     <input
                       type="text"
-                      required
                       autoComplete="off"
-                      value={pickupAddress}
+                      value={pickupHouse}
                       onFocus={() => setPickupShowSuggestions(true)}
                       onBlur={() => window.setTimeout(() => setPickupShowSuggestions(false), 180)}
-                      onChange={(e) => {
-                        setPickupAddress(e.target.value);
-                        setPickupLocated(null);
-                        setPickupShowSuggestions(true);
-                      }}
-                      placeholder="Enter pickup address, business name, and/or ZIP (e.g. 123 Park Ave W 44902 or Walmart 44906)..."
-                      className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                      onChange={(e) =>
+                        handlePickupPartChange(e.target.value, pickupStreet, pickupZip)
+                      }
+                      placeholder="House #"
+                      aria-label="Pickup House Number"
+                      className="col-span-3 sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      required={!pickupAddress.trim()}
+                      autoComplete="off"
+                      value={pickupStreet}
+                      onFocus={() => setPickupShowSuggestions(true)}
+                      onBlur={() => window.setTimeout(() => setPickupShowSuggestions(false), 180)}
+                      onChange={(e) =>
+                        handlePickupPartChange(pickupHouse, e.target.value, pickupZip)
+                      }
+                      placeholder="Street Name"
+                      aria-label="Pickup Street Name"
+                      className="col-span-9 sm:col-span-5 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      maxLength={10}
+                      value={pickupZip}
+                      onFocus={() => setPickupShowSuggestions(true)}
+                      onBlur={() => window.setTimeout(() => setPickupShowSuggestions(false), 180)}
+                      onChange={(e) =>
+                        handlePickupPartChange(pickupHouse, pickupStreet, e.target.value)
+                      }
+                      placeholder="ZIP Code"
+                      aria-label="Pickup ZIP Code"
+                      className="col-span-6 sm:col-span-3 rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                     <button
                       type="button"
                       disabled={pickupLocating || !pickupAddress.trim()}
                       onClick={handleLocatePickupByAddress}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      className="col-span-6 sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
                       <Search className="h-3.5 w-3.5" />
-                      {pickupLocating ? 'Locating...' : 'Locate'}
+                      {pickupLocating ? 'GPS...' : 'GPS Locate'}
                     </button>
                   </div>
 
-                  {pickupShowSuggestions && (pickupSearching || pickupSuggestions.length > 0) && (
-                    <div className="absolute left-0 right-0 top-full z-30 mt-1 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden">
-                      {pickupSearching && pickupSuggestions.length === 0 ? (
-                        <div className="px-3.5 py-2.5 text-xs text-slate-500">
-                          Searching addresses &amp; businesses...
-                        </div>
-                      ) : (
-                        pickupSuggestions.map((s) => (
+                  {pickupShowSuggestions &&
+                    (deviceGpsSuggestion || pickupSearching || pickupSuggestions.length > 0) && (
+                      <div className="absolute left-0 right-0 top-full z-30 mt-1 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden">
+                        {deviceGpsSuggestion && (
                           <button
-                            key={s.id}
                             type="button"
                             onMouseDown={(e) => {
                               e.preventDefault();
-                              handleSelectPickupSuggestion(s);
+                              handleApplyDeviceGpsSuggestionAsPickup(deviceGpsSuggestion);
                             }}
-                            className="w-full text-left px-3.5 py-2.5 text-xs hover:bg-blue-50 border-b border-slate-100 last:border-b-0 flex items-start justify-between gap-2 cursor-pointer"
+                            className="w-full text-left px-3.5 py-2.5 text-xs bg-blue-50/80 hover:bg-blue-100/80 border-b border-blue-200 flex items-start justify-between gap-2 cursor-pointer"
                           >
                             <div className="min-w-0">
-                              <div className="font-bold text-slate-900 truncate">
-                                {s.businessName || s.streetAddress}
+                              <div className="font-extrabold text-blue-900 flex items-center gap-1.5">
+                                <Crosshair className="h-3.5 w-3.5 text-blue-700 shrink-0" />
+                                <span>Use My Exact Device GPS Location</span>
                               </div>
-                              <div className="text-[11px] text-slate-600 truncate">
-                                {s.formattedAddress}
+                              <div className="text-[11px] font-semibold text-blue-800 truncate mt-0.5">
+                                {deviceGpsSuggestion.formattedAddress}
                               </div>
                             </div>
-                            <span className="shrink-0 font-mono text-[10px] font-semibold text-blue-700">
-                              {s.distanceFromMansfieldMiles.toFixed(1)} mi
-                            </span>
+                            {riderPhoneGps?.accuracyMeters ? (
+                              <span className="shrink-0 font-mono text-[10px] font-bold text-blue-700">
+                                ±{Math.round(riderPhoneGps.accuracyMeters)}m
+                              </span>
+                            ) : null}
                           </button>
-                        ))
-                      )}
-                    </div>
-                  )}
+                        )}
+                        {pickupSearching && pickupSuggestions.length === 0 ? (
+                          <div className="px-3.5 py-2.5 text-xs text-slate-500">
+                            Locating addresses by GPS...
+                          </div>
+                        ) : (
+                          pickupSuggestions.map((s) => (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleSelectPickupSuggestion(s);
+                              }}
+                              className="w-full text-left px-3.5 py-2.5 text-xs hover:bg-blue-50 border-b border-slate-100 last:border-b-0 flex items-start justify-between gap-2 cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 truncate">
+                                  {s.businessName || s.streetAddress}
+                                </div>
+                                <div className="text-[11px] text-slate-600 truncate">
+                                  {s.formattedAddress}
+                                </div>
+                              </div>
+                              <span className="shrink-0 font-mono text-[10px] font-semibold text-blue-700">
+                                {s.distanceFromMansfieldMiles.toFixed(1)} mi
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
                 </div>
+
+                {/* Live Device GPS Exact-Location Suggestion Strip (keeps Pickup blank until tapped) */}
+                {deviceGpsSuggestion &&
+                pickupAddress.trim().toLowerCase() !==
+                  deviceGpsSuggestion.formattedAddress.trim().toLowerCase() ? (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-3 py-2 text-xs">
+                    <div className="min-w-0 flex items-start gap-2">
+                      <Crosshair className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-extrabold text-blue-900">
+                          Suggested Pickup from Your Device GPS
+                          {riderPhoneGps?.accuracyMeters
+                            ? ` (±${Math.round(riderPhoneGps.accuracyMeters)}m)`
+                            : ''}
+                        </div>
+                        <div className="text-xs font-semibold text-slate-800 truncate">
+                          {deviceGpsSuggestion.formattedAddress}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleApplyDeviceGpsSuggestionAsPickup(deviceGpsSuggestion)}
+                      className="shrink-0 rounded-lg bg-blue-700 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-blue-800 cursor-pointer"
+                    >
+                      Use This Pickup
+                    </button>
+                  </div>
+                ) : !hasPickup && deviceGpsDetectStatus === 'detecting' ? (
+                  <div className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-blue-700">
+                    <Crosshair className="h-3.5 w-3.5 animate-pulse shrink-0" />
+                    <span>Reading your device GPS to suggest your exact pickup location...</span>
+                  </div>
+                ) : !hasPickup && deviceGpsDetectStatus !== 'ready' ? (
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                    <span>Want to use your exact current location for pickup?</span>
+                    <button
+                      type="button"
+                      disabled={pickupLocating}
+                      onClick={handleUsePhoneGpsForPickup}
+                      className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline cursor-pointer disabled:opacity-50"
+                    >
+                      <Crosshair className="h-3 w-3" />
+                      {pickupLocating ? 'Locating...' : 'Detect My Device GPS'}
+                    </button>
+                  </div>
+                ) : null}
 
                 {gpsStatusMsg && (() => {
                   const verifyPlace = resolveOsFreeMapLinks(
@@ -2674,22 +3290,28 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
                 {hasPickup && (
                   <div className="mt-1 text-[11px] text-slate-500">
-                    Distance from Downtown Mansfield, Ohio:{' '}
+                    Distance from Downtown Mansfield:{' '}
                     <span className="font-mono font-semibold">
                       {liveQuote.pickupDistanceFromMansfield.toFixed(1)} mi
                     </span>{' '}
-                    {liveQuote.isPickupOutOfRange ? (
+                    {liveQuote.pickupZoneFee > 0 ? (
                       <span className="font-bold text-amber-700">
-                        (Outside 30-mi radius from Downtown Mansfield, Ohio — Out-of-zone fee applies)
+                        (Pickup fee: +${liveQuote.pickupZoneFee.toFixed(2)} —{' '}
+                        {liveQuote.pickupDistanceFromMansfield <= LONG_DISTANCE_PERIMETER_MAX_MILES
+                          ? '>30 to 45 mi'
+                          : '>45 mi'}
+                        )
                       </span>
                     ) : (
-                      <span className="text-emerald-700 font-semibold">(Inside 30-mi radius)</span>
+                      <span className="text-emerald-700 font-semibold">
+                        (0–{SERVICE_RADIUS_MILES} mi · $0 pickup fee)
+                      </span>
                     )}
                   </div>
                 )}
               </div>
 
-              {/* Multi-Stop Inputs (Req 27, 41, 43) */}
+              {/* Multi-Stop Inputs (GPS located by House #, Street, ZIP) */}
               {stops.map((stopVal, idx) => (
                 <div key={idx} className="flex items-center gap-2">
                   <input
@@ -2700,9 +3322,17 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       next[idx] = e.target.value;
                       setStops(next);
                     }}
-                    placeholder={`Stop ${idx + 1} address, business, or ZIP (5 min free, then $0.75/min wait)`}
+                    placeholder={`Stop ${idx + 1}: House #, Street, and ZIP (5 min free, then $0.75/min wait)`}
                     className="flex-1 rounded-xl border border-amber-300 bg-amber-50/40 px-3.5 py-2 text-sm"
                   />
+                  <button
+                    type="button"
+                    disabled={!stopVal.trim()}
+                    onClick={() => void handleLocateStopByGps(idx)}
+                    className="rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-2 text-[11px] font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  >
+                    GPS
+                  </button>
                   <button
                     type="button"
                     onClick={() => setStops(stops.filter((_, i) => i !== idx))}
@@ -2736,51 +3366,78 @@ export const RiderView: React.FC<RiderViewProps> = ({
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-bold text-slate-700">
-                    Destination / Dropoff Address (Street, Business Name, or ZIP Code)
+                    Destination / Drop-Off Address — Located by GPS (House #, Street, and ZIP Code)
                   </label>
-                  <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={dropoffLocating}
+                    onClick={handleUsePhoneGpsForDropoff}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Crosshair className="h-3 w-3" />
+                    Use Phone GPS
+                  </button>
+                </div>
+                <div className="relative">
+                  <div className="grid grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={dropoffHouse}
+                      onFocus={() => setDropoffShowSuggestions(true)}
+                      onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
+                      onChange={(e) =>
+                        handleDropoffPartChange(e.target.value, dropoffStreet, dropoffZip)
+                      }
+                      placeholder="House #"
+                      aria-label="Destination House Number"
+                      className="col-span-3 sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      required={!dropoffAddress.trim()}
+                      autoComplete="off"
+                      value={dropoffStreet}
+                      onFocus={() => setDropoffShowSuggestions(true)}
+                      onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
+                      onChange={(e) =>
+                        handleDropoffPartChange(dropoffHouse, e.target.value, dropoffZip)
+                      }
+                      placeholder="Street Name"
+                      aria-label="Destination Street Name"
+                      className="col-span-9 sm:col-span-5 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      maxLength={10}
+                      value={dropoffZip}
+                      onFocus={() => setDropoffShowSuggestions(true)}
+                      onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
+                      onChange={(e) =>
+                        handleDropoffPartChange(dropoffHouse, dropoffStreet, e.target.value)
+                      }
+                      placeholder="ZIP Code"
+                      aria-label="Destination ZIP Code"
+                      className="col-span-6 sm:col-span-3 rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
                     <button
                       type="button"
                       disabled={dropoffLocating || !dropoffAddress.trim()}
                       onClick={handleLocateDropoff}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                      className="col-span-6 sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
-                      <Search className="h-3 w-3" />
-                      Locate
-                    </button>
-                    <button
-                      type="button"
-                      disabled={dropoffLocating}
-                      onClick={handleUsePhoneGpsForDropoff}
-                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40 cursor-pointer"
-                    >
-                      <Crosshair className="h-3 w-3" />
-                      Use Phone GPS
+                      <Search className="h-3.5 w-3.5" />
+                      {dropoffLocating ? 'GPS...' : 'GPS Locate'}
                     </button>
                   </div>
-                </div>
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    autoComplete="off"
-                    value={dropoffAddress}
-                    onFocus={() => setDropoffShowSuggestions(true)}
-                    onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
-                    onChange={(e) => {
-                      setDropoffAddress(e.target.value);
-                      setDropoffLocated(null);
-                      setDropoffShowSuggestions(true);
-                    }}
-                    placeholder="Enter destination street address, business name, and/or ZIP code..."
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
 
                   {dropoffShowSuggestions && (dropoffSearching || dropoffSuggestions.length > 0) && (
                     <div className="absolute left-0 right-0 top-full z-30 mt-1 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden">
                       {dropoffSearching && dropoffSuggestions.length === 0 ? (
                         <div className="px-3.5 py-2.5 text-xs text-slate-500">
-                          Searching destinations &amp; businesses...
+                          Locating destinations by GPS...
                         </div>
                       ) : (
                         dropoffSuggestions.map((s) => (
@@ -2820,13 +3477,22 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   return (
                     <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                       <div>
-                        Distance from Downtown Mansfield, Ohio:{' '}
+                        Distance from Downtown Mansfield:{' '}
                         <span className="font-mono font-semibold">
                           {liveQuote.dropoffDistanceFromMansfield.toFixed(1)} mi
                         </span>{' '}
-                        {liveQuote.isDropoffOutOfRange && (
+                        {liveQuote.dropoffZoneFee > 0 ? (
                           <span className="font-bold text-amber-700">
-                            (Destination Outside 30-Mi Radius from Downtown Mansfield, Ohio — Surcharge shown in quote)
+                            (Drop-off fee: +${liveQuote.dropoffZoneFee.toFixed(2)} —{' '}
+                            {liveQuote.dropoffDistanceFromMansfield <=
+                            LONG_DISTANCE_PERIMETER_MAX_MILES
+                              ? '>30 to 45 mi'
+                              : '>45 mi'}
+                            )
+                          </span>
+                        ) : (
+                          <span className="text-emerald-700 font-semibold">
+                            (0–{SERVICE_RADIUS_MILES} mi · $0 drop-off fee)
                           </span>
                         )}
                       </div>
@@ -2851,63 +3517,109 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 <div className="space-y-2.5">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Driver Selection (Optional Choice of Driver)
+                      {isScheduled
+                        ? 'Choice of Driver for Scheduled Ride (Saved to Profile Optional)'
+                        : `Choice of Online Driver (${onlineDrivers.length} Online Now)`}
                     </label>
                     <div className="flex gap-2">
                       <select
                         value={selectedDriverId}
-                        onChange={(e) => setSelectedDriverId(e.target.value)}
-                        className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedDriverId(nextId);
+                          if (!isGuestMode && currentRider && nextId && nextId !== currentRider.preferredDriverId) {
+                            setSaveDriverChoiceToProfileOnOrder(true);
+                          } else {
+                            setSaveDriverChoiceToProfileOnOrder(false);
+                          }
+                        }}
+                        className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900"
                       >
                         <option value="">
                           {isScheduled
                             ? 'First Available Driver at Pickup Time (Default)'
-                            : 'First Available Driver (Fastest)'}
+                            : onlineDrivers.length > 0
+                              ? 'First Available Online Driver (Fastest)'
+                              : 'No Drivers Online Right Now — First Available'}
                         </option>
                         {selectableDrivers.map((d) => {
                           const isOnline = d.status === 'available' || d.status === 'on_ride';
+                          const isSavedPref = !isGuestMode && currentRider?.preferredDriverId === d.userId;
                           const etaMin =
                             estimateLegMetrics(d.lat, d.lng, pickupCoords.lat, pickupCoords.lng)
                               .minutes + (d.status === 'on_ride' ? 10 : 0);
                           return (
                             <option key={d.userId} value={d.userId}>
-                              {d.name}{' '}
+                              {d.name}
+                              {isSavedPref ? ' ★ Preferred' : ''}{' '}
                               {isOnline
-                                ? `(${d.status === 'available' ? 'Available' : 'In Ride · Queue'} · ~${etaMin}m)`
+                                ? `(${d.status === 'available' ? 'Online · Available' : 'Online · In Ride Queue'} · ~${etaMin}m)`
                                 : '(Scheduled Driver Choice)'}{' '}
                               · ★{d.ratingAvg.toFixed(1)}
                             </option>
                           );
                         })}
                       </select>
-                      {!isGuestMode && currentRider && selectedDriverId && (
+                      {!isGuestMode && currentRider && (selectedDriverId || currentRider.preferredDriverId) && (
                         <button
                           type="button"
-                          onClick={() => handleSavePreferredDriver(selectedDriverId)}
-                          title="Save Preferred Driver to Account"
-                          className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer whitespace-nowrap ${
-                            currentRider.preferredDriverId === selectedDriverId
+                          disabled={
+                            savingPreferredDriver ||
+                            (!selectedDriverId && !currentRider.preferredDriverId) ||
+                            (Boolean(selectedDriverId) && currentRider.preferredDriverId === selectedDriverId)
+                          }
+                          onClick={() => void handleSavePreferredDriver(selectedDriverId)}
+                          title="Save Preferred Driver permanently to your Rider Profile"
+                          className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-75 ${
+                            selectedDriverId && currentRider.preferredDriverId === selectedDriverId
                               ? 'border-blue-700 bg-blue-50 text-blue-800'
-                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                              : 'border-blue-600 bg-blue-700 text-white hover:bg-blue-800'
                           }`}
                         >
-                          <Heart className="h-3.5 w-3.5 text-blue-700" />
-                          {currentRider.preferredDriverId === selectedDriverId ? 'Saved' : 'Save Pref'}
+                          <Heart className="h-3.5 w-3.5" />
+                          {savingPreferredDriver
+                            ? 'Saving...'
+                            : selectedDriverId && currentRider.preferredDriverId === selectedDriverId
+                              ? 'Saved in Profile'
+                              : selectedDriverId
+                                ? 'Save to Profile'
+                                : 'Clear Saved'}
                         </button>
                       )}
                     </div>
+                    {!isGuestMode &&
+                      currentRider &&
+                      selectedDriverId &&
+                      currentRider.preferredDriverId !== selectedDriverId && (
+                        <label className="mt-1.5 flex items-center gap-2 text-[11px] font-semibold text-blue-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={saveDriverChoiceToProfileOnOrder}
+                            onChange={(e) => setSaveDriverChoiceToProfileOnOrder(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded border-blue-400 text-blue-700"
+                          />
+                          Save {selectableDrivers.find((d) => d.userId === selectedDriverId)?.name || 'this driver'} to my Rider Profile when I place this ride
+                        </label>
+                      )}
+                    {!isScheduled &&
+                      savedPreferredDriverObj &&
+                      !onlineDrivers.some((d) => d.userId === savedPreferredDriverObj.userId) && (
+                        <div className="mt-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-950">
+                          Saved Profile Preference: <strong>{savedPreferredDriverObj.name}</strong> is currently offline. Your preference stays saved in your Rider Profile and will auto-select whenever they are online or when you schedule a ride.
+                        </div>
+                      )}
                     {selectedDriverId ? (
                       <p className="mt-1 text-[11px] font-semibold text-blue-700">
-                        Choice of Driver: {selectedDriverObj?.name || 'Selected Driver'}
+                        Choice of Driver: {selectableDrivers.find((d) => d.userId === selectedDriverId)?.name || selectedDriverObj?.name || 'Selected Driver'}
                         {isScheduled
-                          ? ' (dispatched 30 min prior; auto-falls back to first available if unavailable).'
-                          : ' (Special Request).'}
+                          ? ' (dispatched #1 priority · auto-redispatches 15 min before pickup).'
+                          : ' (Online Driver Choice · Special Request).'}
                       </p>
                     ) : (
                       <p className="mt-1 text-[11px] text-slate-500">
                         {isScheduled
                           ? 'Default: First available driver during your scheduled pickup time.'
-                          : 'Default: First available driver in queue.'}
+                          : 'Choose any online driver above, or leave default for the fastest available online driver.'}
                       </p>
                     )}
                   </div>
@@ -2959,11 +3671,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           </div>
                           {openAt && (
                             <div className="text-[11px] text-blue-800">
-                              Dispatches at{' '}
-                              <span className="font-mono font-bold">
-                                {openAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
-                              </span>{' '}
-                              ({SCHEDULED_DISPATCH_LEAD_MINUTES} min early so your driver is never late)
+                              First-priority dispatch immediately to accept · Active pickup dispatch ~{SCHEDULED_DISPATCH_LEAD_MINUTES} min prior (if driver arrives early, extra minutes + 5 min are free)
                             </div>
                           )}
                         </div>
@@ -3008,7 +3716,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         Schedule Pickup Date &amp; Time
                       </div>
                       <span className="text-[11px] font-bold text-blue-800">
-                        Dispatched {SCHEDULED_DISPATCH_LEAD_MINUTES} Minutes Prior
+                        First-Priority Immediate Dispatch · Early Arrival Grace Included
                       </span>
                     </div>
 
@@ -3098,7 +3806,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     }`}
                   >
                     <CreditCard className="h-4 w-4 shrink-0" />
-                    <span>Card (4.5% fee)</span>
+                    <span>Card</span>
                   </button>
                   <button
                     type="button"
@@ -3123,11 +3831,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     <p className="leading-relaxed font-medium">
                       Your full cash fare MUST be collected by the driver{' '}
                       <strong>BEFORE the driver will head to your destination</strong> (or any
-                      stops). All standard ride fees (mileage, time, $3.50 booking fee, and
-                      applicable out-of-zone fees) still apply — only the{' '}
-                      <strong>4.5% Credit/Debit Card processing fee is waived ($0.00)</strong>.
-                      Failure to pay upfront blocks both your account and pickup address until
-                      cleared by an Admin.
+                      stops). <strong>{DRIVER_CASH_LIMIT_NOTICE}</strong> Cash fares are rounded to
+                      the nearest whole dollar ($0.50 or more rounds up; $0.49 or less rounds down).
+                      All standard rates ($1.75/mi, $0.60/min, and applicable pickup/drop-off fees)
+                      apply. Failure to pay upfront blocks both your account
+                      and pickup address until cleared by an Admin.
                     </p>
                     <label className="flex items-start gap-2 font-bold text-amber-950 cursor-pointer pt-0.5">
                       <input
@@ -3150,8 +3858,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       <span>{CARD_PRIVACY_REMINDER}</span>
                     </div>
 
-                    {/* CASE 1: Rider already has a saved card -> Ask YES / NO to use card ending in last 4 */}
-                    {hasSavedCard && currentRider?.cardLast4 && (
+                    {/* CASE 1: Rider already has a ready saved card -> Ask YES / NO to use card ending in last 4 */}
+                    {canUseSavedCardDirectly && currentRider?.cardLast4 && (
                       <div className="rounded-xl border-2 border-blue-200 bg-blue-50/60 p-3 space-y-2.5">
                         <div className="flex items-start justify-between gap-2">
                           <div>
@@ -3211,55 +3919,27 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         {cardUseChoice === 'use_saved' && (
                           <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-2 text-[11px] font-bold text-emerald-900 flex items-center gap-1.5">
                             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
-                            Ready — full ride transaction will charge your saved card ending in{' '}
-                            {currentRider.cardLast4}.
+                            Ready — clicking Pay will immediately charge your saved card ending in{' '}
+                            {currentRider.cardLast4} right here inside the app.
                           </div>
                         )}
                       </div>
                     )}
 
-                    {/* CASE 2: First card ride OR rider clicked NO to enter a new card */}
-                    {(!hasSavedCard || cardUseChoice === 'new_card') && (
+                    {/* CASE 2: First card ride, legacy saved card needing one-time Square link, OR rider clicked NO to enter a new card */}
+                    {(!canUseSavedCardDirectly || cardUseChoice === 'new_card') && (
                       <div className="rounded-xl border border-slate-300 bg-white p-3 space-y-3">
-                        <div className="text-[11px] font-extrabold text-slate-900 flex items-center justify-between gap-2">
-                          <span>
-                            {hasSavedCard
-                              ? 'Enter New Debit / Credit Card Details'
-                              : 'Enter Debit / Credit Card Details'}
-                          </span>
-                          {cardNumberInput.replace(/\D/g, '').length >= 4 && (
-                            <span className="text-blue-700 font-bold">
-                              {detectCardBrand(cardNumberInput)}
-                            </span>
-                          )}
-                        </div>
-
-                        {squareConfig.configured &&
-                        squareConfig.applicationId &&
-                        squareConfig.locationId &&
-                        squareConfig.environment !== 'unconfigured' ? (
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-950">
-                              <span>Square Up Checkout</span>
-                              {squareConfig.environment === 'sandbox' && (
-                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                                  Sandbox
-                                </span>
-                              )}
-                            </div>
+                        {squareLive && squareConfig ? (
+                          <>
                             <SquareCardForm
                               ref={bookingSquareCardRef}
-                              applicationId={squareConfig.applicationId}
-                              locationId={squareConfig.locationId}
-                              environment={squareConfig.environment}
+                              config={squareConfig}
+                              postalCode={cardBillingInput.match(/\b(\d{5})\b/)?.[1]}
                               disabled={submitting}
-                              applePayAmount={liveQuote?.totalFare ?? null}
-                              applePayLabel="24/7 Rides"
-                              onApplePayTokenized={(token) => submitRideRequest(token)}
                             />
                             <div>
                               <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                                Billing Address *
+                                Billing Address (Optional for Receipt)
                               </label>
                               <input
                                 type="text"
@@ -3269,77 +3949,92 @@ export const RiderView: React.FC<RiderViewProps> = ({
                                 className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-900"
                               />
                             </div>
-                          </div>
+                          </>
                         ) : (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <div className="sm:col-span-2">
-                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                                Card Number * (Full number visible while entering; masked to last 4
-                                after use)
-                              </label>
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                autoComplete="cc-number"
-                                value={cardNumberInput}
-                                onChange={(e) =>
-                                  setCardNumberInput(formatCardNumberVisible(e.target.value))
-                                }
-                                placeholder="0000 0000 0000 0000"
-                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono tracking-wider text-slate-900"
-                              />
+                          <>
+                            <div className="text-[11px] font-extrabold text-slate-900 flex items-center justify-between gap-2">
+                              <span>
+                                {hasSavedCard
+                                  ? 'Enter New Debit / Credit Card Details'
+                                  : 'Enter Debit / Credit Card Details'}
+                              </span>
+                              {cardNumberInput.replace(/\D/g, '').length >= 4 && (
+                                <span className="text-blue-700 font-bold">
+                                  {detectCardBrand(cardNumberInput)}
+                                </span>
+                              )}
                             </div>
-                            <div>
-                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                                Expiration (MM/YY) *
-                              </label>
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                autoComplete="cc-exp"
-                                value={cardExpiryInput}
-                                onChange={(e) =>
-                                  setCardExpiryInput(formatCardExpiryInput(e.target.value))
-                                }
-                                placeholder="MM/YY"
-                                maxLength={5}
-                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono text-slate-900"
-                              />
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  Card Number * (Full number visible while entering; masked to last 4
+                                  after use)
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  autoComplete="cc-number"
+                                  value={cardNumberInput}
+                                  onChange={(e) =>
+                                    setCardNumberInput(formatCardNumberVisible(e.target.value))
+                                  }
+                                  placeholder="0000 0000 0000 0000"
+                                  className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono tracking-wider text-slate-900"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  Expiration (MM/YY) *
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  autoComplete="cc-exp"
+                                  value={cardExpiryInput}
+                                  onChange={(e) =>
+                                    setCardExpiryInput(formatCardExpiryInput(e.target.value))
+                                  }
+                                  placeholder="MM/YY"
+                                  maxLength={5}
+                                  className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono text-slate-900"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  CVV *
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  autoComplete="cc-csc"
+                                  value={cardCvvInput}
+                                  onChange={(e) =>
+                                    setCardCvvInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                                  }
+                                  placeholder="3 or 4 digits"
+                                  maxLength={4}
+                                  className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono text-slate-900"
+                                />
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  Billing Address *
+                                </label>
+                                <input
+                                  type="text"
+                                  value={cardBillingInput}
+                                  onChange={(e) => setCardBillingInput(e.target.value)}
+                                  placeholder="Billing street, City, State ZIP"
+                                  className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-900"
+                                />
+                              </div>
                             </div>
-                            <div>
-                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                                CVV *
-                              </label>
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                autoComplete="cc-csc"
-                                value={cardCvvInput}
-                                onChange={(e) =>
-                                  setCardCvvInput(e.target.value.replace(/\D/g, '').slice(0, 4))
-                                }
-                                placeholder="3 or 4 digits"
-                                maxLength={4}
-                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono text-slate-900"
-                              />
-                            </div>
-                            <div className="sm:col-span-2">
-                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                                Billing Address *
-                              </label>
-                              <input
-                                type="text"
-                                value={cardBillingInput}
-                                onChange={(e) => setCardBillingInput(e.target.value)}
-                                placeholder="Billing street, City, State ZIP"
-                                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-900"
-                              />
-                            </div>
-                          </div>
+                          </>
                         )}
 
                         {/* If rider already had a saved card and clicked NO -> Ask whether to Overwrite or 1-Time Use */}
-                        {hasSavedCard && currentRider?.cardLast4 ? (
+                        {canUseSavedCardDirectly && currentRider?.cardLast4 ? (
                           <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 space-y-2">
                             <div className="text-[11px] font-extrabold text-amber-950">
                               Replace your saved card (•••• {currentRider.cardLast4}) with this new
@@ -3386,8 +4081,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
                                 className="mt-0.5 h-4 w-4 accent-blue-700"
                               />
                               <span>
-                                Save this debit/credit card &amp; billing address on my account only
-                                for later use (masked to last 4 digits after first use).
+                                Save this debit/credit card on my account for 1-click future rides
+                                (permanently masked to last 4 digits).
                               </span>
                             </label>
                           )
@@ -3395,27 +4090,6 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       </div>
                     )}
 
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                        Receipt Preference
-                      </label>
-                      <div className="grid grid-cols-4 gap-1">
-                        {(['text', 'email', 'both', 'none'] as ReceiptPreference[]).map((opt) => (
-                          <button
-                            key={opt}
-                            type="button"
-                            onClick={() => setReceiptPreference(opt)}
-                            className={`rounded-lg py-1.5 text-[11px] font-bold capitalize cursor-pointer ${
-                              receiptPreference === opt
-                                ? 'bg-slate-900 text-white'
-                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                            }`}
-                          >
-                            {opt}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
                   </div>
                 )}
               </div>
@@ -3505,21 +4179,60 @@ export const RiderView: React.FC<RiderViewProps> = ({
             </div>
 
             {/* Live Itemized Fare Breakdown */}
-            {hasDropoff ? (
+            {hasPickup && hasDropoff ? (
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-1.5 text-xs">
-                {liveQuote.isSeniorOrVeteranFare ? (
+                {liveQuote.discountType === 'mjsdds' ? (
+                  <>
+                    <div className="mb-1.5 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-2 text-blue-950">
+                      <div className="font-extrabold">
+                        MJSDDS Discount Applied — Customer Price: $
+                        {liveQuote.subtotalBeforeCardFeeAndTip.toFixed(2)}
+                      </div>
+                      <div className="mt-0.5 text-[11px] font-medium text-blue-800">
+                        Your fixed MJSDDS customer price is set by Jack Hardy. 100% of MJSDDS rides
+                        are dispatched directly to Jack Hardy with 0% card fee.
+                      </div>
+                    </div>
+                    <div className="flex justify-between text-slate-800 font-bold">
+                      <span>MJSDDS Customer Price (Total Fare)</span>
+                      <span className="font-mono font-extrabold tabular-nums">
+                        ${liveQuote.subtotalBeforeCardFeeAndTip.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span>Credit Card Processing Fee (0%)</span>
+                      <span className="font-mono tabular-nums">$0.00</span>
+                    </div>
+                    {liveQuote.tipAmount > 0 && (
+                      <div className="flex justify-between text-slate-700">
+                        <span>Driver Tip (100% Jack Hardy)</span>
+                        <span className="font-mono font-semibold tabular-nums">
+                          +${liveQuote.tipAmount.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
+                    {liveQuote.discountAmount > 0 && (
+                      <div className="flex justify-between text-blue-800 font-bold border-t border-blue-200 pt-1.5">
+                        <span>MJSDDS Savings vs Standard Rate</span>
+                        <span className="font-mono tabular-nums">
+                          -${liveQuote.discountAmount.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                ) : liveQuote.isSeniorOrVeteranFare ? (
                   <>
                     <div className="mb-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-2 text-emerald-950">
                       <div className="font-bold">
-                        VIP Exempt Rate — 100% Cash or Credit Paid to Driver ($0 to Company)
+                        VIP Senior / Veteran Rate — 100% Paid to Driver
                       </div>
                       <div className="mt-0.5 text-[11px] font-medium text-emerald-800">
-                        VIP riders are exempt from all booking &amp; card fees (assumed by 24/7 Rides for charity &amp; community). Driver keeps 100% to offset gas.
+                        Admin-checked VIP riders get $10 flat for up to {SENIOR_VETERAN_FLAT_MILES} miles, 50% mileage after {SENIOR_VETERAN_FLAT_MILES} miles, 50% off pickup/drop-off fees outside {SERVICE_RADIUS_MILES} mi, and $0 time &amp; card fees.
                       </div>
                     </div>
                     <div className="flex justify-between text-slate-800 font-semibold">
                       <span>
-                        First 30 Miles Flat Rate (100% to Driver · {Math.min(30, liveQuote.distanceMiles).toFixed(1)} mi used)
+                        First {SENIOR_VETERAN_FLAT_MILES} Miles Included ({Math.min(SENIOR_VETERAN_FLAT_MILES, liveQuote.distanceMiles).toFixed(1)} mi used)
                       </span>
                       <span className="font-mono font-bold tabular-nums">
                         ${(liveQuote.flatFirst30Fee ?? 10).toFixed(2)}
@@ -3528,18 +4241,14 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     {(liveQuote.extraMilesOver30 ?? 0) > 0 && (
                       <div className="flex justify-between text-slate-700">
                         <span>
-                          After 30 Miles (100% to Driver · {(liveQuote.extraMilesOver30 ?? 0).toFixed(1)} mi × 50% rate $
-                          {(liveQuote.extraMileageRatePerMile ?? liveQuote.mileageRatePerMile).toFixed(3)}/mi)
+                          After {SENIOR_VETERAN_FLAT_MILES} Miles ({(liveQuote.extraMilesOver30 ?? 0).toFixed(1)} mi × 50% rate $
+                          {(liveQuote.extraMileageRatePerMile ?? liveQuote.mileageRatePerMile).toFixed(2)}/mi)
                         </span>
                         <span className="font-mono font-semibold tabular-nums">
                           +${(liveQuote.extraMileageFee ?? 0).toFixed(2)}
                         </span>
                       </div>
                     )}
-                    <div className="flex justify-between text-emerald-700 font-semibold">
-                      <span>Time &amp; Traffic Charges (Waived for VIP)</span>
-                      <span className="font-mono tabular-nums">$0.00</span>
-                    </div>
                     {liveQuote.outOfRangeFee > 0 && (
                       <div className="flex justify-between text-blue-800 font-bold">
                         <span>{liveQuote.outOfRangeLabel}</span>
@@ -3549,11 +4258,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       </div>
                     )}
                     <div className="flex justify-between text-emerald-700 font-semibold">
-                      <span>Booking Fee ($3.50 — Assumed by Company for Charity &amp; Community)</span>
-                      <span className="font-mono tabular-nums">$0.00</span>
-                    </div>
-                    <div className="flex justify-between text-emerald-700 font-semibold">
-                      <span>Credit/Debit Card Fee (Assumed by Company for Charity &amp; Community)</span>
+                      <span>Credit Card Processing Fee (0%)</span>
                       <span className="font-mono tabular-nums">$0.00</span>
                     </div>
                     {liveQuote.tipAmount > 0 && (
@@ -3575,64 +4280,49 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </>
                 ) : (
                   <>
-                    {(liveQuote.inZoneMiles ?? 0) > 0 && (liveQuote.outZoneMiles ?? 0) > 0 ? (
-                      <>
-                        <div className="flex justify-between text-slate-700">
-                          <span>
-                            In-Zone Mileage ({(liveQuote.inZoneMiles ?? 0).toFixed(1)} mi inside 30-mi radius × $1.25/mi)
-                          </span>
-                          <span className="font-mono font-semibold tabular-nums">
-                            ${(liveQuote.inZoneMileageFee ?? 0).toFixed(2)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between text-slate-700">
-                          <span>
-                            Out-of-Zone Mileage ({(liveQuote.outZoneMiles ?? 0).toFixed(1)} mi beyond 30-mi radius × $1.50/mi)
-                          </span>
-                          <span className="font-mono font-semibold tabular-nums">
-                            ${(liveQuote.outZoneMileageFee ?? 0).toFixed(2)}
-                          </span>
-                        </div>
-                      </>
-                    ) : (
-                      <div className="flex justify-between text-slate-700">
-                        <span>
-                          Mileage ({liveQuote.distanceMiles.toFixed(1)} mi × $
-                          {liveQuote.mileageRatePerMile.toFixed(2)}/mi)
-                        </span>
-                        <span className="font-mono font-semibold tabular-nums">
-                          ${liveQuote.baseMileageFee.toFixed(2)}
-                        </span>
-                      </div>
-                    )}
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span>Driver Travel to Pickup (No Per-Mile / Per-Min Charge)</span>
+                      <span className="font-mono tabular-nums">$0.00</span>
+                    </div>
                     <div className="flex justify-between text-slate-700">
-                      <span>Time &amp; Traffic ({liveQuote.durationMinutes} min × $0.50/min)</span>
+                      <span>
+                        Trip Distance ({liveQuote.distanceMiles.toFixed(1)} mi × $
+                        {DISTANCE_RATE_PER_MILE.toFixed(2)}/mi)
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        ${liveQuote.baseMileageFee.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-700">
+                      <span>
+                        Trip Time ({liveQuote.durationMinutes} min × ${TIME_RATE_PER_MIN.toFixed(2)}/min)
+                      </span>
                       <span className="font-mono font-semibold tabular-nums">
                         ${liveQuote.baseTimeFee.toFixed(2)}
                       </span>
                     </div>
-                    {liveQuote.pickupDistanceFee > 0 && (
-                      <div className="flex justify-between text-amber-800 font-semibold">
-                        <span>Driver Pickup Distance Fee (&gt;15 min away)</span>
-                        <span className="font-mono tabular-nums">
-                          +${liveQuote.pickupDistanceFee.toFixed(2)}
-                        </span>
-                      </div>
-                    )}
-                    {liveQuote.outOfRangeFee > 0 && (
+                    {liveQuote.pickupZoneFee > 0 && (
                       <div className="flex justify-between text-blue-800 font-bold">
-                        <span>{liveQuote.outOfRangeLabel}</span>
+                        <span>
+                          Pickup Fee (Location: {liveQuote.pickupDistanceFromMansfield.toFixed(1)} mi
+                          from Mansfield)
+                        </span>
                         <span className="font-mono tabular-nums">
-                          +${liveQuote.outOfRangeFee.toFixed(2)}
+                          +${liveQuote.pickupZoneFee.toFixed(2)}
                         </span>
                       </div>
                     )}
-                    <div className="flex justify-between text-slate-700">
-                      <span>24/7 Rides Booking Fee</span>
-                      <span className="font-mono font-semibold tabular-nums">
-                        ${liveQuote.bookingFee.toFixed(2)}
-                      </span>
-                    </div>
+                    {liveQuote.dropoffZoneFee > 0 && (
+                      <div className="flex justify-between text-blue-800 font-bold">
+                        <span>
+                          Drop-Off Fee (Location:{' '}
+                          {liveQuote.dropoffDistanceFromMansfield.toFixed(1)} mi from Mansfield)
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          +${liveQuote.dropoffZoneFee.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                     {liveQuote.tipAmount > 0 && (
                       <div className="flex justify-between text-slate-700">
                         <span>Driver Tip (100% Driver)</span>
@@ -3641,30 +4331,35 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         </span>
                       </div>
                     )}
-                    {paymentMethod === 'card' ? (
-                      <div className="flex justify-between text-slate-600">
-                        <span>Credit Card/Debit Card Processing Fee (4.5%)</span>
-                        <span className="font-mono tabular-nums">
-                          +${liveQuote.cardProcessingFee.toFixed(2)}
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="flex justify-between text-emerald-700 font-semibold">
-                        <span>Credit Card/Debit Card Processing Fee (4.5% — Waived for Cash)</span>
-                        <span className="font-mono tabular-nums">$0.00</span>
-                      </div>
-                    )}
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span>Credit Card Processing Fee (0%)</span>
+                      <span className="font-mono tabular-nums">$0.00</span>
+                    </div>
+                    {typeof liveQuote.cashRoundingDelta === 'number' &&
+                      liveQuote.cashRoundingDelta !== 0 && (
+                        <div className="flex justify-between text-amber-800 font-semibold">
+                          <span>Rounding (Nearest Whole Dollar)</span>
+                          <span className="font-mono tabular-nums">
+                            {liveQuote.cashRoundingDelta > 0 ? '+' : '-'}$
+                            {Math.abs(liveQuote.cashRoundingDelta).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
                   </>
                 )}
                 <div className="flex justify-between border-t border-slate-200 pt-2 text-base font-extrabold text-slate-900">
-                  <span>Total Quoted Fare (Zero Surge)</span>
+                  <span>
+                    Total Quoted Fare ({paymentMethod === 'cash' ? 'Cash' : 'Card'} — Nearest $1)
+                  </span>
                   <span className="font-mono tabular-nums">${liveQuote.totalFare.toFixed(2)}</span>
                 </div>
               </div>
             ) : (
               <div className="rounded-xl bg-slate-50 border border-dashed border-slate-300 p-4 text-xs text-slate-600 text-center">
-                Enter your destination address or tap <span className="font-bold text-slate-800">CMH</span> or{' '}
-                <span className="font-bold text-slate-800">CLE</span> above to calculate your instant zero-surge fare quote.
+                Enter your pickup address (or tap your Device GPS suggestion) and destination address
+                (or tap <span className="font-bold text-slate-800">CMH</span> /{' '}
+                <span className="font-bold text-slate-800">CLE</span>) to calculate your instant
+                zero-surge fare quote.
               </div>
             )}
 
@@ -3707,10 +4402,10 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 ? isScheduled
                   ? 'Scheduling Ride...'
                   : 'Submitting Ride Request...'
-                : !hasDropoff
+                : !hasPickup || !hasDropoff
                   ? isScheduled
-                    ? 'Enter Destination to Schedule Ride'
-                    : 'Enter Destination to Request Ride'
+                    ? 'Enter Pickup & Destination to Schedule Ride'
+                    : 'Enter Pickup & Destination to Request Ride'
                   : isGuestMode
                     ? isScheduled
                       ? `Schedule Guest Ride ($${liveQuote.totalFare.toFixed(2)} · Admin Confirm)`
@@ -3904,6 +4599,111 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Section 3.0 Req 7 & 9: Mandatory In-App Cancel Confirmation Modal (Yes / No) */}
+      {cancelConfirmRide && (() => {
+        const isMidRide =
+          cancelConfirmRide.status === 'in_progress' || cancelConfirmRide.status === 'at_stop';
+        const hasArrived =
+          !isMidRide &&
+          (cancelConfirmRide.status === 'arrived' || Boolean(cancelConfirmRide.arrivedAt));
+        const hasAccepted =
+          isMidRide ||
+          hasArrived ||
+          Boolean(cancelConfirmRide.acceptedAt) ||
+          ['accepted', 'queued', 'in_progress', 'at_stop'].includes(cancelConfirmRide.status);
+        const minSinceAccepted = cancelConfirmRide.acceptedAt
+          ? Math.max(0, (nowMs - new Date(cancelConfirmRide.acceptedAt).getTime()) / 60000)
+          : 0;
+        const preview = calculateCancellationFee({
+          cancelledBy: 'rider',
+          reason: isMidRide ? 'rider_cancelled_in_motion' : 'rider_cancelled',
+          hasArrived,
+          hasAccepted,
+          isMidRide,
+          minutesSinceAccepted: minSinceAccepted,
+          pickupDistanceFromMansfield: cancelConfirmRide.pickupDistanceFromMansfield,
+          distanceMiles: cancelConfirmRide.distanceMiles,
+          durationMinutes: cancelConfirmRide.durationMinutes,
+          estimatedTotalFare: calculateEstimatedTripFare(
+            cancelConfirmRide.distanceMiles,
+            cancelConfirmRide.durationMinutes
+          ),
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-md rounded-2xl border-2 border-red-500 bg-white p-6 shadow-2xl space-y-4">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="h-6 w-6 text-red-600 shrink-0 mt-0.5" />
+                <div className="space-y-1.5">
+                  <h3 className="text-base font-extrabold text-red-900">
+                    {isMidRide
+                      ? 'Warning: Active Ride In Progress — $50.00 Charge'
+                      : 'Cancellation Fee Warning'}
+                  </h3>
+                  {isMidRide ? (
+                    <p className="text-xs font-semibold text-red-900 leading-relaxed">
+                      You are currently in an <strong>active ride</strong>. Cancelling during the
+                      ride to avoid paying will immediately charge you{' '}
+                      <strong>${MID_RIDE_CANCEL_FEE.toFixed(2)}</strong> and alert your driver to
+                      pull over safely.
+                    </p>
+                  ) : preview.cancelFee > 0 ? (
+                    <p className="text-xs font-semibold text-slate-800 leading-relaxed">
+                      Cancelling this ride now will charge a cancellation fee of{' '}
+                      <strong className="text-red-700 font-mono">
+                        ${preview.cancelFee.toFixed(2)}
+                      </strong>{' '}
+                      ({preview.splitLabel.split('(')[0].trim()}).
+                    </p>
+                  ) : (
+                    <p className="text-xs font-semibold text-slate-800 leading-relaxed">
+                      No cancellation fee applies right now (before dispatch or within 5 minutes of
+                      driver acceptance). Please note that cancelling more than 5 minutes after
+                      dispatch charges $10 / $20 / $35 depending on distance, 90% after arrival, and
+                      $50 during an active ride.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-center text-sm font-extrabold text-slate-900">
+                Are you sure you want to cancel?
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  disabled={cancellingBusy}
+                  onClick={() => setCancelConfirmRide(null)}
+                  className="min-h-[44px] rounded-xl border-2 border-slate-300 bg-white px-4 py-2.5 text-sm font-extrabold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                >
+                  No — Return to Ride
+                </button>
+                <button
+                  type="button"
+                  disabled={cancellingBusy}
+                  onClick={() => void handleCancelRider(cancelConfirmRide.id, false)}
+                  className="min-h-[44px] rounded-xl bg-red-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {cancellingBusy
+                    ? 'Cancelling...'
+                    : preview.cancelFee > 0
+                      ? `Yes — Cancel ($${preview.cancelFee.toFixed(2)})`
+                      : 'Yes — Cancel Ride'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+      <ReceiptCardModal
+        ride={receiptModalRide}
+        authToken={riderAuthToken}
+        onClose={() => setReceiptModalRide(null)}
+        onReceiptSent={onRefresh}
+      />
     </div>
   );
 };

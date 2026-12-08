@@ -341,10 +341,10 @@ export const AdminChatPanel: React.FC<AdminChatPanelProps> = ({
               <span>
                 1 Active Chat Per Supervisor ·{' '}
                 {onlineAdminCount >= 2
-                  ? 'Both Supervisors Online (Routes to Next Available, Masked as "Supervisor Chat")'
+                  ? `${onlineAdminCount} Admins Online (Routes to Next Available, Masked as "Supervisor Chat")`
                   : onlineAdminCount === 1
-                    ? '1 Supervisor Online (Handles All Requests, Masked as "Supervisor Chat")'
-                    : 'No Supervisors Marked Online'}
+                    ? '1 Admin Online (Handles All Requests, Masked as "Supervisor Chat")'
+                    : 'No Admins Marked Online'}
               </span>
             </div>
             <span className="font-mono text-[11px] text-slate-500">

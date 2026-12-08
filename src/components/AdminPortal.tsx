@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   ArrowDown,
   ArrowUp,
   BellRing,
+  Calendar,
   Car,
   CheckCircle2,
   ClipboardList,
@@ -23,6 +24,7 @@ import {
   Navigation,
   Phone,
   Power,
+  Receipt,
   RefreshCw,
   Rocket,
   RotateCcw,
@@ -41,19 +43,26 @@ import type {
   AppStateSnapshot,
   DriverEmploymentStatus,
   DriverProfile,
+  RideRecord,
   UserAccount,
   UserRole,
 } from '../shared/types';
+import { ReceiptCardModal } from './ReceiptCardModal';
 import { validatePasswordStrength } from '../shared/passwordPolicy';
 import {
   calculateDriverDailyNet,
+  getBusinessDateString,
+  getRideStatusLifecycleRank,
   getScheduledDispatchOpenAt,
   isDriverRegularQueueEligible,
   isDriverVipQueueEligible,
+  isRideStatusTerminal,
   isScheduledRideReadyForDispatch,
   isSupervisorVetSrDriver,
+  SCHEDULED_DISPATCH_LEAD_MINUTES,
 } from '../shared/pricing';
 import {
+  canApproveCashOwedCheckout,
   getAdminPermissionSummary,
   isFullAdminAccount,
   isLimitedChatRefundAdmin,
@@ -93,6 +102,7 @@ type AdminTab =
   | 'analytics'
   | 'activity'
   | 'fleet'
+  | 'scheduled'
   | 'reconciliation'
   | 'chat'
   | 'launch';
@@ -152,24 +162,84 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   onSwitchToDriverView,
 }) => {
   // Strict RBAC Permissions:
-  // - Full Admins (Jack Hardy & Mandi Bonnette): Complete Admin Portal access (Onboarding, Driver Checkout, Admins, Riders, Daily Total, Transactions + 12-Month Archive, Analytics, Activity Log, Drivers, Live Fleet, Supervisor Chat, Launch Center)
-  // - Admin Only accounts (Gage, Alex, and anyone labeled Admin Only): Strictly Live Fleet (Drivers Available & Queue Moving), Riders, and Transactions (refunds up to $25.00 max)
+  // - Full Admins (Jack Hardy & Mandi Bonnette): Complete Admin Portal access
+  // - Admin Only accounts (Gage, Alex, and anyone labeled Admin Only): Live Fleet, Scheduled Rides, Supervisor Chat, Riders, and Transactions (refunds up to $25.00 max)
   const isLimitedAdmin = isLimitedChatRefundAdmin(activeAdmin);
   const isMainAdmin = isFullAdminAccount(activeAdmin);
   const canAccessFullOps = !isLimitedAdmin;
   const canAccessOnboarding = isMainAdmin;
+  const canAccessDriverCheckout = canApproveCashOwedCheckout(activeAdmin); // Jack Hardy & Mandi Bonnette ONLY
   const canAccessCompliance = isMainAdmin;
   const canAccessActivityLog = isMainAdmin;
   const canAccessLaunch = isMainAdmin;
-  const canAccessSupervisorChat = isMainAdmin;
+  const canAccessSupervisorChat = true; // ALL Admins have access to Supervisor Chat
   const adminPermissionBadge = getAdminPermissionSummary(activeAdmin);
 
   const [tab, setTab] = useState<AdminTab>(() =>
     isLimitedAdmin ? 'fleet' : canAccessOnboarding ? 'onboarding' : 'fleet'
   );
-  const [transactionRange, setTransactionRange] = useState<AdminTransactionRange>('90d');
+  const [transactionRange, setTransactionRange] = useState<AdminTransactionRange>('daily');
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [squareStatus, setSquareStatus] = useState<{
+    configured: boolean;
+    connected: boolean;
+    environment: 'production';
+    hasAccessToken: boolean;
+    hasApplicationId: boolean;
+    hasLocationId: boolean;
+    hasEnvironment: boolean;
+    environmentMismatch: boolean;
+    locationId: string | null;
+    locationName: string | null;
+    cardProcessingEnabled: boolean;
+    error: string | null;
+  } | null>(null);
+  const [squareStatusLoading, setSquareStatusLoading] = useState(false);
+  const [incidentQuoteDrafts, setIncidentQuoteDrafts] = useState<
+    Record<string, { amount: string; vendorName: string; quoteNotes: string }>
+  >({});
+  const [directIncidentRideId, setDirectIncidentRideId] = useState<string>('');
+  const [directIncidentType, setDirectIncidentType] = useState<'cleanup' | 'vehicle_damage'>(
+    'cleanup'
+  );
+  const [directIncidentVendor, setDirectIncidentVendor] = useState<string>('');
+  const [directIncidentAmount, setDirectIncidentAmount] = useState<string>('');
+  const [directIncidentNotes, setDirectIncidentNotes] = useState<string>('');
+  const [incidentBusyId, setIncidentBusyId] = useState<string | null>(null);
+  const [receiptModalRide, setReceiptModalRide] = useState<RideRecord | null>(null);
+  const allIncidentCharges = useMemo(
+    () => state.incidentCharges || [],
+    [state.incidentCharges]
+  );
+  const pendingIncidentCharges = useMemo(
+    () => allIncidentCharges.filter((i) => i.status === 'reported'),
+    [allIncidentCharges]
+  );
+
+  const fetchSquareAdminStatus = useCallback(async () => {
+    if (!authToken) return;
+    setSquareStatusLoading(true);
+    try {
+      const res = await fetch('/api/admin/payments/square/status', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setSquareStatus(data);
+      }
+    } catch {
+      // ignore transient network failure
+    } finally {
+      setSquareStatusLoading(false);
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    if (tab === 'reconciliation') {
+      void fetchSquareAdminStatus();
+    }
+  }, [tab, fetchSquareAdminStatus]);
 
   const {
     user: firebaseUser,
@@ -179,20 +249,37 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     cloudStaffLoaded,
     cloudRiderDirectory,
     cloudRidersLoaded,
+    cloudScheduledRides,
+    cloudScheduledRidesLoaded,
     signInWithGoogle,
     saveCloudStaffRecord,
+    deleteCloudStaffRecord,
     saveCloudRiderRecord,
     deleteCloudRiderRecord,
+    saveCloudScheduledRideRecord,
+    deleteCloudScheduledRideRecord,
   } = useFirebase();
   const cloudSyncInFlightRef = useRef(false);
   const backedUpStaffIdsRef = useRef<Set<string>>(new Set());
-  const backedUpRiderIdsRef = useRef<Set<string>>(new Set());
-  const purgedLegacyCloudRidersRef = useRef<Set<string>>(new Set());
+  const backedUpRiderFingerprintRef = useRef<Map<string, string>>(new Map());
+  const backedUpScheduledFingerprintRef = useRef<Map<string, string>>(new Map());
+  const cleanedTombstoneCloudIdsRef = useRef<Set<string>>(new Set());
 
-  // Automatically restore any cloud-backed Admins, Drivers, and Riders missing from the server
-  // (e.g. after server reboot or app republish) and mirror newly saved local profiles up to Cloud Firestore.
+  // Automatically restore any cloud-backed Admins, Drivers, Riders, and Scheduled Rides missing from the server
+  // (e.g. after server reboot, container reset, or app republish) while strictly honoring permanent Admin deletion tombstones
+  // and mirroring saved profiles & scheduled rides to Cloud Firestore.
+  // NEVER auto-purges any account, password, or scheduled ride.
   useEffect(() => {
-    if (!isMainAdmin || !isCloudAdminVerified || !cloudStaffLoaded || !cloudRidersLoaded || !authToken) return;
+    if (
+      !isMainAdmin ||
+      !isCloudAdminVerified ||
+      !cloudStaffLoaded ||
+      !cloudRidersLoaded ||
+      !cloudScheduledRidesLoaded ||
+      !authToken
+    ) {
+      return;
+    }
     if (cloudSyncInFlightRef.current) return;
 
     const serverStaffUsers = state.users.filter(
@@ -204,7 +291,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     );
     const cloudStaffIds = new Set(cloudStaffRoster.map((c) => c.staffId));
 
-    const missingStaffOnServer = cloudStaffRoster.filter((rec) => {
+    const candidateMissingStaffOnServer = cloudStaffRoster.filter((rec) => {
       if (!rec.staffId || rec.staffId === 'admin-2') return false;
       const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
       return !serverStaffIds.has(rec.staffId) && (!phoneKey || !serverStaffPhones.has(phoneKey));
@@ -213,49 +300,96 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       (u) => !cloudStaffIds.has(u.id) && !backedUpStaffIdsRef.current.has(u.id)
     );
 
-    const isLegacySandboxRider = (id: string, email?: string, phone?: string): boolean => {
-      if (id !== 'rider-1' && id !== 'rider-2' && id !== 'rider-3') return false;
-      const e = String(email || '').trim().toLowerCase();
-      const digits = String(phone || '').replace(/\D/g, '').slice(-10);
-      return (
-        e.endsWith('@example.com') ||
-        digits === '4195550210' ||
-        digits === '4195550233' ||
-        digits === '4195550277'
-      );
-    };
-
-    const legacyCloudRidersToPurge = cloudRiderDirectory.filter(
-      (rec) =>
-        isLegacySandboxRider(rec.riderId, rec.email, rec.phone) &&
-        !purgedLegacyCloudRidersRef.current.has(rec.riderId)
+    const serverRiderUsers = state.users.filter((u) => u.role === 'rider');
+    const serverRiderById = new Map(serverRiderUsers.map((u) => [u.id, u]));
+    const serverRiderByPhone = new Map(
+      serverRiderUsers
+        .map((u) => [String(u.phone || '').replace(/\D/g, '').slice(-10), u] as const)
+        .filter(([k]) => Boolean(k))
     );
 
-    const serverRiderUsers = state.users.filter(
-      (u) => u.role === 'rider' && !isLegacySandboxRider(u.id, u.email, u.phone)
-    );
-    const serverRiderIds = new Set(serverRiderUsers.map((u) => u.id));
-    const serverRiderPhones = new Set(
-      serverRiderUsers.map((u) => String(u.phone || '').replace(/\D/g, '').slice(-10)).filter(Boolean)
-    );
-    const cloudRiderIds = new Set(cloudRiderDirectory.map((c) => c.riderId));
-
-    const missingRidersOnServer = cloudRiderDirectory.filter((rec) => {
+    const candidateRidersToSyncFromCloud = cloudRiderDirectory.filter((rec) => {
       if (!rec.riderId || rec.riderId === 'admin-2') return false;
-      if (isLegacySandboxRider(rec.riderId, rec.email, rec.phone)) return false;
       const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
-      return !serverRiderIds.has(rec.riderId) && (!phoneKey || !serverRiderPhones.has(phoneKey));
+      const localMatch =
+        serverRiderById.get(rec.riderId) || (phoneKey ? serverRiderByPhone.get(phoneKey) : undefined);
+      if (!localMatch) return true;
+      // Also restore/merge into existing SQLite rider if Cloud Firestore has a NEWER timestamp or saved discounts/block status
+      const cloudUpdatedMs = Number(rec.updatedAtMs || 0);
+      const localUpdatedMs = localMatch.updatedAt ? Date.parse(localMatch.updatedAt) || 0 : 0;
+      const cloudHasSpecialState =
+        Boolean(rec.isVip) || Boolean(rec.mjsddsEnabled) || Boolean(rec.isBlocked) || Boolean(rec.isBanned);
+      const localHasSpecialState =
+        Boolean(localMatch.isVip) ||
+        Boolean(localMatch.mjsddsEnabled) ||
+        Boolean(localMatch.isBlocked) ||
+        Boolean(localMatch.isBanned);
+      const fieldsDiffer =
+        Boolean(rec.isVip) !== Boolean(localMatch.isVip) ||
+        Boolean(rec.mjsddsEnabled) !== Boolean(localMatch.mjsddsEnabled) ||
+        Number(rec.mjsddsDiscountAmount || 0) !== Number(localMatch.mjsddsDiscountAmount || 0) ||
+        Boolean(rec.isBlocked) !== Boolean(localMatch.isBlocked) ||
+        Boolean(rec.isBanned) !== Boolean(localMatch.isBanned);
+      const cloudIsNewer =
+        cloudUpdatedMs > localUpdatedMs + 2000 ||
+        (localUpdatedMs === 0 && cloudHasSpecialState && !localHasSpecialState);
+      return cloudIsNewer && fieldsDiffer;
     });
-    const missingRidersInCloud = serverRiderUsers.filter(
-      (u) => !cloudRiderIds.has(u.id) && !backedUpRiderIdsRef.current.has(u.id)
-    );
+
+    const cloudRiderById = new Map(cloudRiderDirectory.map((c) => [c.riderId, c]));
+    const ridersNeedBackupCheck = serverRiderUsers.some((r) => {
+      const existingCloud = cloudRiderById.get(r.id);
+      if (!existingCloud) return true;
+      // NEVER push stale SQLite defaults over a newer Cloud Firestore record
+      const cloudUpdatedMs = Number(existingCloud.updatedAtMs || 0);
+      const localUpdatedMs = r.updatedAt ? Date.parse(r.updatedAt) || 0 : 0;
+      if (cloudUpdatedMs > localUpdatedMs + 2000) return false;
+      const localKey = `${r.name}|${r.phone}|${r.email}|${r.homeAddress}|${r.billingAddress || ''}|${Boolean(r.isVip)}|${Boolean(r.mjsddsEnabled)}|${Number(r.mjsddsDiscountAmount || 0)}|${Boolean(r.isBlocked)}|${Boolean(r.isBanned)}|${Number(r.unpaidBalance || 0)}|${r.cardLast4 || ''}|${r.cardBrand || ''}|${Boolean(r.cardAuthorized)}|${r.preferredDriverId || ''}|${Boolean(existingCloud?.passwordHash)}`;
+      return backedUpRiderFingerprintRef.current.get(r.id) !== localKey;
+    });
+
+    const serverScheduledRides = state.rides.filter((r) => r.isScheduled);
+    const serverRideIds = new Set(state.rides.map((r) => r.id));
+    const serverScheduledById = new Map(serverScheduledRides.map((r) => [r.id, r]));
+    const missingScheduledRidesOnServer = cloudScheduledRides.filter((rec) => {
+      if (!rec.rideId) return false;
+      if (cleanedTombstoneCloudIdsRef.current.has(`scheduled:${rec.rideId}`)) return false;
+      const localRide = serverScheduledById.get(rec.rideId);
+      if (!localRide) return true;
+      // Also pull forward whenever Cloud already knows a ride is completed/cancelled or accepted on another device!
+      if (getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)) {
+        return true;
+      }
+      if (
+        !isRideStatusTerminal(localRide.status) &&
+        Boolean(rec.scheduledAccepted) &&
+        !Boolean(localRide.scheduledAccepted)
+      ) {
+        return true;
+      }
+      return false;
+    });
+    const cloudScheduledById = new Map(cloudScheduledRides.map((c) => [c.rideId, c]));
+    const scheduledRidesNeedBackupCheck = serverScheduledRides.some((sr) => {
+      const existingCloud = cloudScheduledById.get(sr.id);
+      if (
+        existingCloud &&
+        getRideStatusLifecycleRank(existingCloud.status) > getRideStatusLifecycleRank(sr.status)
+      ) {
+        // Never overwrite a newer/terminal Cloud status with an older local status
+        return false;
+      }
+      const localKey = `${sr.status}|${sr.driverId || ''}|${sr.driverName || ''}|${Boolean(sr.scheduledAccepted)}|${sr.scheduledFor || ''}|${sr.pickupAddress}|${sr.dropoffAddress}|${Number(sr.totalFare || 0)}|${Number(sr.driverShare || 0)}|${Number(sr.companyShare || 0)}`;
+      return !existingCloud || backedUpScheduledFingerprintRef.current.get(sr.id) !== localKey;
+    });
 
     if (
-      missingStaffOnServer.length === 0 &&
+      candidateMissingStaffOnServer.length === 0 &&
       missingStaffInCloud.length === 0 &&
-      missingRidersOnServer.length === 0 &&
-      missingRidersInCloud.length === 0 &&
-      legacyCloudRidersToPurge.length === 0
+      candidateRidersToSyncFromCloud.length === 0 &&
+      !ridersNeedBackupCheck &&
+      missingScheduledRidesOnServer.length === 0 &&
+      !scheduledRidesNeedBackupCheck
     ) {
       return;
     }
@@ -263,12 +397,74 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     cloudSyncInFlightRef.current = true;
     const runSync = async () => {
       try {
+        // 1. Load permanent Admin deletion tombstones FIRST so deleted staff/riders can NEVER be resurrected
+        const deletedStaffIds = new Set<string>();
+        const deletedStaffPhones = new Set<string>();
+        const deletedRiderIds = new Set<string>();
+        const deletedRiderPhones = new Set<string>();
+
+        const tombResp = await fetch('/api/admin/deleted-accounts', {
+          credentials: 'same-origin',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (tombResp.ok) {
+          const tombData = (await tombResp.json().catch(() => ({}))) as {
+            deletedAccounts?: Array<{
+              accountId: string;
+              accountType: 'staff' | 'rider';
+              phoneDigits?: string | null;
+            }>;
+          };
+          for (const t of tombData.deletedAccounts || []) {
+            if (t.accountType === 'staff') {
+              deletedStaffIds.add(t.accountId);
+              if (t.phoneDigits) deletedStaffPhones.add(t.phoneDigits);
+            } else if (t.accountType === 'rider') {
+              deletedRiderIds.add(t.accountId);
+              if (t.phoneDigits) deletedRiderPhones.add(t.phoneDigits);
+            }
+          }
+        }
+
+        // Remove any stale Firestore docs for explicitly Admin-deleted staff (e.g., Alex Massey)
+        for (const rec of cloudStaffRoster) {
+          const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+          const isTombstoned =
+            deletedStaffIds.has(rec.staffId) || (Boolean(phoneKey) && deletedStaffPhones.has(phoneKey));
+          if (isTombstoned && !cleanedTombstoneCloudIdsRef.current.has(`staff:${rec.staffId}`)) {
+            cleanedTombstoneCloudIdsRef.current.add(`staff:${rec.staffId}`);
+            await deleteCloudStaffRecord(rec.staffId);
+          }
+        }
+
+        // Remove any stale Firestore docs for explicitly Admin-deleted riders
+        for (const rec of cloudRiderDirectory) {
+          const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+          const isTombstoned =
+            deletedRiderIds.has(rec.riderId) || (Boolean(phoneKey) && deletedRiderPhones.has(phoneKey));
+          if (isTombstoned && !cleanedTombstoneCloudIdsRef.current.has(`rider:${rec.riderId}`)) {
+            cleanedTombstoneCloudIdsRef.current.add(`rider:${rec.riderId}`);
+            await deleteCloudRiderRecord(rec.riderId);
+          }
+        }
+
+        const missingStaffOnServer = candidateMissingStaffOnServer.filter((rec) => {
+          const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+          return !deletedStaffIds.has(rec.staffId) && (!phoneKey || !deletedStaffPhones.has(phoneKey));
+        });
+
+        const missingRidersOnServer = candidateRidersToSyncFromCloud.filter((rec) => {
+          const phoneKey = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+          return !deletedRiderIds.has(rec.riderId) && (!phoneKey || !deletedRiderPhones.has(phoneKey));
+        });
+
         let restoredStaffCount = 0;
         let restoredRiderCount = 0;
 
         if (missingStaffOnServer.length > 0) {
           const resp = await fetch('/api/admin/staff/sync-from-cloud', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${authToken}`,
@@ -278,12 +474,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           if (resp.ok) {
             const data = await resp.json().catch(() => ({}));
             restoredStaffCount = Number(data.restoredCount || 0);
+            if (Array.isArray(data.tombstonedIds)) {
+              for (const tid of data.tombstonedIds as string[]) {
+                cleanedTombstoneCloudIdsRef.current.add(`staff:${tid}`);
+                await deleteCloudStaffRecord(tid);
+              }
+            }
           }
         }
 
         if (missingRidersOnServer.length > 0) {
           const resp = await fetch('/api/admin/riders/sync-from-cloud', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${authToken}`,
@@ -293,12 +496,41 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           if (resp.ok) {
             const data = await resp.json().catch(() => ({}));
             restoredRiderCount = Number(data.restoredCount || 0);
+            if (Array.isArray(data.tombstonedIds)) {
+              for (const tid of data.tombstonedIds as string[]) {
+                cleanedTombstoneCloudIdsRef.current.add(`rider:${tid}`);
+                await deleteCloudRiderRecord(tid);
+              }
+            }
           }
         }
 
-        if (restoredStaffCount > 0 || restoredRiderCount > 0) {
+        let restoredScheduledCount = 0;
+        if (missingScheduledRidesOnServer.length > 0) {
+          const resp = await fetch('/api/admin/scheduled-rides/sync-from-cloud', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ records: missingScheduledRidesOnServer }),
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            restoredScheduledCount = Number(data.restoredCount || 0);
+            if (Array.isArray(data.purgedIds)) {
+              for (const pid of data.purgedIds as string[]) {
+                cleanedTombstoneCloudIdsRef.current.add(`scheduled:${pid}`);
+                await deleteCloudScheduledRideRecord(pid);
+              }
+            }
+          }
+        }
+
+        if (restoredStaffCount > 0 || restoredRiderCount > 0 || restoredScheduledCount > 0) {
           setNotice(
-            `Restored ${restoredStaffCount} staff account(s) and ${restoredRiderCount} rider account(s) automatically from Permanent Cloud Backup.`
+            `Restored ${restoredStaffCount} staff account(s), ${restoredRiderCount} rider account(s), and ${restoredScheduledCount} scheduled ride(s) automatically from Permanent Cloud Backup.`
           );
           await onRefresh();
         }
@@ -346,28 +578,208 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           }
         }
 
-        if (missingRidersInCloud.length > 0) {
-          for (const r of missingRidersInCloud) {
-            backedUpRiderIdsRef.current.add(r.id);
-            await saveCloudRiderRecord({
-              riderId: r.id,
-              name: r.name,
-              phone: r.phone || '',
-              email: r.email || '',
-              homeAddress: r.homeAddress || '',
-              billingAddress: r.billingAddress || r.homeAddress || '',
-              isVip: Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount),
-              isBlocked: Boolean(r.isBlocked),
-              isBanned: Boolean(r.isBanned),
-              unpaidBalance: Number(r.unpaidBalance || 0),
-              referredByName: r.referredByName || r.referredByEmployee || '',
-            });
+        // Mirror all riders (including salted scrypt passwordHash & masked card metadata) to Cloud Firestore
+        // CRITICAL: NEVER overwrite a newer Cloud Firestore record with older/default SQLite data!
+        if (ridersNeedBackupCheck && serverRiderUsers.length > 0) {
+          const snapResp = await fetch('/api/admin/riders/backup-snapshot', {
+            credentials: 'same-origin',
+            headers: { Authorization: `Bearer ${authToken}` },
+          });
+          if (snapResp.ok) {
+            const snapData = (await snapResp.json().catch(() => ({}))) as {
+              riders?: Array<{
+                riderId: string;
+                name: string;
+                phone: string;
+                email: string;
+                homeAddress: string;
+                billingAddress: string;
+                isVip: boolean;
+                mjsddsEnabled?: boolean;
+                mjsddsDiscountAmount?: number;
+                isBlocked: boolean;
+                isBanned: boolean;
+                unpaidBalance: number;
+                referredByName: string;
+                passwordHash: string;
+                mustChangePassword: boolean;
+                cardLast4: string;
+                cardBrand: string;
+                cardAuthorized: boolean;
+                preferredDriverId: string;
+                updatedAt?: string;
+              }>;
+            };
+            for (const r of snapData.riders || []) {
+              const existingCloud = cloudRiderById.get(r.riderId);
+              const cloudUpdatedMs = Number(existingCloud?.updatedAtMs || 0);
+              const localUpdatedMs = r.updatedAt ? Date.parse(r.updatedAt) || 0 : 0;
+              const cloudHasSpecialState =
+                Boolean(existingCloud?.isVip) ||
+                Boolean(existingCloud?.mjsddsEnabled) ||
+                Boolean(existingCloud?.isBlocked) ||
+                Boolean(existingCloud?.isBanned);
+              const localHasSpecialState =
+                Boolean(r.isVip) ||
+                Boolean(r.mjsddsEnabled) ||
+                Boolean(r.isBlocked) ||
+                Boolean(r.isBanned);
+              // Safety guard: never overwrite a newer Cloud Firestore rider record with older/stale SQLite defaults
+              if (
+                existingCloud &&
+                (cloudUpdatedMs > localUpdatedMs + 2000 ||
+                  (localUpdatedMs === 0 && cloudHasSpecialState && !localHasSpecialState))
+              ) {
+                continue;
+              }
+              const needsWrite =
+                !existingCloud ||
+                existingCloud.name !== r.name ||
+                existingCloud.phone !== r.phone ||
+                existingCloud.email !== r.email ||
+                existingCloud.homeAddress !== r.homeAddress ||
+                existingCloud.billingAddress !== r.billingAddress ||
+                Boolean(existingCloud.isVip) !== Boolean(r.isVip) ||
+                Boolean(existingCloud.mjsddsEnabled) !== Boolean(r.mjsddsEnabled) ||
+                Number(existingCloud.mjsddsDiscountAmount || 0) !== Number(r.mjsddsDiscountAmount || 0) ||
+                Boolean(existingCloud.isBlocked) !== Boolean(r.isBlocked) ||
+                Boolean(existingCloud.isBanned) !== Boolean(r.isBanned) ||
+                Number(existingCloud.unpaidBalance || 0) !== Number(r.unpaidBalance || 0) ||
+                (existingCloud.passwordHash || '') !== (r.passwordHash || '') ||
+                Boolean(existingCloud.mustChangePassword) !== Boolean(r.mustChangePassword) ||
+                (existingCloud.cardLast4 || '') !== (r.cardLast4 || '') ||
+                (existingCloud.cardBrand || '') !== (r.cardBrand || '') ||
+                Boolean(existingCloud.cardAuthorized) !== Boolean(r.cardAuthorized) ||
+                (existingCloud.preferredDriverId || '') !== (r.preferredDriverId || '');
+
+              const stateMatch = serverRiderUsers.find((u) => u.id === r.riderId);
+              if (stateMatch) {
+                const localKey = `${stateMatch.name}|${stateMatch.phone}|${stateMatch.email}|${stateMatch.homeAddress}|${stateMatch.billingAddress || ''}|${Boolean(stateMatch.isVip)}|${Boolean(stateMatch.mjsddsEnabled)}|${Number(stateMatch.mjsddsDiscountAmount || 0)}|${Boolean(stateMatch.isBlocked)}|${Boolean(stateMatch.isBanned)}|${Number(stateMatch.unpaidBalance || 0)}|${stateMatch.cardLast4 || ''}|${stateMatch.cardBrand || ''}|${Boolean(stateMatch.cardAuthorized)}|${stateMatch.preferredDriverId || ''}|${Boolean(r.passwordHash || existingCloud?.passwordHash)}`;
+                backedUpRiderFingerprintRef.current.set(r.riderId, localKey);
+              }
+
+              if (needsWrite) {
+                await saveCloudRiderRecord({
+                  riderId: r.riderId,
+                  name: r.name,
+                  phone: r.phone,
+                  email: r.email,
+                  homeAddress: r.homeAddress,
+                  billingAddress: r.billingAddress,
+                  isVip: r.isVip,
+                  mjsddsEnabled: Boolean(r.mjsddsEnabled),
+                  mjsddsDiscountAmount: Number(r.mjsddsDiscountAmount || 0),
+                  isBlocked: r.isBlocked,
+                  isBanned: r.isBanned,
+                  unpaidBalance: r.unpaidBalance,
+                  referredByName: r.referredByName,
+                  passwordHash: r.passwordHash,
+                  mustChangePassword: r.mustChangePassword,
+                  cardLast4: r.cardLast4,
+                  cardBrand: r.cardBrand,
+                  cardAuthorized: r.cardAuthorized,
+                  preferredDriverId: r.preferredDriverId,
+                });
+              }
+            }
           }
         }
-        if (legacyCloudRidersToPurge.length > 0) {
-          for (const rec of legacyCloudRidersToPurge) {
-            purgedLegacyCloudRidersRef.current.add(rec.riderId);
-            await deleteCloudRiderRecord(rec.riderId);
+        // Mirror all scheduled rides to Permanent Cloud Firestore Backup so they NEVER disappear on reboot/reset/update
+        if (scheduledRidesNeedBackupCheck && serverScheduledRides.length > 0) {
+          const snapResp = await fetch('/api/admin/scheduled-rides/backup-snapshot', {
+            credentials: 'same-origin',
+            headers: { Authorization: `Bearer ${authToken}` },
+          });
+          if (snapResp.ok) {
+            const snapData = (await snapResp.json().catch(() => ({}))) as {
+              scheduledRides?: Array<{
+                rideId: string;
+                riderId: string;
+                riderName: string;
+                riderPhone: string;
+                isGuest: boolean;
+                driverId: string;
+                driverName: string;
+                requestedDriverId: string;
+                pickupAddress: string;
+                pickupLat: number;
+                pickupLng: number;
+                dropoffAddress: string;
+                dropoffLat: number;
+                dropoffLng: number;
+                scheduledFor: string;
+                scheduledAccepted: boolean;
+                scheduledAcceptedAt: string;
+                scheduledDispatchLeadMinutes: number;
+                status:
+                  | 'pending_admin_approval'
+                  | 'requested'
+                  | 'accepted'
+                  | 'queued'
+                  | 'arrived'
+                  | 'in_progress'
+                  | 'at_stop'
+                  | 'completed'
+                  | 'cancelled_rider'
+                  | 'cancelled_driver';
+                paymentMethod: 'card' | 'cash';
+                distanceMiles: number;
+                durationMinutes: number;
+                pickupDistanceFromMansfield: number;
+                dropoffDistanceFromMansfield: number;
+                baseMileageFee: number;
+                baseTimeFee: number;
+                pickupZoneFee: number;
+                dropoffZoneFee: number;
+                needsCarSeat: boolean;
+                carSeatFee: number;
+                outOfRangeFee: number;
+                bookingFee: number;
+                discountType: string;
+                discountAmount: number;
+                tipAmount: number;
+                totalFare: number;
+                driverShare: number;
+                companyShare: number;
+                receiptNumber: string;
+                businessDate: string;
+                bookedAt: string;
+              }>;
+            };
+            for (const sr of snapData.scheduledRides || []) {
+              const existingCloud = cloudScheduledById.get(sr.rideId);
+              // STRICT MONOTONIC GUARD: Never overwrite a completed/cancelled (or more advanced) Cloud status
+              // with a stale local 'requested'/'accepted' status from another server or device!
+              if (
+                existingCloud &&
+                getRideStatusLifecycleRank(existingCloud.status) > getRideStatusLifecycleRank(sr.status)
+              ) {
+                continue;
+              }
+              const needsWrite =
+                !existingCloud ||
+                existingCloud.status !== sr.status ||
+                (existingCloud.driverId || '') !== (sr.driverId || '') ||
+                (existingCloud.driverName || '') !== (sr.driverName || '') ||
+                Boolean(existingCloud.scheduledAccepted) !== Boolean(sr.scheduledAccepted) ||
+                (existingCloud.scheduledFor || '') !== (sr.scheduledFor || '') ||
+                existingCloud.pickupAddress !== sr.pickupAddress ||
+                existingCloud.dropoffAddress !== sr.dropoffAddress ||
+                Number(existingCloud.totalFare || 0) !== Number(sr.totalFare || 0) ||
+                Number(existingCloud.driverShare || 0) !== Number(sr.driverShare || 0) ||
+                Number(existingCloud.companyShare || 0) !== Number(sr.companyShare || 0);
+
+              let mirrorOk = true;
+              if (needsWrite) {
+                mirrorOk = await saveCloudScheduledRideRecord(sr);
+              }
+
+              const stateMatch = serverScheduledRides.find((r) => r.id === sr.rideId);
+              if (stateMatch && mirrorOk) {
+                const localKey = `${stateMatch.status}|${stateMatch.driverId || ''}|${stateMatch.driverName || ''}|${Boolean(stateMatch.scheduledAccepted)}|${stateMatch.scheduledFor || ''}|${stateMatch.pickupAddress}|${stateMatch.dropoffAddress}|${Number(stateMatch.totalFare || 0)}|${Number(stateMatch.driverShare || 0)}|${Number(stateMatch.companyShare || 0)}`;
+                backedUpScheduledFingerprintRef.current.set(sr.rideId, localKey);
+              }
+            }
           }
         }
       } finally {
@@ -380,15 +792,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     isCloudAdminVerified,
     cloudStaffLoaded,
     cloudRidersLoaded,
+    cloudScheduledRidesLoaded,
     cloudStaffRoster,
     cloudRiderDirectory,
+    cloudScheduledRides,
     authToken,
     state.users,
     state.drivers,
+    state.rides,
     onRefresh,
     saveCloudStaffRecord,
+    deleteCloudStaffRecord,
     saveCloudRiderRecord,
     deleteCloudRiderRecord,
+    saveCloudScheduledRideRecord,
+    deleteCloudScheduledRideRecord,
   ]);
 
   const maskedAdminLine = useMemo(() => {
@@ -401,16 +819,25 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       setTransactionRange('90d');
     }
     if (isLimitedAdmin) {
-      if (tab !== 'fleet' && tab !== 'riders' && tab !== 'transactions') {
+      if (
+        tab !== 'fleet' &&
+        tab !== 'scheduled' &&
+        tab !== 'chat' &&
+        tab !== 'riders' &&
+        tab !== 'transactions'
+      ) {
         setTab('fleet');
       }
       return;
     }
     if (
       (!canAccessOnboarding && tab === 'onboarding') ||
+      (!canAccessDriverCheckout && tab === 'driver_checkout') ||
       (!canAccessCompliance && tab === 'drivers') ||
       (!isMainAdmin && tab === 'admins') ||
-      (!canAccessActivityLog && tab === 'activity') ||
+      tab === 'analytics' ||
+      tab === 'activity' ||
+      tab === 'reconciliation' ||
       (!canAccessLaunch && tab === 'launch') ||
       (!canAccessSupervisorChat && tab === 'chat')
     ) {
@@ -421,8 +848,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     isMainAdmin,
     transactionRange,
     canAccessOnboarding,
+    canAccessDriverCheckout,
     canAccessCompliance,
-    canAccessActivityLog,
     canAccessLaunch,
     canAccessSupervisorChat,
     tab,
@@ -439,63 +866,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [assignRideSelections, setAssignRideSelections] = useState<Record<string, string>>({});
   const [guestReasonDrafts, setGuestReasonDrafts] = useState<Record<string, string>>({});
-
-  // Square Up Credit Card Processor Status (Driver payouts are distributed manually by Admin)
-  const [squareStatus, setSquareStatus] = useState<{
-    configured: boolean;
-    environment: 'sandbox' | 'production' | 'unconfigured';
-    hasAccessToken: boolean;
-    hasApplicationId: boolean;
-    hasExplicitLocationId: boolean;
-    location: {
-      locationId: string;
-      locationName: string | null;
-      businessName?: string | null;
-      currency?: string | null;
-      country?: string | null;
-    } | null;
-    error: string | null;
-  } | null>(null);
-  const [squareStatusLoading, setSquareStatusLoading] = useState(false);
-
-  const isSafeSquareHostUrl = (url?: string | null): boolean => {
-    if (!url) return false;
-    try {
-      const parsed = new URL(url);
-      return (
-        parsed.protocol === 'https:' &&
-        (parsed.hostname === 'squareup.com' ||
-          parsed.hostname.endsWith('.squareup.com') ||
-          parsed.hostname === 'squareupsandbox.com' ||
-          parsed.hostname.endsWith('.squareupsandbox.com'))
-      );
-    } catch {
-      return false;
-    }
-  };
-
-  const fetchSquareAdminStatus = async () => {
-    setSquareStatusLoading(true);
-    try {
-      const res = await fetch('/api/admin/payments/square/status', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (res.ok) {
-        const json = await res.json();
-        setSquareStatus(json);
-      }
-    } catch {
-      // ignore network error
-    } finally {
-      setSquareStatusLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (tab === 'reconciliation') {
-      void fetchSquareAdminStatus();
-    }
-  }, [tab, authToken]);
 
   // Onboarding Portal: 2 Role Check Marks (Driver and/or Admin) + Telephone Username + In-Person Verification
   const [obClassification, setObClassification] = useState<
@@ -541,6 +911,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     try {
       const resp = await fetch('/api/admin/my-profile', {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -644,22 +1015,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
   const callAdminApi = async (url: string, body: object, successMessage: string) => {
     setErrorMsg(null);
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({ ...body, adminId: activeAdmin.id }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setErrorMsg(data.error || 'Admin operation failed.');
-      return { ok: false, data };
-    } else {
-      setNotice(successMessage);
-      await onRefresh();
-      return { ok: true, data };
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ ...body, adminId: activeAdmin.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Admin operation failed.');
+        return { ok: false, data };
+      } else {
+        setNotice(successMessage);
+        await onRefresh();
+        return { ok: true, data };
+      }
+    } catch {
+      setErrorMsg('Network error while saving changes. Please try again.');
+      return { ok: false, data: {} };
     }
   };
 
@@ -932,6 +1309,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     const grossFares =
       completed.reduce((acc, r) => acc + r.totalFare, 0) +
       cancelledWithFee.reduce((acc, r) => acc + r.cancelFee, 0);
+    const tipsTotal = completed.reduce((acc, r) => acc + (r.tipAmount || 0), 0);
+    const faresExclTips = Math.max(0, grossFares - tipsTotal);
+    const driverEarningsTotal =
+      completed.reduce((acc, r) => acc + r.driverShare, 0) +
+      cancelledWithFee.reduce((acc, r) => acc + r.cancelDriverShare, 0);
     const companyTotal =
       completed.reduce((acc, r) => acc + r.companyShare, 0) +
       cancelledWithFee.reduce((acc, r) => acc + r.cancelCompanyShare, 0);
@@ -961,6 +1343,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
     return {
       grossFares,
+      tipsTotal,
+      faresExclTips,
+      driverEarningsTotal,
       companyTotal,
       totalRefunds,
       totalDriverCredit,
@@ -989,6 +1374,29 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const pendingGuestRides = useMemo(
     () => state.rides.filter((r) => r.status === 'pending_admin_approval'),
     [state.rides]
+  );
+
+  const todayDailyRides = useMemo(
+    () =>
+      state.rides.filter((r) => {
+        if (r.isScheduled) {
+          const isTerminal =
+            r.status === 'completed' ||
+            r.status === 'cancelled_rider' ||
+            r.status === 'cancelled_driver';
+          // Safeguard: NEVER disappear before completion
+          if (!isTerminal) return true;
+          // Once completed/cancelled, remain until 00:00 AFTER the scheduled ride's business day
+          const schedMs = r.scheduledFor ? Date.parse(r.scheduledFor) : NaN;
+          const schedDate = Number.isFinite(schedMs)
+            ? getBusinessDateString(new Date(schedMs))
+            : r.businessDate;
+          const effDate = schedDate > r.businessDate ? schedDate : r.businessDate;
+          return effDate >= state.businessDate;
+        }
+        return r.businessDate === state.businessDate;
+      }),
+    [state.rides, state.businessDate]
   );
 
   const unassignedRides = useMemo(
@@ -1231,8 +1639,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     {ringingChatSession.customerRole === 'driver'
                       ? 'Driver Priority Chat — Accept anytime to lend advice ASAP (does not close active rider chats)'
                       : loggedInAdmins.length >= 2
-                        ? 'Both Supervisors Online (Jack Hardy & Mandi Bonnette) — Accept or Place Back in Queue'
-                        : `Only 1 Supervisor Online (${activeAdmin.name}) — All Requests Routed to You`}
+                        ? `${loggedInAdmins.length} Admins Online — Accept or Place Back in Queue`
+                        : `Only 1 Admin Online (${activeAdmin.name}) — All Requests Routed to You`}
                   </div>
                 </div>
               </div>
@@ -1324,10 +1732,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     }
                   >
                     {loggedInAdmins.length >= 2
-                      ? 'Both Supervisors Online (Jack Hardy & Mandi Bonnette — Supervisor Chat)'
+                      ? `${loggedInAdmins.length} Admins Online for Supervisor Chat`
                       : loggedInAdmins.length === 1
-                        ? `1 Supervisor Online (${loggedInAdmins[0].name} handles Supervisor Chat)`
-                        : 'No Supervisors Online for Supervisor Chat'}
+                        ? `1 Admin Online (${loggedInAdmins[0].name} handles Supervisor Chat)`
+                        : 'No Admins Online for Supervisor Chat'}
                   </span>
                 </>
               )}
@@ -1406,74 +1814,155 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
-            {/* Admin-as-Driver Optional Toggle (Full Admins Only) */}
-            {canAccessFullOps && (
-              <button
-                type="button"
-                onClick={() =>
-                  callAdminApi(
-                    '/api/admin/toggle-driver-mode',
-                    { enabled: !activeAdmin.isAlsoDriver },
-                    !activeAdmin.isAlsoDriver
-                      ? `${activeAdmin.name} is now ALSO online as an available driver for riders to select.`
-                      : `${activeAdmin.name} logged off Driver mode (still active as Admin).`
-                  )
-                }
-                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap ${
-                  activeAdmin.isAlsoDriver
-                    ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
-                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
-                }`}
-              >
-                <Car className="h-4 w-4" />
-                {activeAdmin.isAlsoDriver ? 'Also Online as Driver (ON)' : 'Go Online as Driver'}
-              </button>
-            )}
-
-            {canAccessFullOps && activeAdmin.isAlsoDriver && onSwitchToDriverView && (
-              <button
-                type="button"
-                onClick={() => onSwitchToDriverView(activeAdmin.id)}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer whitespace-nowrap"
-              >
-                Open My Driver Console
-              </button>
-            )}
+            {/* Live Fleet (Visible to ALL Admins) */}
+            <button
+              type="button"
+              onClick={() => setTab('fleet')}
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                tab === 'fleet'
+                  ? 'border-blue-700 bg-blue-700 text-white'
+                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+              }`}
+            >
+              <MapPin className="h-4 w-4" />
+              Live Fleet
+            </button>
 
             {canAccessOnboarding && (
               <button
                 type="button"
                 onClick={() => setTab('onboarding')}
-                title="Onboarding Portal"
-                aria-label="Onboarding Portal"
-                className={`relative inline-flex h-[40px] w-[40px] items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
                   tab === 'onboarding'
-                    ? 'border-blue-600 bg-blue-50 text-blue-700'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 hover:text-blue-700'
+                    ? 'border-blue-700 bg-blue-700 text-white'
+                    : 'border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100'
                 }`}
               >
                 <FileCheck2 className="h-4 w-4" />
+                Onboarding Portal
                 {metrics.docAlertsDriversCount > 0 && (
-                  <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-600 px-1 text-[10px] font-extrabold text-white">
-                    {metrics.docAlertsDriversCount}
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
+                      tab === 'onboarding'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-amber-600 text-white'
+                    }`}
+                  >
+                    {metrics.expiredDocsDriversCount > 0
+                      ? `${metrics.expiredDocsDriversCount} Locked · ${metrics.docAlertsDriversCount}`
+                      : metrics.docAlertsDriversCount}
                   </span>
                 )}
               </button>
             )}
 
-            {canAccessActivityLog && (
+            {/* Driver Checkout (Jack Hardy & Mandi Bonnette Only — Cash Owed Collection) */}
+            {canAccessDriverCheckout && (
               <button
                 type="button"
-                onClick={() => setTab('activity')}
-                title="Admin Activity Log"
-                aria-label="Admin Activity Log"
-                className={`relative inline-flex h-[40px] w-[40px] items-center justify-center rounded-xl border transition-colors cursor-pointer ${
-                  tab === 'activity'
-                    ? 'border-blue-600 bg-blue-50 text-blue-700'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 hover:text-blue-700'
+                onClick={() => setTab('driver_checkout')}
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                  tab === 'driver_checkout'
+                    ? 'border-emerald-700 bg-emerald-700 text-white'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
                 }`}
               >
-                <ClipboardList className="h-4 w-4" />
+                <Receipt className="h-4 w-4" />
+                Driver Checkout
+              </button>
+            )}
+
+            {/* Admins Directory (Main Admin Only) */}
+            {isMainAdmin && (
+              <button
+                type="button"
+                onClick={() => setTab('admins')}
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                  tab === 'admins'
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Shield className="h-4 w-4" />
+                Admins ({state.users.filter((u) => u.role === 'admin' || u.role === 'co_admin').length})
+              </button>
+            )}
+
+            {/* Drivers Directory */}
+            {canAccessCompliance && (
+              <button
+                type="button"
+                onClick={() => setTab('drivers')}
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                  tab === 'drivers'
+                    ? 'border-blue-700 bg-blue-700 text-white'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Car className="h-4 w-4" />
+                Drivers ({state.drivers.length})
+              </button>
+            )}
+
+            {/* Riders Directory (Visible to ALL Admins) */}
+            <button
+              type="button"
+              onClick={() => setTab('riders')}
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                tab === 'riders'
+                  ? 'border-blue-700 bg-blue-700 text-white'
+                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+              }`}
+            >
+              <Users className="h-4 w-4" />
+              Riders ({riders.length})
+            </button>
+
+            {/* Special Scheduled Rides Button (Visible to ALL Admins) */}
+            {(() => {
+              const upcomingScheduledCount = state.rides.filter(
+                (r) =>
+                  r.isScheduled &&
+                  !['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)
+              ).length;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setTab('scheduled')}
+                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap transition-colors ${
+                    tab === 'scheduled'
+                      ? 'border-amber-600 bg-amber-600 text-white'
+                      : 'border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                  }`}
+                >
+                  <Calendar className="h-4 w-4" />
+                  Scheduled Rides
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
+                      tab === 'scheduled'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-amber-600 text-white'
+                    }`}
+                  >
+                    {upcomingScheduledCount}
+                  </span>
+                </button>
+              );
+            })()}
+
+            {/* Supervisor Chat Tab */}
+            {canAccessSupervisorChat && (
+              <button
+                type="button"
+                onClick={() => setTab('chat')}
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                  tab === 'chat'
+                    ? 'border-blue-700 bg-blue-700 text-white'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <BellRing className="h-4 w-4" />
+                Supervisor Chat ({allActiveChatCount} Active · {waitingChatCount} Queue)
               </button>
             )}
 
@@ -1492,7 +1981,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             >
               <Clock className="h-4 w-4" />
               {isLimitedAdmin
-                ? `Transactions (Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS})`
+                ? `90-Day History (Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS})`
                 : '90-Day Transactions'}
             </button>
 
@@ -1561,20 +2050,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             <div>
               {isCloudAdminVerified ? (
                 <>
-                  <span className="font-extrabold">Permanent Cloud Profile Backup Active:</span>{' '}
+                  <span className="font-extrabold">Permanent Cloud Backup Active:</span>{' '}
                   <span>
-                    {cloudStaffRoster.length} Staff &amp; {cloudRiderDirectory.length} Riders saved in
-                    Google Cloud (survives server reboots &amp; app republishes). Sandbox &amp;
-                    auto-clean are permanently OFF.
+                    {cloudStaffRoster.length} Staff, {cloudRiderDirectory.length} Riders &amp;{' '}
+                    {cloudScheduledRides.length} Scheduled Rides saved in Google Cloud (never purged
+                    on server reboots, resets, or app updates).
                   </span>
                 </>
               ) : (
                 <>
-                  <span className="font-extrabold">Protect All Profiles Across Reboots &amp; Republishes:</span>{' '}
+                  <span className="font-extrabold">Protect Profiles &amp; Scheduled Rides Across Reboots &amp; Updates:</span>{' '}
                   <span>
                     Connect Google Cloud Backup once with{' '}
                     <strong className="font-mono">jshardy72@outlook.com</strong> so every saved
-                    Admin, Driver, and Rider auto-saves &amp; auto-restores automatically.
+                    Admin, Driver, Rider, and Scheduled Ride auto-saves &amp; auto-restores automatically.
                     {firebaseUser?.email ? ` (Currently signed in as ${firebaseUser.email})` : ''}
                   </span>
                 </>
@@ -1603,26 +2092,32 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           } gap-3`}
         >
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-semibold text-slate-500">Daily Gross Volume</div>
+            <div className="text-xs font-semibold text-slate-500">
+              Daily Gross Volume (Nearest $1)
+            </div>
             <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
               ${metrics.grossFares.toFixed(2)}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500">
-              Refunds issued: ${metrics.totalRefunds.toFixed(2)}
+              Driver 70% + Tips: ${metrics.driverEarningsTotal.toFixed(2)} · Fares: $
+              {metrics.faresExclTips.toFixed(2)} · Tips: ${metrics.tipsTotal.toFixed(2)} · Refunds:
+              ${metrics.totalRefunds.toFixed(2)}
             </div>
           </div>
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <div className="text-xs font-semibold text-slate-500">
-              Company Revenue (30% + $3.50 + 4.5% Card)
+              Company Revenue (30% of Fare Minus Tips · Nearest $1)
             </div>
             <div className="mt-1 font-mono text-2xl font-extrabold text-blue-700 tabular-nums">
               ${metrics.companyTotal.toFixed(2)}
             </div>
-            <div className="mt-0.5 text-[11px] text-slate-500">100% booking &amp; card fees to company</div>
+            <div className="mt-0.5 text-[11px] text-slate-500">
+              30% of fares excluding tips · 100% of tips to drivers · 0% card fee
+            </div>
           </div>
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <div className="text-xs font-semibold text-slate-500">
-              Daily Total Board (Cards + Tips - Cash)
+              Daily Total Board (70% Cards + 100% Tips − 30% Cash Owed)
             </div>
             <div
               className={`mt-1 font-mono text-lg font-extrabold tabular-nums ${
@@ -1634,11 +2129,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               }`}
             >
               {metrics.totalDriverNet >= 0
-                ? `+$${metrics.totalDriverNet.toFixed(2)} Owed Drivers`
-                : `-$${Math.abs(metrics.totalDriverNet).toFixed(2)} Cash Owed`}
+                ? `+$${metrics.totalDriverNet.toFixed(2)} Payout to Drivers`
+                : `+$${Math.abs(metrics.totalDriverNet).toFixed(2)} Owed to Company`}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-600 font-mono tabular-nums">
-              Cards +${metrics.totalDriverCredit.toFixed(2)} + Tips +${metrics.totalDriverTips.toFixed(2)} - Cash -${metrics.totalDriverCash.toFixed(2)}
+              Cards (70%) +${metrics.totalDriverCredit.toFixed(2)} + Tips +$
+              {metrics.totalDriverTips.toFixed(2)} − Cash Owed ${metrics.totalDriverCash.toFixed(2)}
             </div>
           </div>
           {canAccessCompliance && (
@@ -1676,8 +2172,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       ) : (
         <div className="rounded-2xl border border-amber-300 bg-amber-50 px-5 py-3.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
           <div className="font-bold">
-            Admin Only Access ({activeAdmin.name}): Authorized strictly for{' '}
+            Admin Only Access ({activeAdmin.name}): Authorized for{' '}
             <span className="underline">Live Fleet (Drivers Available &amp; Queue Moving)</span>,{' '}
+            <span className="underline">Scheduled Rides</span>,{' '}
+            <span className="underline">Supervisor Chat</span>,{' '}
             <span className="underline">Riders</span>, and{' '}
             <span className="underline">
               Transactions (Refunds up to ${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)} max)
@@ -1704,105 +2202,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           {notice}
         </div>
       )}
-
-      {/* Segmented Navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-200/70 p-1">
-        {(
-          isLimitedAdmin
-            ? [
-                {
-                  id: 'fleet' as const,
-                  label: 'Live Fleet',
-                },
-                {
-                  id: 'riders' as const,
-                  label: `Riders (${riders.length})`,
-                },
-                {
-                  id: 'transactions' as const,
-                  label: `Transactions (Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(0)})`,
-                },
-              ]
-            : ([
-                ...(canAccessOnboarding
-                  ? [
-                      {
-                        id: 'onboarding' as const,
-                        label:
-                          metrics.docAlertsDriversCount > 0
-                            ? `Onboarding Portal (${metrics.expiredDocsDriversCount} Locked · ${metrics.docAlertsDriversCount} Doc Alerts)`
-                            : 'Onboarding Portal',
-                      },
-                    ]
-                  : []),
-                { id: 'driver_checkout', label: 'Driver Checkout' },
-                ...(isMainAdmin
-                  ? [
-                      {
-                        id: 'admins' as const,
-                        label: `Admins (${
-                          state.users.filter((u) => u.role === 'admin' || u.role === 'co_admin')
-                            .length
-                        })`,
-                      },
-                    ]
-                  : []),
-                ...(canAccessCompliance
-                  ? [
-                      {
-                        id: 'drivers' as const,
-                        label: `Drivers (${state.drivers.length})`,
-                      },
-                    ]
-                  : []),
-                {
-                  id: 'riders',
-                  label: `Riders (${riders.length})`,
-                },
-                { id: 'reconciliation', label: 'Daily Total' },
-                { id: 'transactions', label: 'Transactions' },
-                { id: 'analytics', label: 'Analytics' },
-                ...(canAccessActivityLog
-                  ? [
-                      {
-                        id: 'activity' as const,
-                        label: `Activity Log (${activityLogs.length})`,
-                      },
-                    ]
-                  : []),
-                { id: 'fleet', label: 'Live Fleet' },
-                ...(canAccessSupervisorChat
-                  ? [
-                      {
-                        id: 'chat' as const,
-                        label: `Supervisor Chat (${allActiveChatCount} Active · ${waitingChatCount} Queue)`,
-                      },
-                    ]
-                  : []),
-                ...(canAccessLaunch
-                  ? [
-                      {
-                        id: 'launch' as const,
-                        label: 'Launch Readiness (Live)',
-                      },
-                    ]
-                  : []),
-              ] as Array<{ id: AdminTab; label: string }>)
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`rounded-lg px-4 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
-              tab === t.id
-                ? 'bg-white text-blue-700 shadow-xs'
-                : 'text-slate-700 hover:text-slate-950'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
 
       {/* ================================================================= */}
       {/* TAB: ADMINS DIRECTORY                                             */}
@@ -1907,7 +2306,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-extrabold text-slate-900">
-                Real-Time Driver &amp; Rider Locations (Mansfield 30-Mile Operations Map)
+                Real-Time Driver &amp; Rider Locations (Mansfield 20-Mile Operations Map)
               </h2>
               <span className="text-xs text-slate-500">
                 {activeRides.length} active ride(s) · {state.drivers.filter((d) => d.status === 'available').length}{' '}
@@ -2525,74 +2924,76 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       {/* ================================================================= */}
       {tab === 'reconciliation' && (
         <div className="space-y-6">
-          {/* Square Up Credit Card Processor & Manual Driver Payouts Banner */}
-          <div
-            className={`rounded-2xl border p-4 flex flex-wrap items-start justify-between gap-4 ${
-              squareStatus?.configured
-                ? 'border-emerald-200 bg-emerald-50/60'
-                : 'border-amber-200 bg-amber-50/60'
-            }`}
-          >
+          {/* SquareUp Direct In-App Card Processing & Manual Driver Payouts Banner */}
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1.5 max-w-2xl">
               <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-slate-900">
                 <CreditCard className="h-4 w-4 text-emerald-700" />
-                <span>Square Up Credit Card Processor</span>
-                {squareStatus?.configured ? (
-                  <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-extrabold text-emerald-900">
-                    Connected ·{' '}
-                    {squareStatus.environment === 'production' ? 'Production Live' : 'Test Keys'}
-                  </span>
-                ) : (
-                  <span className="rounded bg-amber-200 px-2 py-0.5 text-[11px] font-extrabold text-amber-950">
-                    Awaiting Keys in Settings → Secrets
-                  </span>
-                )}
+                <span>SquareUp Direct In-App Card Processing</span>
+                <span
+                  className={`rounded px-2 py-0.5 text-[11px] font-bold uppercase ${
+                    squareStatus?.connected && squareStatus?.cardProcessingEnabled
+                      ? 'bg-emerald-700 text-white'
+                      : squareStatus?.configured
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-slate-700 text-white'
+                  }`}
+                >
+                  {squareStatusLoading && !squareStatus
+                    ? 'Checking...'
+                    : squareStatus?.connected && squareStatus?.cardProcessingEnabled
+                      ? `Connected · ${squareStatus.environment}`
+                      : squareStatus?.configured
+                        ? 'Check Square Secrets'
+                        : 'Awaiting 4 Square Secrets'}
+                </span>
                 <span className="rounded bg-slate-900 px-2 py-0.5 text-[11px] font-bold text-white">
                   Driver Payouts: Manual by Admin
                 </span>
               </div>
-              {squareStatus?.configured && squareStatus.location ? (
-                <div className="text-xs text-slate-700 space-y-1">
-                  <div>
-                    Active Square Location:{' '}
-                    <strong>
-                      {squareStatus.location.locationName ||
-                        squareStatus.location.businessName ||
-                        'Primary Location'}
-                    </strong>{' '}
-                    (<code className="font-mono text-[11px]">{squareStatus.location.locationId}</code>
-                    ) · Card Checkout &amp; Instant Square Refunds: <strong>Enabled</strong>
-                  </div>
-                  <div className="text-[11px] text-slate-600">
-                    All rider card payments deposit directly into your Square merchant account.
-                    Distribute driver pay manually from your own payout app and log payouts below.
-                  </div>
-                </div>
-              ) : (
-                <p className="text-xs text-slate-700 leading-relaxed">
-                  Add <code className="font-mono font-bold">SQUARE_ACCESS_TOKEN</code> and{' '}
-                  <code className="font-mono font-bold">SQUARE_APPLICATION_ID</code> (plus{' '}
-                  <code className="font-mono font-bold">SQUARE_ENVIRONMENT=production</code> and
-                  optional <code className="font-mono font-bold">SQUARE_LOCATION_ID</code>) in AI
-                  Studio Settings → Secrets to accept live credit card rides and issue Square
-                  refunds.
-                  {squareStatus?.error ? ` (${squareStatus.error})` : ''}
-                </p>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                {squareStatus?.connected && squareStatus?.cardProcessingEnabled ? (
+                  <>
+                    Connected to SquareUp location{' '}
+                    <strong>{squareStatus.locationName || squareStatus.locationId}</strong> (
+                    {squareStatus.environment}). Customer debit/credit cards process immediately
+                    inside 24/7 Rides when they click Pay — never redirecting to squareup.com.
+                  </>
+                ) : (
+                  <>
+                    Enter <code className="font-mono font-bold">SQUARE_ACCESS_TOKEN</code>,{' '}
+                    <code className="font-mono font-bold">SQUARE_APPLICATION_ID</code>,{' '}
+                    <code className="font-mono font-bold">SQUARE_LOCATION_ID</code>, and{' '}
+                    <code className="font-mono font-bold">SQUARE_ENVIRONMENT</code> in{' '}
+                    <strong>Settings → Secrets</strong> to activate live in-app SquareUp card
+                    processing.
+                  </>
+                )}
+              </p>
+              {squareStatus?.error && (
+                <div className="text-[11px] font-bold text-amber-900">{squareStatus.error}</div>
               )}
             </div>
-            <div className="flex flex-col items-end gap-2 text-right text-[11px] font-semibold text-slate-700">
-              <button
-                type="button"
-                disabled={squareStatusLoading}
-                onClick={() => {
-                  void fetchSquareAdminStatus();
-                  void onRefresh();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${squareStatusLoading ? 'animate-spin' : ''}`} />
-                Refresh Square Status
-              </button>
+            <div className="flex flex-col items-end gap-1.5 text-right text-[11px] font-semibold text-slate-700">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={squareStatusLoading}
+                  onClick={() => void fetchSquareAdminStatus()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-white px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${squareStatusLoading ? 'animate-spin' : ''}`} />
+                  {squareStatusLoading ? 'Checking Square...' : 'Verify Square Connection'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onRefresh()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Refresh Daily Totals
+                </button>
+              </div>
               <div className="text-emerald-800 font-extrabold">
                 Driver Tips (15% · 20% · 25% · Custom): 100% Paid to Drivers
               </div>
@@ -2607,7 +3008,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   Daily Total ({state.businessDate})
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Formula: <strong className="font-mono text-slate-900">Credit Cards + Tips − Cash = Net</strong>.
+                  Formula: <strong className="font-mono text-slate-900">Credit Cards + Card Tips − Cash Owed (30% of Cash Fares Minus Tips) = Net</strong>.
                   If <strong className="text-red-700">negative (−)</strong>, cash is owed to Admins.
                   If <strong className="text-blue-700">positive (+)</strong>, amount is owed to the Driver for Admin payout.
                 </p>
@@ -2626,9 +3027,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   <tr>
                     <th className="px-4 py-3 font-semibold">Driver</th>
                     <th className="px-4 py-3 font-semibold text-right">Credit Cards (+)</th>
-                    <th className="px-4 py-3 font-semibold text-right">Tips (+)</th>
-                    <th className="px-4 py-3 font-semibold text-right">Cash (−)</th>
-                    <th className="px-4 py-3 font-semibold text-right">Net (Cards + Tips − Cash)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Card Tips (+)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Cash Owed — 30% (−)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Net (Cards + Tips − Cash Owed)</th>
                     <th className="px-4 py-3 font-semibold">Driver Status</th>
                     <th className="px-4 py-3 font-semibold text-right">Checkout Status</th>
                   </tr>
@@ -2640,6 +3041,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       d.dailyTips,
                       d.dailyCashCollected
                     );
+                    const pendingSettlement = state.settlements.find(
+                      (s) => s.driverId === d.userId && s.status === 'pending'
+                    );
+                    const effectiveNet =
+                      net !== 0 ? net : pendingSettlement ? pendingSettlement.netAmount : 0;
                     const isLocked = d.status === 'locked_cash_owed';
                     return (
                       <tr key={d.userId} className={isLocked ? 'bg-red-50/50' : 'hover:bg-slate-50'}>
@@ -2660,17 +3066,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         </td>
                         <td
                           className={`px-4 py-3 text-right font-mono font-extrabold tabular-nums ${
-                            net > 0
+                            effectiveNet > 0
                               ? 'text-blue-700'
-                              : net < 0
+                              : effectiveNet < 0
                                 ? 'text-red-700'
                                 : 'text-slate-500'
                           }`}
                         >
-                          {net > 0
-                            ? `+$${net.toFixed(2)} (Owed to Driver)`
-                            : net < 0
-                              ? `-$${Math.abs(net).toFixed(2)} (Cash Owed to Admins)`
+                          {effectiveNet > 0
+                            ? `+$${effectiveNet.toFixed(2)} (${
+                                net === 0 && pendingSettlement
+                                  ? 'End-of-Day Payout Pending'
+                                  : 'Owed to Driver'
+                              })`
+                            : effectiveNet < 0
+                              ? `-$${Math.abs(effectiveNet).toFixed(2)} (Cash Owed to Admins)`
                               : '$0.00 Settled'}
                         </td>
                         <td className="px-4 py-3 font-bold">
@@ -2683,11 +3093,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right">
-                          {net < 0 || isLocked ? (
+                          {effectiveNet < 0 || isLocked ? (
                             <span className="inline-flex items-center rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-800">
                               Cash Owed · Checkout in Driver Checkout
                             </span>
-                          ) : net > 0 ? (
+                          ) : effectiveNet > 0 ? (
                             <span className="inline-flex items-center rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-800">
                               Payout Pending · Checkout in Driver Checkout
                             </span>
@@ -2737,25 +3147,43 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             </div>
           </div>
 
-          {/* Ride Ledger — Admin Fare Adjustments (Refunds are exclusively in Transactions) */}
+          {/* Daily Rides Ledger — Current Business Day ONLY (00:00–23:59 Eastern Time) */}
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
             <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-extrabold text-slate-900">
-                  Ride Ledger — Admin Fare Adjustments
+                  Daily Rides — Current Business Day ({state.businessDate} · 00:00–23:59)
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  All rider refunds are issued exclusively inside the{' '}
-                  <strong>Transactions</strong> tab.
+                  Displays ONLY rides for today&apos;s business day plus safeguarded scheduled rides ({todayDailyRides.length} ride
+                  {todayDailyRides.length === 1 ? '' : 's'}). Scheduled rides stay safeguarded until completed and roll into <strong>90-Day</strong> &amp;{' '}
+                  <strong>12-Month Transaction History</strong> at 00:00 after the scheduled ride&apos;s business day (never purged).
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setTab('transactions')}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer"
-              >
-                Open Transactions for Refunds →
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransactionRange('90d');
+                    setTab('transactions');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                >
+                  90-Day History →
+                </button>
+                {isMainAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTransactionRange('12m');
+                      setTab('transactions');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100 cursor-pointer"
+                  >
+                    12-Month History →
+                  </button>
+                )}
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -2768,7 +3196,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {state.rides.slice(0, 15).map((r) => {
+                  {todayDailyRides.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-8 text-center text-xs text-slate-500">
+                        <div className="font-bold text-slate-700">
+                          No rides recorded yet for current business day {state.businessDate} (00:00–23:59).
+                        </div>
+                        <div className="mt-1">
+                          Prior business days roll off at 00:00 Eastern Time and remain preserved in 90-Day &amp; 12-Month Transaction History.
+                        </div>
+                      </td>
+                    </tr>
+                  ) : todayDailyRides.map((r) => {
                     const aDraft = adjustDrafts[r.id] || {
                       total: r.totalFare.toFixed(2),
                       note: 'Driver chat adjustment',
@@ -2781,32 +3220,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               Receipt #{r.receiptNumber}
                             </div>
                           )}
+                          {r.isScheduled && (
+                            <div className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-950 my-0.5">
+                              SCHEDULED · {r.businessDate}
+                            </div>
+                          )}
                           <div className="font-mono text-[11px] font-semibold text-slate-700">
                             {r.id}
                           </div>
                           <div className="font-mono text-[11px] text-slate-500">
                             {r.paymentMethod === 'cash'
                               ? 'CASH'
-                              : r.squarePaymentId
-                                ? `SQUARE${r.cardLast4 ? ` · •••• ${r.cardLast4}` : ''}`
-                                : 'CARD'}{' '}
+                              : `CARD${r.cardLast4 ? ` · •••• ${r.cardLast4}` : ''}`}{' '}
                             · {r.status.replace(/_/g, ' ')}
                           </div>
-                          {r.squarePaymentId && (
-                            <div className="font-mono text-[10px] text-emerald-800">
-                              {r.squarePaymentId}
-                            </div>
-                          )}
-                          {isSafeSquareHostUrl(r.squareReceiptUrl) && (
-                            <a
-                              href={r.squareReceiptUrl!}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700 hover:underline"
-                            >
-                              Square Receipt <ExternalLink className="h-2.5 w-2.5" />
-                            </a>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setReceiptModalRide(r)}
+                            className="mt-1 inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-bold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                          >
+                            <Receipt className="h-3 w-3" />
+                            View Receipt
+                          </button>
                         </td>
                         <td className="px-4 py-3">
                           <div className="font-bold text-slate-900">
@@ -2823,10 +3258,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           <div className="text-[11px] text-slate-500">
                             Drv ${r.driverShare.toFixed(2)} · Co ${r.companyShare.toFixed(2)}
                           </div>
-                          {(r.isVipRide || r.discountType) && (
-                            <div className="text-[10px] font-bold text-amber-700">
-                              VIP · 100% Drv (Gas Offset) · Charity Fees Assumed
+                          {r.isMjsddsRide || r.discountType === 'mjsdds' ? (
+                            <div className="text-[10px] font-extrabold text-blue-700">
+                              MJSDDS · 100% Paid to Jack ($0 Co)
                             </div>
+                          ) : (
+                            (r.isVipRide || r.discountType) && (
+                              <div className="text-[10px] font-bold text-amber-700">
+                                VIP · 100% Drv (Gas Offset) · Charity Fees Assumed
+                              </div>
+                            )
                           )}
                           {r.tipAmount > 0 && (
                             <div className="text-[11px] font-bold text-emerald-700">
@@ -2879,6 +3320,325 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   })}
                 </tbody>
               </table>
+            </div>
+          </div>
+
+          {/* Cleanup Fee & Vehicle Damage Quote Billing (100% Driver / $0 Company) */}
+          <div className="rounded-2xl border border-amber-300 bg-white overflow-hidden">
+            <div className="border-b border-amber-200 bg-amber-50/70 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-700" />
+                  Cleanup Fee &amp; Vehicle Damage Quotes (100% Paid to Driver · $0 Company)
+                </h2>
+                <p className="text-xs text-slate-700 mt-0.5">
+                  Variable quote-based billing: When a rider makes a mess (bodily fluids/odors) or
+                  damages a vehicle, enter the certified cleaner or repair shop quote below to
+                  charge the rider. <strong>Driver receives 100%</strong>; company receives $0.00.
+                </p>
+              </div>
+              {pendingIncidentCharges.length > 0 && (
+                <span className="rounded-full bg-red-600 px-3 py-1 text-xs font-extrabold text-white">
+                  {pendingIncidentCharges.length} Pending Driver Alert
+                  {pendingIncidentCharges.length === 1 ? '' : 's'}
+                </span>
+              )}
+            </div>
+
+            <div className="p-5 space-y-5">
+              {/* Pending Driver-Reported Incidents */}
+              {pendingIncidentCharges.length > 0 ? (
+                <div className="space-y-3">
+                  <div className="text-xs font-extrabold uppercase tracking-wide text-amber-900">
+                    Awaiting Certified Cleaner / Repair Shop Quote
+                  </div>
+                  {pendingIncidentCharges.map((inc) => {
+                    const draft = incidentQuoteDrafts[inc.id] || {
+                      amount: '',
+                      vendorName: '',
+                      quoteNotes: '',
+                    };
+                    return (
+                      <div
+                        key={inc.id}
+                        className="rounded-xl border border-amber-300 bg-amber-50/50 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="font-extrabold text-slate-900">
+                            <span
+                              className={`mr-2 inline-block rounded px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                                inc.type === 'cleanup'
+                                  ? 'bg-amber-200 text-amber-950'
+                                  : 'bg-red-200 text-red-950'
+                              }`}
+                            >
+                              {inc.type === 'cleanup' ? 'Cleanup Fee' : 'Vehicle Damage'}
+                            </span>
+                            Rider: {inc.riderName} · Driver: {inc.driverName} · Ride {inc.rideId}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Reported {new Date(inc.createdAt).toLocaleString()}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs text-slate-700">
+                          <strong>Driver Report:</strong> {inc.driverNotes}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+                          <input
+                            type="text"
+                            value={draft.vendorName}
+                            onChange={(e) =>
+                              setIncidentQuoteDrafts({
+                                ...incidentQuoteDrafts,
+                                [inc.id]: { ...draft, vendorName: e.target.value },
+                              })
+                            }
+                            placeholder={
+                              inc.type === 'cleanup'
+                                ? 'Certified cleaner name *'
+                                : 'Repair shop name *'
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                          />
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            value={draft.amount}
+                            onChange={(e) =>
+                              setIncidentQuoteDrafts({
+                                ...incidentQuoteDrafts,
+                                [inc.id]: { ...draft, amount: e.target.value },
+                              })
+                            }
+                            placeholder="Quote amount ($) *"
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+                          />
+                          <input
+                            type="text"
+                            value={draft.quoteNotes}
+                            onChange={(e) =>
+                              setIncidentQuoteDrafts({
+                                ...incidentQuoteDrafts,
+                                [inc.id]: { ...draft, quoteNotes: e.target.value },
+                              })
+                            }
+                            placeholder="Quote # / invoice notes"
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              incidentBusyId === inc.id ||
+                              !draft.amount ||
+                              Number(draft.amount) <= 0
+                            }
+                            onClick={async () => {
+                              setIncidentBusyId(inc.id);
+                              try {
+                                const amt = Number(draft.amount);
+                                await callAdminApi(
+                                  `/api/admin/incidents/${inc.id}/charge`,
+                                  {
+                                    amount: amt,
+                                    vendorName:
+                                      draft.vendorName.trim() ||
+                                      (inc.type === 'cleanup'
+                                        ? 'Certified Cleaner Quote'
+                                        : 'Repair Shop Quote'),
+                                    quoteNotes: draft.quoteNotes.trim(),
+                                  },
+                                  `Billed $${amt.toFixed(2)} ${
+                                    inc.type === 'cleanup'
+                                      ? 'Cleanup Fee'
+                                      : 'Vehicle Damage'
+                                  } to ${inc.riderName} (100% credited to ${inc.driverName}).`
+                                );
+                              } finally {
+                                setIncidentBusyId(null);
+                              }
+                            }}
+                            className="rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-40 cursor-pointer"
+                          >
+                            {incidentBusyId === inc.id
+                              ? 'Charging...'
+                              : 'Charge Rider (100% to Driver)'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+                  No pending driver-reported mess or vehicle damage alerts right now.
+                </div>
+              )}
+
+              {/* Direct Admin Cleanup / Damage Quote Entry for Any Ride */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="text-xs font-extrabold text-slate-900">
+                  Log &amp; Charge Certified Cleaner / Repair Shop Quote on Any Ride (100% to Driver)
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
+                  <select
+                    value={directIncidentRideId}
+                    onChange={(e) => setDirectIncidentRideId(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs md:col-span-2"
+                  >
+                    <option value="">Select ride (Rider · Driver · ID)...</option>
+                    {state.rides.slice(0, 60).map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.riderName} ({r.driverName || 'No Driver'}) · {r.businessDate} · {r.id}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={directIncidentType}
+                    onChange={(e) =>
+                      setDirectIncidentType(e.target.value as 'cleanup' | 'vehicle_damage')
+                    }
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="cleanup">Cleanup Fee (Mess / Fluids / Odors)</option>
+                    <option value="vehicle_damage">Vehicle Damage (Repair Shop Quote)</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={directIncidentVendor}
+                    onChange={(e) => setDirectIncidentVendor(e.target.value)}
+                    placeholder={
+                      directIncidentType === 'cleanup'
+                        ? 'Certified cleaner name'
+                        : 'Repair shop name'
+                    }
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={directIncidentAmount}
+                    onChange={(e) => setDirectIncidentAmount(e.target.value)}
+                    placeholder="Quote ($) *"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="text"
+                    value={directIncidentNotes}
+                    onChange={(e) => setDirectIncidentNotes(e.target.value)}
+                    placeholder="Quote reference / damage or cleanup description..."
+                    className="flex-1 min-w-[220px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={
+                      incidentBusyId === 'direct' ||
+                      !directIncidentRideId ||
+                      !directIncidentAmount ||
+                      Number(directIncidentAmount) <= 0
+                    }
+                    onClick={async () => {
+                      setIncidentBusyId('direct');
+                      try {
+                        const amt = Number(directIncidentAmount);
+                        await callAdminApi(
+                          `/api/admin/rides/${directIncidentRideId}/incident-charge`,
+                          {
+                            type: directIncidentType,
+                            amount: amt,
+                            vendorName:
+                              directIncidentVendor.trim() ||
+                              (directIncidentType === 'cleanup'
+                                ? 'Certified Cleaner Quote'
+                                : 'Repair Shop Quote'),
+                            quoteNotes: directIncidentNotes.trim(),
+                            driverNotes: directIncidentNotes.trim(),
+                          },
+                          `Billed $${amt.toFixed(2)} ${
+                            directIncidentType === 'cleanup' ? 'Cleanup Fee' : 'Vehicle Damage'
+                          } (100% credited to driver).`
+                        );
+                        setDirectIncidentAmount('');
+                        setDirectIncidentVendor('');
+                        setDirectIncidentNotes('');
+                      } finally {
+                        setIncidentBusyId(null);
+                      }
+                    }}
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-extrabold text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    {incidentBusyId === 'direct'
+                      ? 'Billing...'
+                      : 'Charge Rider (100% to Driver)'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Incident Billing History */}
+              {allIncidentCharges.filter((i) => i.status !== 'reported').length > 0 && (
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="px-3.5 py-2.5 font-semibold">Type / Vendor Quote</th>
+                        <th className="px-3.5 py-2.5 font-semibold">Rider / Driver</th>
+                        <th className="px-3.5 py-2.5 font-semibold">Status</th>
+                        <th className="px-3.5 py-2.5 font-semibold text-right">
+                          Amount (100% Drv / $0 Co)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {allIncidentCharges
+                        .filter((i) => i.status !== 'reported')
+                        .slice(0, 20)
+                        .map((inc) => (
+                          <tr key={inc.id}>
+                            <td className="px-3.5 py-2.5">
+                              <div className="font-bold text-slate-900">
+                                {inc.type === 'cleanup' ? 'Cleanup Fee' : 'Vehicle Damage'} ·{' '}
+                                {inc.vendorName || 'Quoted'}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                {inc.quoteNotes || inc.driverNotes}
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5 text-slate-700">
+                              <div className="font-semibold">{inc.riderName}</div>
+                              <div className="text-[11px] text-slate-500">
+                                Driver: {inc.driverName} · Ride {inc.rideId}
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5">
+                              <span
+                                className={`inline-block rounded px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                                  inc.status === 'charged'
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : 'bg-red-100 text-red-900'
+                                }`}
+                              >
+                                {inc.status === 'charged'
+                                  ? 'Charged to Card'
+                                  : 'Unpaid — Rider Blocked'}
+                              </span>
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-mono tabular-nums">
+                              <div className="font-extrabold text-emerald-700">
+                                ${inc.amount.toFixed(2)}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                Drv ${inc.driverShare.toFixed(2)} · Co $0.00
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -3144,7 +3904,213 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 5: SUPERVISOR CHAT (Jack Hardy & Mandi Bonnette ONLY)         */}
+      {/* TAB: ALL SCHEDULED RIDES (Visible to ALL Admins)                  */}
+      {/* ================================================================= */}
+      {tab === 'scheduled' && (() => {
+        const allScheduled = state.rides
+          .filter((r) => r.isScheduled)
+          .sort((a, b) => {
+            const aDone = ['completed', 'cancelled_driver', 'cancelled_rider'].includes(a.status);
+            const bDone = ['completed', 'cancelled_driver', 'cancelled_rider'].includes(b.status);
+            if (aDone !== bDone) return aDone ? 1 : -1;
+            return Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt);
+          });
+        const upcomingScheduled = allScheduled.filter(
+          (r) => !['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)
+        );
+        const nowMs = Date.now();
+
+        return (
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                  <Calendar className="h-5 w-5 text-amber-700" />
+                  All Scheduled Rides ({upcomingScheduled.length} Upcoming · {allScheduled.length} Total)
+                </h2>
+                <p className="text-xs text-slate-700 mt-0.5">
+                  Scheduled rides have first priority, dispatch immediately to available drivers, and are safeguarded until completed (rolling into 90-Day &amp; 12-Month Transaction History only at 00:00 after the scheduled ride&apos;s business day). A 2-hour Driver App reminder tells the assigned driver to log on within 45 minutes of pickup for distance-based active dispatch.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400 bg-white px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh Schedule
+              </button>
+            </div>
+
+            {allScheduled.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+                No scheduled rides have been booked yet.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {allScheduled.map((sr) => {
+                  const assignedDrv = sr.driverId
+                    ? state.drivers.find((d) => d.userId === sr.driverId) || null
+                    : null;
+                  const schedMs = sr.scheduledFor ? Date.parse(sr.scheduledFor) : NaN;
+                  const minsUntil = Number.isFinite(schedMs)
+                    ? Math.round((schedMs - nowMs) / 60_000)
+                    : null;
+                  const leadMins = sr.scheduledDispatchLeadMinutes || SCHEDULED_DISPATCH_LEAD_MINUTES;
+                  const openAt = getScheduledDispatchOpenAt(sr.scheduledFor, leadMins);
+                  const isDone = ['completed', 'cancelled_driver', 'cancelled_rider'].includes(sr.status);
+                  const driverOfflineNearPickup =
+                    !isDone &&
+                    sr.status === 'requested' &&
+                    sr.scheduledAccepted &&
+                    assignedDrv &&
+                    (assignedDrv.status === 'offline' || assignedDrv.status === 'on_break') &&
+                    minsUntil !== null &&
+                    minsUntil <= 45;
+
+                  return (
+                    <div
+                      key={sr.id}
+                      className={`rounded-2xl border bg-white p-4 space-y-3 ${
+                        driverOfflineNearPickup
+                          ? 'border-red-400 ring-2 ring-red-100'
+                          : isDone
+                            ? 'border-slate-200 opacity-75'
+                            : sr.scheduledAccepted
+                              ? 'border-blue-200'
+                              : 'border-amber-300'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`rounded-md px-2.5 py-0.5 text-[11px] font-extrabold uppercase ${
+                                isDone
+                                  ? 'bg-slate-100 text-slate-700'
+                                  : sr.status !== 'requested'
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : sr.scheduledAccepted
+                                      ? 'bg-blue-100 text-blue-900'
+                                      : 'bg-amber-100 text-amber-950'
+                              }`}
+                            >
+                              {isDone
+                                ? sr.status.replace('_', ' ')
+                                : sr.status !== 'requested'
+                                  ? `ACTIVE: ${sr.status.replace('_', ' ')}`
+                                  : sr.scheduledAccepted
+                                    ? 'CONFIRMED ON DRIVER SCHEDULE'
+                                    : 'AWAITING DRIVER ACCEPTANCE (1ST PRIORITY)'}
+                            </span>
+                            <span className="text-sm font-extrabold text-slate-900">
+                              {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'TBD'}
+                            </span>
+                            {!isDone && minsUntil !== null && (
+                              <span className="font-mono text-xs font-bold text-blue-700">
+                                ({minsUntil > 0 ? `in ${minsUntil} min` : `${Math.abs(minsUntil)} min past`})
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-700">
+                            <span className="font-bold text-slate-900">Rider:</span> {sr.riderName}
+                            {sr.riderPhone ? ` (${sr.riderPhone})` : ''} ·{' '}
+                            <span className="font-bold text-slate-900">Fare:</span>{' '}
+                            <span className="font-mono font-bold text-emerald-700">
+                              ${sr.totalFare.toFixed(2)}
+                            </span>{' '}
+                            ({sr.paymentMethod.toUpperCase()})
+                          </div>
+                          <div className="text-xs text-slate-700">
+                            <span className="font-semibold">Route:</span> {sr.pickupAddress} → {sr.dropoffAddress}
+                          </div>
+                          <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span>
+                              <span className="font-semibold text-slate-800">Driver:</span>{' '}
+                              {sr.driverName ? (
+                                <>
+                                  <strong>{sr.driverName}</strong>
+                                  {assignedDrv ? ` (${assignedDrv.status.replace('_', ' ')})` : ''}
+                                </>
+                              ) : (
+                                <span className="text-amber-800 font-bold">Unassigned — Broadcasting First Priority</span>
+                              )}
+                            </span>
+                            {openAt && !isDone && (
+                              <span>
+                                · 15-Min Auto-Redispatch: <strong>#1 Priority</strong>
+                                {sr.scheduledRedispatch15mAt ? ' (Redispatched)' : ''}
+                                {sr.scheduledRedispatch15mDriverAckAt ? ' · Driver Queued ✓' : ''}
+                                {sr.scheduledRedispatch15mRiderAckAt ? ' · Rider On Way ✓' : ''}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {!isDone && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {sr.driverId && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  callAdminApi(
+                                    `/api/admin/rides/${sr.id}/send-scheduled-reminder`,
+                                    {},
+                                    `2-hour pickup reminder sent to ${sr.driverName || 'assigned driver'}!`
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer"
+                              >
+                                <BellRing className="h-3.5 w-3.5" />
+                                {sr.scheduledReminder2hSentAt ? 'Resend Reminder' : 'Send Reminder Now'}
+                              </button>
+                            )}
+                            {sr.status === 'requested' && sr.driverId && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  callAdminApi(
+                                    `/api/admin/rides/${sr.id}/reopen-scheduled`,
+                                    {},
+                                    'Scheduled ride re-opened to first-priority queue.'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100 cursor-pointer"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                Re-Open to Queue
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {driverOfflineNearPickup && (
+                        <div className="rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-900 flex items-center gap-2">
+                          <AlertTriangle className="h-4 w-4 shrink-0" />
+                          Alert: Assigned driver {assignedDrv?.name} is currently {assignedDrv?.status.replace('_', ' ')} within 45 minutes of pickup! Send a reminder or re-open to queue.
+                        </div>
+                      )}
+
+                      {sr.scheduledReminder2hSentAt && (
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-950">
+                          <span className="font-extrabold">
+                            2-Hour Reminder Sent ({new Date(sr.scheduledReminder2hSentAt).toLocaleString()} · Driver App Alert):
+                          </span>{' '}
+                          {sr.scheduledReminder2hMessage}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* ================================================================= */}
+      {/* TAB 5: SUPERVISOR CHAT (ALL ADMINS)                               */}
       {/* ================================================================= */}
       {tab === 'chat' && canAccessSupervisorChat && (
         <AdminChatPanel
@@ -3160,7 +4126,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           onAcceptSession={handleAcceptChatSession}
           onRequeueSession={handleRequeueChatSession}
           onCloseSession={handleCloseChatSession}
-          onGuestDecision={handleGuestDecision}
+          onGuestDecision={canAccessFullOps ? handleGuestDecision : undefined}
           onSendMessage={async (payload) => {
             const res = await fetch('/api/chat', {
               method: 'POST',
@@ -3175,7 +4141,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             await onRefresh();
           }}
           onGenerateTempPasswordForThread={
-            canAccessSupervisorChat
+            isMainAdmin
               ? async (targetUserId, customerRole, customerName) => {
                   await handleGenerateAndSendTempPassword(targetUserId, customerName, customerRole);
                 }
@@ -3197,25 +4163,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       )}
 
       {/* ================================================================= */}
-      {/* TAB: TRANSACTIONS (90-Day History + Main Admin 12-Month Archive)  */}
+      {/* TAB: TRANSACTIONS (Daily Business Day, 90-Day & 12-Month Archive) */}
       {/* ================================================================= */}
       {tab === 'transactions' && (
         <AdminTransactionsPanel
           authToken={authToken}
           isMainAdmin={isMainAdmin}
+          businessDate={state.businessDate}
           maxRefundAmount={isLimitedAdmin ? LIMITED_ADMIN_MAX_REFUND_DOLLARS : null}
-          range={isMainAdmin ? transactionRange : '90d'}
+          range={!isMainAdmin && transactionRange === '12m' ? '90d' : transactionRange}
           onChangeRange={(nextRange) =>
-            setTransactionRange(isMainAdmin ? nextRange : '90d')
+            setTransactionRange(!isMainAdmin && nextRange === '12m' ? '90d' : nextRange)
           }
           onRefundIssued={onRefresh}
         />
       )}
 
       {/* ================================================================= */}
-      {/* TAB: DRIVER CHECKOUT (Jack: All Paid Drivers; Mandi: Cash Owed)   */}
+      {/* TAB: DRIVER CHECKOUT — CASH OWED COLLECTION (Jack & Mandi ONLY)   */}
       {/* ================================================================= */}
-      {tab === 'driver_checkout' && !isLimitedAdmin && (
+      {tab === 'driver_checkout' && canAccessDriverCheckout && (
         <AdminDriverCheckoutPanel
           activeAdmin={activeAdmin}
           businessDate={state.businessDate}
@@ -3232,11 +4199,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         <AdminLaunchReadinessPanel
           authToken={authToken}
           onRefresh={onRefresh}
-          onJumpToReconciliation={() => setTab('driver_checkout')}
+          onJumpToReconciliation={() =>
+            setTab(canAccessDriverCheckout ? 'driver_checkout' : 'fleet')
+          }
           onJumpToOnboarding={() => setTab('onboarding')}
           onJumpToCompliance={() => setTab('drivers')}
         />
       )}
+      <ReceiptCardModal
+        ride={receiptModalRide}
+        authToken={authToken}
+        onClose={() => setReceiptModalRide(null)}
+        onReceiptSent={onRefresh}
+      />
     </div>
   );
 };

@@ -478,6 +478,14 @@
           "type": "boolean",
           "description": "Whether Admin-approved VIP pricing is enabled."
         },
+        "mjsddsEnabled": {
+          "type": "boolean",
+          "description": "Whether Jack Hardy's MJSDDS discount is enabled (100% dispatched to Jack only & 100% paid to Jack)."
+        },
+        "mjsddsDiscountAmount": {
+          "type": "number",
+          "description": "Fixed customer total fare price in USD configured by Jack Hardy that the rider always pays under MJSDDS."
+        },
         "isBlocked": {
           "type": "boolean",
           "description": "Whether the rider account is currently blocked."
@@ -494,6 +502,37 @@
           "type": "string",
           "maxLength": 120,
           "description": "Optional referral name."
+        },
+        "passwordHash": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^[a-zA-Z0-9_:$+=/.\\-]*$",
+          "description": "Salted scrypt password hash (never plaintext) preserved strictly in Admin-only backup so rider passwords survive server restarts."
+        },
+        "mustChangePassword": {
+          "type": "boolean",
+          "description": "Whether the rider must change their temporary password on next login."
+        },
+        "cardLast4": {
+          "type": "string",
+          "maxLength": 4,
+          "pattern": "^[0-9]{0,4}$",
+          "description": "Masked last 4 digits of rider card on file."
+        },
+        "cardBrand": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Card brand label (e.g. Visa, Mastercard)."
+        },
+        "cardAuthorized": {
+          "type": "boolean",
+          "description": "Whether a saved payment card has been authorized."
+        },
+        "preferredDriverId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Optional preferred driver account ID."
         },
         "updatedByUid": {
           "type": "string",
@@ -529,6 +568,279 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ScheduledRideBackup": {
+      "title": "ScheduledRideBackup",
+      "description": "Permanent admin-managed cloud backup of scheduled rides so upcoming scheduled rides NEVER disappear across server reboots, resets, or app updates until completed.",
+      "type": "object",
+      "properties": {
+        "rideId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique ride ID matching the Firestore document ID."
+        },
+        "riderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Rider account ID who booked the scheduled ride."
+        },
+        "riderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Rider full name."
+        },
+        "riderPhone": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[0-9+()\\-\\s]*$",
+          "description": "Rider contact phone number."
+        },
+        "isGuest": {
+          "type": "boolean",
+          "description": "Whether the scheduled ride was booked via guest checkout."
+        },
+        "driverId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Assigned driver ID if accepted."
+        },
+        "driverName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Assigned driver display name."
+        },
+        "requestedDriverId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Optional preferred or requested driver ID."
+        },
+        "pickupAddress": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Pickup street address."
+        },
+        "pickupLat": {
+          "type": "number",
+          "description": "Pickup latitude."
+        },
+        "pickupLng": {
+          "type": "number",
+          "description": "Pickup longitude."
+        },
+        "dropoffAddress": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Dropoff street address."
+        },
+        "dropoffLat": {
+          "type": "number",
+          "description": "Dropoff latitude."
+        },
+        "dropoffLng": {
+          "type": "number",
+          "description": "Dropoff longitude."
+        },
+        "scheduledFor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "ISO timestamp of scheduled pickup time."
+        },
+        "scheduledAccepted": {
+          "type": "boolean",
+          "description": "Whether a driver has accepted the scheduled ride in advance."
+        },
+        "scheduledAcceptedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when driver accepted the scheduled ride."
+        },
+        "scheduledDispatchLeadMinutes": {
+          "type": "number",
+          "description": "Distance-based active dispatch lead time in minutes."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_admin_approval",
+            "requested",
+            "accepted",
+            "queued",
+            "arrived",
+            "in_progress",
+            "at_stop",
+            "completed",
+            "cancelled_rider",
+            "cancelled_driver"
+          ],
+          "description": "Current ride lifecycle status."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["card", "cash"],
+          "description": "Selected payment method."
+        },
+        "distanceMiles": {
+          "type": "number",
+          "description": "Trip distance in miles."
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Estimated trip duration in minutes."
+        },
+        "pickupDistanceFromMansfield": {
+          "type": "number",
+          "description": "Pickup distance from downtown Mansfield in miles."
+        },
+        "dropoffDistanceFromMansfield": {
+          "type": "number",
+          "description": "Dropoff distance from downtown Mansfield in miles."
+        },
+        "baseMileageFee": {
+          "type": "number",
+          "description": "Mileage fare component in USD."
+        },
+        "baseTimeFee": {
+          "type": "number",
+          "description": "Time fare component in USD."
+        },
+        "pickupZoneFee": {
+          "type": "number",
+          "description": "Pickup location fee in USD."
+        },
+        "dropoffZoneFee": {
+          "type": "number",
+          "description": "Dropoff location fee in USD."
+        },
+        "needsCarSeat": {
+          "type": "boolean",
+          "description": "Whether a car seat was requested."
+        },
+        "carSeatFee": {
+          "type": "number",
+          "description": "Car seat charge in USD."
+        },
+        "outOfRangeFee": {
+          "type": "number",
+          "description": "Combined pickup/dropoff zone fee in USD."
+        },
+        "bookingFee": {
+          "type": "number",
+          "description": "Booking fee in USD."
+        },
+        "discountType": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Discount or VIP type if applicable."
+        },
+        "discountAmount": {
+          "type": "number",
+          "description": "Discount amount in USD."
+        },
+        "tipAmount": {
+          "type": "number",
+          "description": "Tip amount in USD."
+        },
+        "totalFare": {
+          "type": "number",
+          "description": "Total ride fare in USD."
+        },
+        "driverShare": {
+          "type": "number",
+          "description": "Driver share in USD."
+        },
+        "companyShare": {
+          "type": "number",
+          "description": "Company share in USD."
+        },
+        "receiptNumber": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Ride receipt number."
+        },
+        "businessDate": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Effective scheduled business date (YYYY-MM-DD)."
+        },
+        "bookedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Original ISO timestamp when the ride was created."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the verified Admin who synced this backup."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud backup record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud backup record was last updated."
+        }
+      },
+      "required": [
+        "rideId",
+        "riderId",
+        "riderName",
+        "riderPhone",
+        "isGuest",
+        "driverId",
+        "driverName",
+        "requestedDriverId",
+        "pickupAddress",
+        "pickupLat",
+        "pickupLng",
+        "dropoffAddress",
+        "dropoffLat",
+        "dropoffLng",
+        "scheduledFor",
+        "scheduledAccepted",
+        "scheduledAcceptedAt",
+        "scheduledDispatchLeadMinutes",
+        "status",
+        "paymentMethod",
+        "distanceMiles",
+        "durationMinutes",
+        "pickupDistanceFromMansfield",
+        "dropoffDistanceFromMansfield",
+        "baseMileageFee",
+        "baseTimeFee",
+        "pickupZoneFee",
+        "dropoffZoneFee",
+        "needsCarSeat",
+        "carSeatFee",
+        "outOfRangeFee",
+        "bookingFee",
+        "discountType",
+        "discountAmount",
+        "tipAmount",
+        "totalFare",
+        "driverShare",
+        "companyShare",
+        "receiptNumber",
+        "businessDate",
+        "bookedAt",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -559,6 +871,10 @@
     "/riderDirectory/{riderId}": {
       "schema": { "$ref": "#/entities/RiderDirectoryRecord" },
       "description": "Admin-only permanent cloud backup of registered Rider profiles."
+    },
+    "/scheduledRides/{rideId}": {
+      "schema": { "$ref": "#/entities/ScheduledRideBackup" },
+      "description": "Admin-only permanent cloud backup of scheduled rides so they survive server reboots, resets, and app updates until completed."
     }
   }
 }

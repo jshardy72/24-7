@@ -145,6 +145,7 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
     try {
       const res = await fetch('/api/admin/share-links', {
         method: 'PUT',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -268,8 +269,6 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
 
   const approvedDrivers = readiness.drivers.filter((d) => d.isApproved);
   const passwordReadyDriversCount = approvedDrivers.filter((d) => d.hasPassword).length;
-  const squareProduction =
-    readiness.square.configured && readiness.square.environment === 'production';
 
   return (
     <div className="space-y-6">
@@ -286,21 +285,20 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
         </div>
       )}
 
-      {/* 1. LIVE PRODUCTION STATUS — SANDBOX & AUTO-CLEAN PERMANENTLY DEACTIVATED */}
+      {/* 1. LIVE PRODUCTION STATUS — PERMANENT PROFILE PROTECTION */}
       <div className="rounded-2xl border-2 border-emerald-500 bg-emerald-50/60 p-6">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
               <Lock className="h-5 w-5 text-emerald-700" />
               <h2 className="text-lg font-extrabold text-slate-900">
-                LIVE PRODUCTION MODE — Sandbox &amp; Auto-Clean Permanently Deactivated
+                LIVE PRODUCTION MODE — Permanent Profile Protection Active
               </h2>
             </div>
             <p className="text-xs text-slate-700 max-w-3xl leading-relaxed">
               Full password authentication is always enforced across Rider, Driver, and Admin portals.
-              Sandbox Mode and all bulk auto-clean routines are permanently disabled both on server
-              reboot and inside the Admin Portal. Saved Admin, Driver, and Rider profiles are never
-              automatically erased and can only be edited or deleted individually by a Full Admin.
+              Saved Admin, Driver, and Rider profiles and trip records are never automatically
+              erased and can only be edited or deleted individually by an authorized Admin.
             </p>
           </div>
           <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-400 bg-white px-4 py-2.5 text-xs font-extrabold text-emerald-800 shrink-0">
@@ -312,67 +310,93 @@ export const AdminLaunchReadinessPanel: React.FC<AdminLaunchReadinessPanelProps>
 
       {/* 2. FOUR LAUNCH PILLARS */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* Square Up Credit Card Processor */}
+        {/* SquareUp Direct In-App Credit / Debit Card Processing */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
               <Landmark className="h-4 w-4 text-emerald-700" />
-              Square Up Credit Card Processor
+              SquareUp In-App Card Processing
             </div>
             <span
               className={`rounded-md px-2 py-0.5 text-[11px] font-bold uppercase ${
-                squareProduction
+                readiness.square.connected && readiness.square.cardProcessingEnabled
                   ? 'bg-emerald-100 text-emerald-800'
                   : readiness.square.configured
                     ? 'bg-amber-100 text-amber-900'
                     : 'bg-slate-100 text-slate-700'
               }`}
             >
-              {squareProduction
-                ? 'Production Live'
+              {readiness.square.connected && readiness.square.cardProcessingEnabled
+                ? `Live (${readiness.square.environment})`
                 : readiness.square.configured
-                  ? 'Test Keys Configured'
-                  : 'Keys Needed'}
+                  ? 'Check Credentials'
+                  : 'Enter 4 Secrets'}
             </span>
           </div>
-          <div className="text-xs text-slate-600 space-y-1.5">
+
+          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+            {[
+              { key: 'SQUARE_ACCESS_TOKEN', ok: readiness.square.hasAccessToken },
+              { key: 'SQUARE_APPLICATION_ID', ok: readiness.square.hasApplicationId },
+              { key: 'SQUARE_LOCATION_ID', ok: readiness.square.hasLocationId },
+              { key: 'SQUARE_ENVIRONMENT', ok: readiness.square.hasEnvironment },
+            ].map((item) => (
+              <div
+                key={item.key}
+                className={`rounded-lg border px-2 py-1.5 flex items-center justify-between gap-1 ${
+                  item.ok
+                    ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                    : 'border-amber-200 bg-amber-50/70 text-amber-900'
+                }`}
+              >
+                <code className="font-mono text-[10px] font-bold truncate">{item.key}</code>
+                <span className="font-extrabold shrink-0">{item.ok ? 'Set' : 'Missing'}</span>
+              </div>
+            ))}
+          </div>
+
+          <div className="text-xs text-slate-600 space-y-1">
             <div className="flex items-center justify-between">
-              <span>
-                Credentials (<code className="font-mono">SQUARE_ACCESS_TOKEN</code> + App ID)
-              </span>
-              <span className="font-bold text-slate-900">
-                {readiness.square.hasAccessToken && readiness.square.hasApplicationId
-                  ? 'Configured'
-                  : 'Missing'}
+              <span>Environment</span>
+              <span className="font-bold uppercase text-slate-900">
+                {readiness.square.environment}
               </span>
             </div>
             <div className="flex items-center justify-between">
               <span>Square Location</span>
               <span className="font-bold text-slate-900 truncate max-w-[200px]">
-                {readiness.square.locationName
-                  ? `${readiness.square.locationName} (${readiness.square.locationId})`
-                  : readiness.square.locationId || 'Auto-detected when keys added'}
+                {readiness.square.locationName || readiness.square.locationId || 'Not connected'}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span>Driver Payout Distribution</span>
-              <span className="font-bold text-emerald-700">Manual Payouts by Admin</span>
+              <span>Checkout Flow</span>
+              <span className="font-bold text-emerald-700">
+                Embedded In-App (No Redirect)
+              </span>
             </div>
           </div>
+
+          {readiness.square.error && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-[11px] font-bold text-amber-950 leading-relaxed">
+              {readiness.square.error}
+            </div>
+          )}
+
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-700 leading-relaxed">
-            Add <code className="font-mono font-bold">SQUARE_ACCESS_TOKEN</code>,{' '}
-            <code className="font-mono font-bold">SQUARE_APPLICATION_ID</code>, and{' '}
-            <code className="font-mono font-bold">SQUARE_ENVIRONMENT=production</code> (plus
-            optional <code className="font-mono font-bold">SQUARE_LOCATION_ID</code>) in{' '}
-            <strong>Settings → Secrets</strong>. Driver payouts are distributed manually from your
-            own app and logged in Daily Total &amp; Driver Checkout.
+            Enter your 4 Production Square keys in <strong>Settings → Secrets</strong> (
+            <code className="font-mono">SQUARE_ACCESS_TOKEN</code>,{' '}
+            <code className="font-mono">SQUARE_APPLICATION_ID</code>,{' '}
+            <code className="font-mono">SQUARE_LOCATION_ID</code>, and{' '}
+            <code className="font-mono">SQUARE_ENVIRONMENT</code> ={' '}
+            <code className="font-mono">production</code>). Cards charge directly inside 24/7 Rides
+            when the rider clicks Pay — never redirecting to squareup.com.
           </div>
           <button
             type="button"
             onClick={onJumpToReconciliation}
             className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
           >
-            Open Driver Checkout →
+            Open Driver Checkout &amp; Square Status →
           </button>
         </div>
 

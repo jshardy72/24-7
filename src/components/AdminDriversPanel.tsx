@@ -175,6 +175,7 @@ export const AdminDriversPanel: React.FC<AdminDriversPanelProps> = ({
     try {
       const resp = await fetch(`/api/admin/staff/${encodeURIComponent(d.userId)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: { Authorization: `Bearer ${authToken}` },
       });
       const data = await resp.json().catch(() => ({}));

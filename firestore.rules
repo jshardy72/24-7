@@ -39,7 +39,9 @@ service cloud.firestore {
 
     // Bootstrapped admin check (zero DB reads; safe in list queries)
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'jshardy72@outlook.com';
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'jshardy72@outlook.com';
     }
 
     // Full admin check using trusted /admins collection (never custom claims)
@@ -320,10 +322,18 @@ service cloud.firestore {
           'homeAddress',
           'billingAddress',
           'isVip',
+          'mjsddsEnabled',
+          'mjsddsDiscountAmount',
           'isBlocked',
           'isBanned',
           'unpaidBalance',
           'referredByName',
+          'passwordHash',
+          'mustChangePassword',
+          'cardLast4',
+          'cardBrand',
+          'cardAuthorized',
+          'preferredDriverId',
           'updatedByUid',
           'createdAt',
           'updatedAt'
@@ -344,6 +354,8 @@ service cloud.firestore {
         data.billingAddress is string &&
         data.billingAddress.size() <= 240 &&
         data.isVip is bool &&
+        (!('mjsddsEnabled' in data) || data.mjsddsEnabled is bool) &&
+        (!('mjsddsDiscountAmount' in data) || (data.mjsddsDiscountAmount is number && data.mjsddsDiscountAmount >= 0 && data.mjsddsDiscountAmount <= 10000)) &&
         data.isBlocked is bool &&
         data.isBanned is bool &&
         data.unpaidBalance is number &&
@@ -351,6 +363,12 @@ service cloud.firestore {
         data.unpaidBalance <= 10000 &&
         data.referredByName is string &&
         data.referredByName.size() <= 120 &&
+        (!('passwordHash' in data) || (data.passwordHash is string && data.passwordHash.size() <= 256 && data.passwordHash.matches('^[a-zA-Z0-9_:$+=/.\\-]*$'))) &&
+        (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
+        (!('cardLast4' in data) || (data.cardLast4 is string && data.cardLast4.size() <= 4 && data.cardLast4.matches('^[0-9]{0,4}$'))) &&
+        (!('cardBrand' in data) || (data.cardBrand is string && data.cardBrand.size() <= 40)) &&
+        (!('cardAuthorized' in data) || data.cardAuthorized is bool) &&
+        (!('preferredDriverId' in data) || (data.preferredDriverId is string && data.preferredDriverId.size() <= 128 && data.preferredDriverId.matches('^[a-zA-Z0-9_\\-]*$'))) &&
         isValidId(data.updatedByUid) &&
         data.updatedByUid == request.auth.uid &&
         data.createdAt is timestamp &&
@@ -654,15 +672,188 @@ service cloud.firestore {
           'homeAddress',
           'billingAddress',
           'isVip',
+          'mjsddsEnabled',
+          'mjsddsDiscountAmount',
           'isBlocked',
           'isBanned',
           'unpaidBalance',
           'referredByName',
+          'passwordHash',
+          'mustChangePassword',
+          'cardLast4',
+          'cardBrand',
+          'cardAuthorized',
+          'preferredDriverId',
           'updatedByUid',
           'updatedAt'
         ]);
 
       allow delete: if isVerified() && isValidId(riderId) && isAdmin();
+    }
+
+    function isValidScheduledRideKeys(data) {
+      return data.keys().hasAll([
+          'rideId', 'riderId', 'riderName', 'riderPhone', 'isGuest',
+          'driverId', 'driverName', 'requestedDriverId',
+          'pickupAddress', 'pickupLat', 'pickupLng',
+          'dropoffAddress', 'dropoffLat', 'dropoffLng',
+          'scheduledFor', 'scheduledAccepted', 'scheduledAcceptedAt', 'scheduledDispatchLeadMinutes',
+          'status', 'paymentMethod', 'distanceMiles', 'durationMinutes',
+          'pickupDistanceFromMansfield', 'dropoffDistanceFromMansfield',
+          'baseMileageFee', 'baseTimeFee', 'pickupZoneFee', 'dropoffZoneFee',
+          'needsCarSeat', 'carSeatFee', 'outOfRangeFee', 'bookingFee',
+          'discountType', 'discountAmount', 'tipAmount',
+          'totalFare', 'driverShare', 'companyShare',
+          'receiptNumber', 'businessDate', 'bookedAt',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'rideId', 'riderId', 'riderName', 'riderPhone', 'isGuest',
+          'driverId', 'driverName', 'requestedDriverId',
+          'pickupAddress', 'pickupLat', 'pickupLng',
+          'dropoffAddress', 'dropoffLat', 'dropoffLng',
+          'scheduledFor', 'scheduledAccepted', 'scheduledAcceptedAt', 'scheduledDispatchLeadMinutes',
+          'status', 'paymentMethod', 'distanceMiles', 'durationMinutes',
+          'pickupDistanceFromMansfield', 'dropoffDistanceFromMansfield',
+          'baseMileageFee', 'baseTimeFee', 'pickupZoneFee', 'dropoffZoneFee',
+          'needsCarSeat', 'carSeatFee', 'outOfRangeFee', 'bookingFee',
+          'discountType', 'discountAmount', 'tipAmount',
+          'totalFare', 'driverShare', 'companyShare',
+          'receiptNumber', 'businessDate', 'bookedAt',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ]);
+    }
+
+    function isValidScheduledRideMeta(data, rideId) {
+      return isValidId(data.rideId) &&
+        data.rideId == rideId &&
+        isValidId(data.riderId) &&
+        data.riderName is string && data.riderName.size() >= 1 && data.riderName.size() <= 120 &&
+        data.riderPhone is string && data.riderPhone.size() <= 32 && data.riderPhone.matches('^[0-9+()\\-\\s]*$') &&
+        data.isGuest is bool &&
+        data.driverId is string && data.driverId.size() <= 128 && data.driverId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.driverName is string && data.driverName.size() <= 120 &&
+        data.requestedDriverId is string && data.requestedDriverId.size() <= 128 && data.requestedDriverId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.scheduledFor is string && data.scheduledFor.size() >= 1 && data.scheduledFor.size() <= 40 &&
+        data.scheduledAccepted is bool &&
+        data.scheduledAcceptedAt is string && data.scheduledAcceptedAt.size() <= 40 &&
+        data.scheduledDispatchLeadMinutes is number && data.scheduledDispatchLeadMinutes >= 0 && data.scheduledDispatchLeadMinutes <= 180;
+    }
+
+    function isValidScheduledRideLocations(data) {
+      return data.pickupAddress is string && data.pickupAddress.size() >= 1 && data.pickupAddress.size() <= 240 &&
+        data.pickupLat is number && data.pickupLat >= -90 && data.pickupLat <= 90 &&
+        data.pickupLng is number && data.pickupLng >= -180 && data.pickupLng <= 180 &&
+        data.dropoffAddress is string && data.dropoffAddress.size() >= 1 && data.dropoffAddress.size() <= 240 &&
+        data.dropoffLat is number && data.dropoffLat >= -90 && data.dropoffLat <= 90 &&
+        data.dropoffLng is number && data.dropoffLng >= -180 && data.dropoffLng <= 180 &&
+        data.status is string && data.status.size() <= 32 &&
+        data.status in ['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived', 'in_progress', 'at_stop', 'completed', 'cancelled_rider', 'cancelled_driver'] &&
+        data.paymentMethod is string && data.paymentMethod.size() <= 16 && data.paymentMethod in ['card', 'cash'] &&
+        data.distanceMiles is number && data.distanceMiles >= 0 && data.distanceMiles <= 2000 &&
+        data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 2000 &&
+        data.pickupDistanceFromMansfield is number && data.pickupDistanceFromMansfield >= 0 && data.pickupDistanceFromMansfield <= 2000 &&
+        data.dropoffDistanceFromMansfield is number && data.dropoffDistanceFromMansfield >= 0 && data.dropoffDistanceFromMansfield <= 2000;
+    }
+
+    function isValidScheduledRidePricing(data) {
+      return data.baseMileageFee is number && data.baseMileageFee >= 0 && data.baseMileageFee <= 10000 &&
+        data.baseTimeFee is number && data.baseTimeFee >= 0 && data.baseTimeFee <= 10000 &&
+        data.pickupZoneFee is number && data.pickupZoneFee >= 0 && data.pickupZoneFee <= 1000 &&
+        data.dropoffZoneFee is number && data.dropoffZoneFee >= 0 && data.dropoffZoneFee <= 1000 &&
+        data.needsCarSeat is bool &&
+        data.carSeatFee is number && data.carSeatFee >= 0 && data.carSeatFee <= 500 &&
+        data.outOfRangeFee is number && data.outOfRangeFee >= 0 && data.outOfRangeFee <= 1000 &&
+        data.bookingFee is number && data.bookingFee >= 0 && data.bookingFee <= 100 &&
+        data.discountType is string && data.discountType.size() <= 32 &&
+        data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 10000 &&
+        data.tipAmount is number && data.tipAmount >= 0 && data.tipAmount <= 10000 &&
+        data.totalFare is number && data.totalFare >= 0 && data.totalFare <= 10000 &&
+        data.driverShare is number && data.driverShare >= 0 && data.driverShare <= 10000 &&
+        data.companyShare is number && data.companyShare >= 0 && data.companyShare <= 10000 &&
+        data.receiptNumber is string && data.receiptNumber.size() <= 64 &&
+        data.businessDate is string && data.businessDate.size() <= 20 &&
+        data.bookedAt is string && data.bookedAt.size() <= 40 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduledRideBackup(data, rideId) {
+      return isValidScheduledRideKeys(data) &&
+        isValidScheduledRideMeta(data, rideId) &&
+        isValidScheduledRideLocations(data) &&
+        isValidScheduledRidePricing(data);
+    }
+
+    // =========================================================================
+    // COLLECTION: /scheduledRides/{rideId} (Admin-Only Permanent Scheduled Ride Backup)
+    // =========================================================================
+    match /scheduledRides/{rideId} {
+      allow get: if isVerified() && isValidId(rideId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(rideId) &&
+        isValidScheduledRideBackup(incoming(), rideId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerified() &&
+        isValidId(rideId) &&
+        isValidScheduledRideBackup(incoming(), rideId) &&
+        incoming().rideId == existing().rideId &&
+        incoming().riderId == existing().riderId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'riderName',
+          'riderPhone',
+          'isGuest',
+          'driverId',
+          'driverName',
+          'requestedDriverId',
+          'pickupAddress',
+          'pickupLat',
+          'pickupLng',
+          'dropoffAddress',
+          'dropoffLat',
+          'dropoffLng',
+          'scheduledFor',
+          'scheduledAccepted',
+          'scheduledAcceptedAt',
+          'scheduledDispatchLeadMinutes',
+          'status',
+          'paymentMethod',
+          'distanceMiles',
+          'durationMinutes',
+          'pickupDistanceFromMansfield',
+          'dropoffDistanceFromMansfield',
+          'baseMileageFee',
+          'baseTimeFee',
+          'pickupZoneFee',
+          'dropoffZoneFee',
+          'needsCarSeat',
+          'carSeatFee',
+          'outOfRangeFee',
+          'bookingFee',
+          'discountType',
+          'discountAmount',
+          'tipAmount',
+          'totalFare',
+          'driverShare',
+          'companyShare',
+          'receiptNumber',
+          'businessDate',
+          'bookedAt',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(rideId) && isAdmin();
     }
   }
 }

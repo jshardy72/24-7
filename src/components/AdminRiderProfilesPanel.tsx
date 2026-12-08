@@ -44,18 +44,22 @@ interface RiderEditDraft {
   billingAddress: string;
   referredByName: string;
   isVip: boolean;
+  mjsddsEnabled: boolean;
+  mjsddsDiscountAmount: string;
 }
 
 export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = ({
   riders,
   blockedAddresses,
   authToken,
+  activeAdminId,
   canManageSensitiveActions = true,
   onNotice,
   onError,
   onRefresh,
   callAdminApi,
 }) => {
+  const isJackMainAdmin = activeAdminId === 'admin-2';
   const { isCloudAdminVerified, saveCloudRiderRecord, deleteCloudRiderRecord } = useFirebase();
   const [listTab, setListTab] = useState<RiderListTab>('all');
   const [search, setSearch] = useState('');
@@ -65,13 +69,28 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   const [selectedRiderId, setSelectedRiderId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<RiderEditDraft | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [savingMjsddsQuick, setSavingMjsddsQuick] = useState(false);
+  const [inlineSaveSuccess, setInlineSaveSuccess] = useState<string | null>(null);
+  const [inlineSaveError, setInlineSaveError] = useState<string | null>(null);
   const [togglingDiscountId, setTogglingDiscountId] = useState<string | null>(null);
   const [confirmDeleteRiderId, setConfirmDeleteRiderId] = useState<string | null>(null);
   const [deletingRiderId, setDeletingRiderId] = useState<string | null>(null);
 
-  // Block Override with Reason state (for blocked riders)
-  const [showOverrideReasonBox, setShowOverrideReasonBox] = useState(false);
-  const [overrideReason, setOverrideReason] = useState('');
+  // Permanent Block / Unblock Rider with Reason state (Single Customer screen & List Rows)
+  const [blockActionReason, setBlockActionReason] = useState('');
+  const [blockActionBusy, setBlockActionBusy] = useState(false);
+  const [blockActionFeedback, setBlockActionFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [listBlockOpenRiderId, setListBlockOpenRiderId] = useState<string | null>(null);
+  const [listBlockReason, setListBlockReason] = useState('');
+  const [listBlockBusyId, setListBlockBusyId] = useState<string | null>(null);
+  const [listInlineFeedback, setListInlineFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
   const [unblockingBusy, setUnblockingBusy] = useState(false);
 
   // Rider Forgotten Password Reset (Verify Last 4 of Last Accepted Payment -> Send to Supervisor Chat)
@@ -117,8 +136,10 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   const openCustomerRecord = (r: UserAccount) => {
     setSelectedRiderId(r.id);
     setConfirmDeleteRiderId(null);
-    setShowOverrideReasonBox(false);
-    setOverrideReason('');
+    setBlockActionReason('');
+    setBlockActionFeedback(null);
+    setInlineSaveSuccess(null);
+    setInlineSaveError(null);
     setVerifyLast4Input('');
     setCashOnlyConfirmed(false);
     setEditDraft({
@@ -129,60 +150,387 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
       billingAddress: r.billingAddress || r.homeAddress || '',
       referredByName: r.referredByName || r.referredByEmployee || '',
       isVip: Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount),
+      mjsddsEnabled: Boolean(r.mjsddsEnabled),
+      mjsddsDiscountAmount:
+        typeof r.mjsddsDiscountAmount === 'number' && r.mjsddsDiscountAmount > 0
+          ? r.mjsddsDiscountAmount.toFixed(2)
+          : r.mjsddsEnabled
+            ? '0.00'
+            : '',
     });
   };
 
-  const handleSaveRiderEdit = async (e: React.FormEvent, r: UserAccount) => {
-    e.preventDefault();
-    if (!editDraft) return;
-    setSavingEdit(true);
+  const mirrorRiderToCloud = async (
+    r: UserAccount,
+    overrides: Partial<{
+      name: string;
+      phone: string;
+      email: string;
+      homeAddress: string;
+      billingAddress: string;
+      isVip: boolean;
+      mjsddsEnabled: boolean;
+      mjsddsDiscountAmount: number;
+      isBlocked: boolean;
+      isBanned: boolean;
+      unpaidBalance: number;
+      referredByName: string;
+    }>
+  ) => {
+    if (!isCloudAdminVerified) return;
+    await saveCloudRiderRecord({
+      riderId: r.id,
+      name: overrides.name ?? r.name,
+      phone: overrides.phone ?? r.phone,
+      email: overrides.email ?? r.email ?? '',
+      homeAddress: overrides.homeAddress ?? r.homeAddress ?? '',
+      billingAddress: overrides.billingAddress ?? r.billingAddress ?? r.homeAddress ?? '',
+      isVip: overrides.isVip ?? Boolean(r.isVip),
+      mjsddsEnabled: overrides.mjsddsEnabled ?? Boolean(r.mjsddsEnabled),
+      mjsddsDiscountAmount: overrides.mjsddsDiscountAmount ?? Number(r.mjsddsDiscountAmount || 0),
+      isBlocked: overrides.isBlocked ?? Boolean(r.isBlocked),
+      isBanned: overrides.isBanned ?? Boolean(r.isBanned),
+      unpaidBalance: overrides.unpaidBalance ?? Number(r.unpaidBalance || 0),
+      referredByName: overrides.referredByName ?? r.referredByName ?? r.referredByEmployee ?? '',
+    });
+  };
+
+  const handleSaveMjsddsQuick = async (r: UserAccount) => {
+    if (!editDraft || !isJackMainAdmin) return;
+    setInlineSaveError(null);
+    setInlineSaveSuccess(null);
+    const parsedMjsddsPrice =
+      editDraft.mjsddsEnabled && editDraft.mjsddsDiscountAmount.trim() !== ''
+        ? Number(editDraft.mjsddsDiscountAmount)
+        : 0;
+    if (
+      editDraft.mjsddsEnabled &&
+      (!Number.isFinite(parsedMjsddsPrice) || parsedMjsddsPrice < 0 || parsedMjsddsPrice > 10000)
+    ) {
+      const msg = 'Please enter a valid MJSDDS customer price between $0.00 and $10,000.00.';
+      setInlineSaveError(msg);
+      onError(msg);
+      return;
+    }
+    const cleanMjsddsPrice = editDraft.mjsddsEnabled
+      ? Math.round(Math.max(0, parsedMjsddsPrice) * 100) / 100
+      : 0;
+
+    setSavingMjsddsQuick(true);
     try {
-      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/profile`, {
-        method: 'PATCH',
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/mjsdds-discount`, {
+        method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({
-          name: editDraft.name.trim(),
-          phone: editDraft.phone.trim(),
-          email: editDraft.email.trim(),
-          homeAddress: editDraft.homeAddress.trim(),
-          billingAddress: editDraft.billingAddress.trim(),
-          referredByName: editDraft.referredByName.trim(),
-          isVip: editDraft.isVip,
+          mjsddsEnabled: editDraft.mjsddsEnabled,
+          mjsddsDiscountAmount: cleanMjsddsPrice,
         }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        onError(data.error || 'Could not save customer profile updates.');
+        const msg = data.error || 'Could not save MJSDDS discount.';
+        setInlineSaveError(msg);
+        onError(msg);
         return;
       }
-      if (isCloudAdminVerified) {
-        await saveCloudRiderRecord({
-          riderId: r.id,
-          name: editDraft.name.trim(),
-          phone: editDraft.phone.trim(),
-          email: editDraft.email.trim(),
-          homeAddress: editDraft.homeAddress.trim(),
-          billingAddress: editDraft.billingAddress.trim(),
-          isVip: editDraft.isVip,
-          isBlocked: Boolean(r.isBlocked),
-          isBanned: Boolean(r.isBanned),
-          unpaidBalance: Number(r.unpaidBalance || 0),
-          referredByName: editDraft.referredByName.trim(),
-        });
-      }
-      await onRefresh();
-      onNotice(
-        `Saved updates for ${editDraft.name.trim()}${
-          editDraft.isVip ? ' (VIP Pricing Enabled)' : ''
-        }. Payment details remain locked.`
+      const savedEnabled = Boolean(data.mjsddsEnabled);
+      const savedAmount = Number(data.mjsddsDiscountAmount ?? cleanMjsddsPrice);
+      setEditDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              mjsddsEnabled: savedEnabled,
+              mjsddsDiscountAmount: savedEnabled ? savedAmount.toFixed(2) : '',
+            }
+          : prev
       );
+      await onRefresh();
+      await mirrorRiderToCloud(r, {
+        mjsddsEnabled: savedEnabled,
+        mjsddsDiscountAmount: savedAmount,
+      });
+      const okMsg = savedEnabled
+        ? `Saved MJSDDS Fixed Customer Price ($${savedAmount.toFixed(2)}) permanently for ${r.name}.`
+        : `Removed MJSDDS discount permanently for ${r.name}.`;
+      setInlineSaveSuccess(okMsg);
+      onNotice(okMsg);
     } catch {
-      onError('Network error while saving customer profile.');
+      const msg = 'Network error while saving MJSDDS discount. Please try again.';
+      setInlineSaveError(msg);
+      onError(msg);
+    } finally {
+      setSavingMjsddsQuick(false);
+    }
+  };
+
+  const handleSaveRiderEdit = async (e: React.FormEvent, r: UserAccount) => {
+    e.preventDefault();
+    if (!editDraft) return;
+    setInlineSaveError(null);
+    setInlineSaveSuccess(null);
+
+    const cleanName = editDraft.name.trim();
+    const cleanPhone = editDraft.phone.trim();
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    if (!cleanName) {
+      const msg = 'Full Name is required before saving.';
+      setInlineSaveError(msg);
+      onError(msg);
+      return;
+    }
+    if (phoneDigits.length < 7) {
+      const msg = 'Please enter a valid Telephone # (at least 7 digits).';
+      setInlineSaveError(msg);
+      onError(msg);
+      return;
+    }
+
+    const parsedMjsddsPrice =
+      editDraft.mjsddsEnabled && editDraft.mjsddsDiscountAmount.trim() !== ''
+        ? Number(editDraft.mjsddsDiscountAmount)
+        : 0;
+    if (
+      isJackMainAdmin &&
+      editDraft.mjsddsEnabled &&
+      (!Number.isFinite(parsedMjsddsPrice) || parsedMjsddsPrice < 0 || parsedMjsddsPrice > 10000)
+    ) {
+      const msg = 'Please enter a valid MJSDDS customer price between $0.00 and $10,000.00.';
+      setInlineSaveError(msg);
+      onError(msg);
+      return;
+    }
+    const cleanMjsddsPrice = editDraft.mjsddsEnabled
+      ? Math.round(Math.max(0, parsedMjsddsPrice) * 100) / 100
+      : 0;
+
+    setSavingEdit(true);
+    try {
+      const payload: Record<string, unknown> = {
+        name: cleanName,
+        phone: cleanPhone,
+        email: editDraft.email.trim(),
+        homeAddress: editDraft.homeAddress.trim(),
+        billingAddress: editDraft.billingAddress.trim(),
+        referredByName: editDraft.referredByName.trim(),
+        isVip: editDraft.isVip,
+      };
+      if (isJackMainAdmin) {
+        payload.mjsddsEnabled = editDraft.mjsddsEnabled;
+        payload.mjsddsDiscountAmount = cleanMjsddsPrice;
+      }
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/profile`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data.error || 'Could not save customer profile updates.';
+        setInlineSaveError(msg);
+        onError(msg);
+        return;
+      }
+
+      const savedVip = typeof data.isVip === 'boolean' ? data.isVip : editDraft.isVip;
+      const savedMjsddsEnabled =
+        typeof data.mjsddsEnabled === 'boolean'
+          ? data.mjsddsEnabled
+          : isJackMainAdmin
+            ? editDraft.mjsddsEnabled
+            : Boolean(r.mjsddsEnabled);
+      const savedMjsddsAmount =
+        typeof data.mjsddsDiscountAmount === 'number'
+          ? data.mjsddsDiscountAmount
+          : isJackMainAdmin
+            ? cleanMjsddsPrice
+            : Number(r.mjsddsDiscountAmount || 0);
+
+      setEditDraft({
+        name: typeof data.name === 'string' ? data.name : cleanName,
+        phone: typeof data.phone === 'string' ? data.phone : cleanPhone,
+        email: typeof data.email === 'string' ? data.email : editDraft.email.trim(),
+        homeAddress:
+          typeof data.homeAddress === 'string' ? data.homeAddress : editDraft.homeAddress.trim(),
+        billingAddress:
+          typeof data.billingAddress === 'string'
+            ? data.billingAddress
+            : editDraft.billingAddress.trim(),
+        referredByName:
+          typeof data.referredByName === 'string'
+            ? data.referredByName
+            : editDraft.referredByName.trim(),
+        isVip: savedVip,
+        mjsddsEnabled: savedMjsddsEnabled,
+        mjsddsDiscountAmount: savedMjsddsEnabled ? savedMjsddsAmount.toFixed(2) : '',
+      });
+
+      // Refresh server state FIRST so cloud sync sees the updated SQLite timestamp before mirroring
+      await onRefresh();
+      await mirrorRiderToCloud(r, {
+        name: cleanName,
+        phone: cleanPhone,
+        email: editDraft.email.trim(),
+        homeAddress: editDraft.homeAddress.trim(),
+        billingAddress: editDraft.billingAddress.trim(),
+        isVip: savedVip,
+        mjsddsEnabled: savedMjsddsEnabled,
+        mjsddsDiscountAmount: savedMjsddsAmount,
+        referredByName: editDraft.referredByName.trim(),
+      });
+
+      const discountNotes = [
+        savedMjsddsEnabled ? `MJSDDS Fixed Price: $${savedMjsddsAmount.toFixed(2)}` : null,
+        savedVip ? 'VIP Pricing Enabled' : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const okMsg = `Saved permanently for ${cleanName}${
+        discountNotes ? ` (${discountNotes})` : ''
+      }. Payment details remain locked.`;
+      setInlineSaveSuccess(okMsg);
+      onNotice(okMsg);
+    } catch {
+      const msg = 'Network error while saving customer profile. Please try again.';
+      setInlineSaveError(msg);
+      onError(msg);
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handlePermanentBlockRider = async (
+    r: UserAccount,
+    reasonText: string,
+    fromList = false
+  ) => {
+    const cleanReason = reasonText.trim();
+    if (cleanReason.length < 3) {
+      const msg = 'Please enter a reason (at least 3 characters) before blocking this rider.';
+      if (fromList) {
+        setListInlineFeedback({ type: 'error', message: msg });
+      } else {
+        setBlockActionFeedback({ type: 'error', message: msg });
+      }
+      onError(msg);
+      return;
+    }
+    if (fromList) {
+      setListBlockBusyId(r.id);
+      setListInlineFeedback(null);
+    } else {
+      setBlockActionBusy(true);
+      setBlockActionFeedback(null);
+    }
+    try {
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/block`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ reason: cleanReason }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data.error || `Could not block ${r.name}.`;
+        if (fromList) setListInlineFeedback({ type: 'error', message: msg });
+        else setBlockActionFeedback({ type: 'error', message: msg });
+        onError(msg);
+        return;
+      }
+      await onRefresh();
+      await mirrorRiderToCloud(r, { isBlocked: true, isBanned: true });
+      const okMsg = `Permanently blocked ${r.name} from using the system. Reason saved: ${cleanReason}`;
+      if (fromList) {
+        setListBlockOpenRiderId(null);
+        setListBlockReason('');
+        setListInlineFeedback({ type: 'success', message: okMsg });
+      } else {
+        setBlockActionReason('');
+        setBlockActionFeedback({ type: 'success', message: okMsg });
+      }
+      onNotice(okMsg);
+    } catch {
+      const msg = `Network error while blocking ${r.name}. Please try again.`;
+      if (fromList) setListInlineFeedback({ type: 'error', message: msg });
+      else setBlockActionFeedback({ type: 'error', message: msg });
+      onError(msg);
+    } finally {
+      if (fromList) setListBlockBusyId(null);
+      else setBlockActionBusy(false);
+    }
+  };
+
+  const handlePermanentUnblockRider = async (
+    r: UserAccount,
+    reasonText: string,
+    fromList = false
+  ) => {
+    const cleanReason = reasonText.trim();
+    if (cleanReason.length < 3) {
+      const msg = 'Please enter a reason (at least 3 characters) before unblocking this rider.';
+      if (fromList) {
+        setListInlineFeedback({ type: 'error', message: msg });
+      } else {
+        setBlockActionFeedback({ type: 'error', message: msg });
+      }
+      onError(msg);
+      return;
+    }
+    if (fromList) {
+      setListBlockBusyId(r.id);
+      setListInlineFeedback(null);
+    } else {
+      setBlockActionBusy(true);
+      setBlockActionFeedback(null);
+    }
+    try {
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/unblock`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ resolutionType: 'override_with_reason', reason: cleanReason }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data.error || `Could not unblock ${r.name}.`;
+        if (fromList) setListInlineFeedback({ type: 'error', message: msg });
+        else setBlockActionFeedback({ type: 'error', message: msg });
+        onError(msg);
+        return;
+      }
+      await onRefresh();
+      await mirrorRiderToCloud(r, { isBlocked: false, isBanned: false, unpaidBalance: 0 });
+      const okMsg = `Permanently unblocked ${r.name} and restored system access. Reason saved: ${cleanReason}`;
+      if (fromList) {
+        setListBlockOpenRiderId(null);
+        setListBlockReason('');
+        setListInlineFeedback({ type: 'success', message: okMsg });
+      } else {
+        setBlockActionReason('');
+        setBlockActionFeedback({ type: 'success', message: okMsg });
+      }
+      onNotice(okMsg);
+    } catch {
+      const msg = `Network error while unblocking ${r.name}. Please try again.`;
+      if (fromList) setListInlineFeedback({ type: 'error', message: msg });
+      else setBlockActionFeedback({ type: 'error', message: msg });
+      onError(msg);
+    } finally {
+      if (fromList) setListBlockBusyId(null);
+      else setBlockActionBusy(false);
     }
   };
 
@@ -191,6 +539,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
     try {
       const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${authToken}`,
         },
@@ -219,6 +568,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
 
   const handleSettledAccountUnblock = async (r: UserAccount) => {
     setUnblockingBusy(true);
+    setBlockActionFeedback(null);
     try {
       const res = await callAdminApi(
         `/api/admin/riders/${encodeURIComponent(r.id)}/unblock`,
@@ -226,30 +576,11 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
         `Account settled for ${r.name}. Rider account and blocked pickup address cleared.`
       );
       if (res.ok) {
-        setShowOverrideReasonBox(false);
-        setOverrideReason('');
-      }
-    } finally {
-      setUnblockingBusy(false);
-    }
-  };
-
-  const handleOverrideWithReasonUnblock = async (r: UserAccount) => {
-    const trimmed = overrideReason.trim();
-    if (trimmed.length < 3) {
-      onError('Please enter an override reason (at least 3 characters) before overriding the block.');
-      return;
-    }
-    setUnblockingBusy(true);
-    try {
-      const res = await callAdminApi(
-        `/api/admin/riders/${encodeURIComponent(r.id)}/unblock`,
-        { resolutionType: 'override_with_reason', reason: trimmed },
-        `Overrode block & pickup address block for ${r.name}. Reason logged: ${trimmed}`
-      );
-      if (res.ok) {
-        setShowOverrideReasonBox(false);
-        setOverrideReason('');
+        await mirrorRiderToCloud(r, { isBlocked: false, isBanned: false, unpaidBalance: 0 });
+        setBlockActionFeedback({
+          type: 'success',
+          message: `Account settled & unblocked permanently for ${r.name}.`,
+        });
       }
     } finally {
       setUnblockingBusy(false);
@@ -262,6 +593,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
     try {
       const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/reset-password`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -294,44 +626,43 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   };
 
   const discountedRiders = useMemo(
-    () => riders.filter((r) => Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount)),
+    () => riders.filter((r) => Boolean(r.isVip) || Boolean(r.mjsddsEnabled)),
     [riders]
   );
 
   const handleQuickToggleDiscount = async (r: UserAccount) => {
-    const currentlyDiscounted = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
+    const currentlyDiscounted = Boolean(r.isVip);
     const nextVip = !currentlyDiscounted;
     setTogglingDiscountId(r.id);
+    setListInlineFeedback(null);
     try {
-      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/profile`, {
-        method: 'PATCH',
+      const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}/discounts`, {
+        method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
-        body: JSON.stringify({
-          name: r.name,
-          phone: r.phone,
-          email: r.email || '',
-          homeAddress: r.homeAddress || '',
-          billingAddress: r.billingAddress || r.homeAddress || '',
-          referredByName: r.referredByName || r.referredByEmployee || '',
-          isVip: nextVip,
-        }),
+        body: JSON.stringify({ isVip: nextVip }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        onError(data.error || `Could not update discount for ${r.name}.`);
+        const msg = data.error || `Could not update VIP discount for ${r.name}.`;
+        setListInlineFeedback({ type: 'error', message: msg });
+        onError(msg);
         return;
       }
       await onRefresh();
-      onNotice(
-        nextVip
-          ? `Enabled VIP / Discount pricing for ${r.name}.`
-          : `Removed VIP / Discount pricing for ${r.name}.`
-      );
+      await mirrorRiderToCloud(r, { isVip: nextVip });
+      const okMsg = nextVip
+        ? `Saved permanently: VIP Discount enabled for ${r.name}.`
+        : `Saved permanently: VIP Discount removed for ${r.name}.`;
+      setListInlineFeedback({ type: 'success', message: okMsg });
+      onNotice(okMsg);
     } catch {
-      onError(`Network error updating discount for ${r.name}.`);
+      const msg = `Network error updating VIP discount for ${r.name}.`;
+      setListInlineFeedback({ type: 'error', message: msg });
+      onError(msg);
     } finally {
       setTogglingDiscountId(null);
     }
@@ -348,8 +679,8 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   const vipCount = discountedRiders.length;
   const q = search.trim().toLowerCase();
   const filteredRiders = activeListSource.filter((r) => {
-    const isVip = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
-    if (vipFilterOnly && !isVip) return false;
+    const hasAnyDiscount = Boolean(r.isVip) || Boolean(r.mjsddsEnabled);
+    if (vipFilterOnly && !hasAnyDiscount) return false;
     if (!q) return true;
     const blocks = activeBlocksByRider.get(r.id) || [];
     const blockHay = blocks.map((b) => `${b.address} ${b.reason}`).join(' ').toLowerCase();
@@ -395,6 +726,11 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
             <div>
               <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                 <span>{r.name}</span>
+                {editDraft.mjsddsEnabled && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-blue-100 border border-blue-300 px-2 py-0.5 text-xs font-extrabold text-blue-900">
+                    MJSDDS · ${Number(editDraft.mjsddsDiscountAmount || 0).toFixed(2)}
+                  </span>
+                )}
                 {editDraft.isVip && (
                   <span className="inline-flex items-center gap-1 text-xs font-extrabold text-amber-800">
                     <Crown className="h-4 w-4 text-amber-600" />
@@ -413,8 +749,126 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           </div>
         </div>
 
-        {/* Single Customer Editable Profile, Masked Card, VIP Pricing Checkbox, Blocked Pickup Address & Reasons, and Action Buttons BELOW */}
-        <form onSubmit={(e) => handleSaveRiderEdit(e, r)} className="p-5 space-y-6 text-xs">
+        {/* Single Customer Editable Profile, Masked Card, MJSDDS & VIP Pricing Boxes, Permanent Block/Unblock With Reason, and Action Buttons BELOW */}
+        <form
+          noValidate
+          onSubmit={(e) => handleSaveRiderEdit(e, r)}
+          className="p-5 space-y-6 text-xs"
+        >
+          {/* MJSDDS DISCOUNT — JACK HARDY ONLY FIXED CUSTOMER PRICE */}
+          {isJackMainAdmin ? (
+            <div
+              className={`rounded-xl border-2 p-4 space-y-3 transition-colors ${
+                editDraft.mjsddsEnabled
+                  ? 'border-blue-600 bg-blue-50/75'
+                  : 'border-slate-300 bg-white'
+              }`}
+            >
+              <label className="flex items-start gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={editDraft.mjsddsEnabled}
+                  onChange={(e) =>
+                    setEditDraft({
+                      ...editDraft,
+                      mjsddsEnabled: e.target.checked,
+                      mjsddsDiscountAmount:
+                        e.target.checked && editDraft.mjsddsDiscountAmount === ''
+                          ? '10.00'
+                          : editDraft.mjsddsDiscountAmount,
+                    })
+                  }
+                  className="mt-0.5 h-5 w-5 accent-blue-700 cursor-pointer"
+                />
+                <div className="flex-1">
+                  <div className="text-sm font-extrabold text-slate-900 flex flex-wrap items-center gap-2">
+                    <span>MJSDDS Discount — Fixed Customer Price</span>
+                    <span className="rounded bg-blue-700 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
+                      Jack Hardy Only
+                    </span>
+                    {r.mjsddsEnabled && (
+                      <span className="rounded bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                        Saved on Server: ${Number(r.mjsddsDiscountAmount || 0).toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-700">
+                    Set the exact customer price this rider will <strong>always pay</strong> as their
+                    total ride fare. <strong>100% of MJSDDS rides are dispatched to Jack Hardy only</strong>{' '}
+                    and <strong>100% of the fare is paid to Jack</strong> ($0 company share).
+                  </p>
+                </div>
+              </label>
+
+              <div className="pl-8 flex flex-wrap items-end gap-3">
+                {editDraft.mjsddsEnabled && (
+                  <div className="w-60">
+                    <label className="block text-xs font-extrabold text-blue-950 mb-1">
+                      MJSDDS Customer Price (Total Fare Rider Pays) *
+                    </label>
+                    <div className="relative">
+                      <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-extrabold text-slate-600">
+                        $
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="10000"
+                        step="0.01"
+                        value={editDraft.mjsddsDiscountAmount}
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            mjsddsDiscountAmount: e.target.value,
+                          })
+                        }
+                        placeholder="e.g. 10.00"
+                        className="w-full rounded-xl border-2 border-blue-400 bg-white pl-7 pr-3 py-2 text-sm font-mono font-extrabold text-slate-950 focus:border-blue-700 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={savingMjsddsQuick || savingEdit}
+                  onClick={() => void handleSaveMjsddsQuick(r)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingMjsddsQuick
+                    ? 'Saving MJSDDS...'
+                    : editDraft.mjsddsEnabled
+                      ? 'Save MJSDDS Price'
+                      : 'Save MJSDDS Removal'}
+                </button>
+                {editDraft.mjsddsEnabled && (
+                  <div className="rounded-lg border border-blue-200 bg-white px-3 py-2 text-[11px] font-semibold text-blue-950">
+                    Rider always pays{' '}
+                    <span className="font-mono font-extrabold text-blue-800">
+                      ${Number(editDraft.mjsddsDiscountAmount || 0).toFixed(2)}
+                    </span>{' '}
+                    (+ optional tip) · 100% dispatched &amp; paid to Jack Hardy.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            r.mjsddsEnabled && (
+              <div className="rounded-xl border-2 border-blue-300 bg-blue-50/70 p-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-extrabold text-blue-950">
+                    MJSDDS Discount Active — Customer Price: $
+                    {Number(r.mjsddsDiscountAmount || 0).toFixed(2)}
+                  </div>
+                  <p className="mt-0.5 text-xs text-blue-900">
+                    100% dispatched to Jack Hardy only · 100% of fare paid to Jack Hardy. Only Jack
+                    Hardy may add or modify MJSDDS pricing.
+                  </p>
+                </div>
+              </div>
+            )
+          )}
+
           {/* VIP PRICING CHECK BOX */}
           <label
             className={`flex items-start gap-3 rounded-xl border-2 p-4 cursor-pointer select-none transition-colors ${
@@ -434,13 +888,14 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                 <Crown
                   className={`h-4 w-4 ${editDraft.isVip ? 'text-amber-600' : 'text-slate-400'}`}
                 />
-                VIP Pricing (100% Paid to Driver · Charity &amp; Community)
+                VIP Senior / Veteran Pricing (Admin Checkmark Required · 100% Paid to Driver)
               </div>
               <p className="mt-0.5 text-xs text-slate-600">
-                Applies $10.00 flat rate for the first 30 miles (50% after 30 miles). ALL VIP rides
-                pay 100% to the driver to offset gas; the company assumes all booking ($3.50) and
-                credit card fees as a charity &amp; community contribution. Click{' '}
-                <strong>SAVE</strong> below to update the database.
+                Only riders with this VIP checkmark receive Senior &amp; Veteran pricing: $10.00
+                flat for up to 30 miles, 50% mileage after 30 miles, 50% off pickup/drop-off fees
+                outside 30 miles ($7.50 for &gt;30–45 mi / $12.50 over 45 mi), and $0 time &amp;
+                card fees.
+                Click <strong>SAVE</strong> below to update the database.
               </p>
             </div>
           </label>
@@ -470,10 +925,9 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
               />
             </div>
             <div>
-              <label className="block font-bold text-slate-700 mb-1">Email Address *</label>
+              <label className="block font-bold text-slate-700 mb-1">Email Address</label>
               <input
                 type="email"
-                required
                 value={editDraft.email}
                 onChange={(e) => setEditDraft({ ...editDraft, email: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs"
@@ -526,27 +980,47 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
             </div>
             <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
               <Lock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
-              Security Protected: Admins can ONLY see the last 4 digits — full card numbers are
-              permanently masked and cannot be viewed or edited by staff.
+              Security Protected: Credit card numbers are masked to the last 4 digits. Only riders
+              may change the credit card on their own account — Admins are NEVER allowed to remove
+              or replace a rider&apos;s credit card.
             </div>
           </div>
 
-          {/* BLOCKED PICKUP ADDRESS & BLOCKED REASONS SECTION */}
-          {riderIsBlocked && (
-            <div className="rounded-xl border-2 border-red-300 bg-red-50/70 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-extrabold text-red-950 flex items-center gap-2">
-                  <ShieldAlert className="h-5 w-5 text-red-700" />
-                  Blocked Rider &amp; Pickup Address Status
-                </div>
-                {r.unpaidBalance > 0 && (
-                  <span className="font-mono tabular-nums text-xs font-extrabold text-red-800">
-                    Unpaid Balance: ${r.unpaidBalance.toFixed(2)}
-                  </span>
-                )}
+          {/* PERMANENT SYSTEM ACCESS CONTROL — BLOCK / UNBLOCK RIDER WITH REASON SPACE */}
+          <div
+            className={`rounded-xl border-2 p-4 space-y-3 ${
+              riderIsBlocked
+                ? 'border-red-300 bg-red-50/75'
+                : 'border-slate-300 bg-slate-50/60'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className={`text-sm font-extrabold flex items-center gap-2 ${
+                  riderIsBlocked ? 'text-red-950' : 'text-slate-900'
+                }`}
+              >
+                <ShieldAlert
+                  className={`h-5 w-5 ${riderIsBlocked ? 'text-red-700' : 'text-slate-600'}`}
+                />
+                {riderIsBlocked
+                  ? 'Rider Account BLOCKED From Using System'
+                  : 'System Access — Block Rider From Using System'}
               </div>
+              {r.unpaidBalance > 0 && (
+                <span className="font-mono tabular-nums text-xs font-extrabold text-red-800">
+                  Unpaid Balance: ${r.unpaidBalance.toFixed(2)}
+                </span>
+              )}
+            </div>
 
+            {riderIsBlocked ? (
               <div className="space-y-2">
+                {r.blockReason && (
+                  <div className="rounded-xl border border-red-200 bg-white p-3 text-xs text-slate-800">
+                    <strong className="text-red-900">Saved Block Reason:</strong> {r.blockReason}
+                  </div>
+                )}
                 {riderBlocks.length > 0 ? (
                   riderBlocks.map((b) => (
                     <div
@@ -565,89 +1039,121 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                     </div>
                   ))
                 ) : (
-                  <div className="rounded-xl border border-red-200 bg-white p-3 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 font-extrabold text-red-900">
-                      <MapPin className="h-4 w-4 text-red-600 shrink-0" />
-                      <span>Pickup Address Blocked:</span>
-                      <span className="text-slate-900">
-                        {r.homeAddress || 'Rider Account Blocked (All Pickups Restricted)'}
-                      </span>
+                  !r.blockReason && (
+                    <div className="rounded-xl border border-red-200 bg-white p-3 space-y-1">
+                      <div className="text-xs text-slate-700">
+                        <strong>Blocked Reason:</strong>{' '}
+                        {r.isBanned
+                          ? 'Account Blocked by Admin / Driver'
+                          : r.unpaidBalance > 0
+                            ? `Unpaid cancellation / ride balance of $${r.unpaidBalance.toFixed(2)}`
+                            : 'Account blocked'}
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-700">
-                      <strong>Blocked Reason:</strong>{' '}
-                      {r.isBanned
-                        ? 'Account Banned by Admin'
-                        : r.unpaidBalance > 0
-                          ? `Unpaid cancellation / ride balance of $${r.unpaidBalance.toFixed(2)}`
-                          : 'Account blocked by Admin'}
-                    </div>
-                  </div>
+                  )
                 )}
-              </div>
 
-              {/* Optional Override Reason Input (Shown when Admin clicks "Override with Reason") */}
-              {showOverrideReasonBox && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-2.5">
-                  <label className="block font-extrabold text-amber-950">
-                    Admin Override Reason (Required to Override Block) *
+                <div className="rounded-xl border border-emerald-300 bg-white p-3.5 space-y-2.5">
+                  <label className="block font-extrabold text-emerald-950">
+                    Reason to Unblock Rider &amp; Restore System Access *
                   </label>
                   <input
                     type="text"
-                    value={overrideReason}
-                    onChange={(e) => setOverrideReason(e.target.value)}
-                    placeholder="e.g. Approved one-time courtesy waiver after speaking with customer"
-                    className="w-full rounded-xl border border-amber-400 bg-white px-3 py-2 text-xs text-slate-900"
+                    value={blockActionReason}
+                    onChange={(e) => setBlockActionReason(e.target.value)}
+                    placeholder="Enter reason for unblocking this rider (saved permanently on server)..."
+                    className="w-full rounded-xl border border-emerald-400 bg-white px-3 py-2 text-xs text-slate-900"
                   />
-                  <div className="flex flex-wrap items-center justify-end gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        setShowOverrideReasonBox(false);
-                        setOverrideReason('');
-                      }}
-                      className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-700 cursor-pointer"
+                      disabled={unblockingBusy || blockActionBusy}
+                      onClick={() => void handleSettledAccountUnblock(r)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-emerald-400 bg-emerald-50 px-3.5 py-1.5 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
                     >
-                      Cancel
+                      <CheckCircle2 className="h-4 w-4" />
+                      Settled Account &amp; Unblock
                     </button>
                     <button
                       type="button"
-                      disabled={unblockingBusy || overrideReason.trim().length < 3}
-                      onClick={() => handleOverrideWithReasonUnblock(r)}
-                      className="min-h-[38px] rounded-xl bg-amber-700 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-40 cursor-pointer"
+                      disabled={blockActionBusy || blockActionReason.trim().length < 3}
+                      onClick={() => void handlePermanentUnblockRider(r, blockActionReason, false)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
                     >
-                      {unblockingBusy ? 'Overriding...' : 'Confirm Override'}
+                      <CheckCircle2 className="h-4 w-4" />
+                      {blockActionBusy ? 'Saving...' : 'Unblock Rider (Save Permanently)'}
                     </button>
                   </div>
                 </div>
-              )}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+                <p className="text-xs text-slate-600">
+                  Block <strong>{r.name}</strong> from signing in or booking rides on the system.
+                  Enter a reason below — this block status and reason are saved permanently on the
+                  server.
+                </p>
+                <label className="block font-extrabold text-red-950">
+                  Reason for Blocking Rider *
+                </label>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="text"
+                    value={blockActionReason}
+                    onChange={(e) => setBlockActionReason(e.target.value)}
+                    placeholder="Enter reason for blocking this rider from using the system..."
+                    className="flex-1 min-w-[220px] rounded-xl border border-red-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={blockActionBusy || blockActionReason.trim().length < 3}
+                    onClick={() => void handlePermanentBlockRider(r, blockActionReason, false)}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-red-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ShieldAlert className="h-4 w-4" />
+                    {blockActionBusy ? 'Saving...' : 'Block Rider (Save Permanently)'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {blockActionFeedback && (
+              <div
+                className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold flex items-center gap-2 ${
+                  blockActionFeedback.type === 'success'
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                    : 'border-red-300 bg-red-50 text-red-900'
+                }`}
+              >
+                {blockActionFeedback.type === 'success' ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-red-700" />
+                )}
+                <span>{blockActionFeedback.message}</span>
+              </div>
+            )}
+          </div>
+
+          {/* INLINE SAVE CONFIRMATION / ERROR FEEDBACK DIRECTLY ABOVE SAVE BUTTON */}
+          {inlineSaveError && (
+            <div className="rounded-xl border-2 border-red-300 bg-red-50 px-4 py-3 text-xs font-bold text-red-900 flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-700" />
+              <span>{inlineSaveError}</span>
+            </div>
+          )}
+          {inlineSaveSuccess && (
+            <div className="rounded-xl border-2 border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-950 flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+              <span>{inlineSaveSuccess}</span>
             </div>
           )}
 
-          {/* ACTION BUTTONS BELOW RIDER'S INFORMATION & BLOCKED REASONS */}
+          {/* ACTION BUTTONS BELOW RIDER'S INFORMATION & SYSTEM ACCESS */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
-            <div className="flex flex-wrap items-center gap-2.5">
-              {riderIsBlocked && (
-                <>
-                  <button
-                    type="button"
-                    disabled={unblockingBusy}
-                    onClick={() => handleSettledAccountUnblock(r)}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                  >
-                    <CheckCircle2 className="h-4 w-4" />
-                    Settled Account
-                  </button>
-                  <button
-                    type="button"
-                    disabled={unblockingBusy}
-                    onClick={() => setShowOverrideReasonBox((v) => !v)}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border-2 border-amber-500 bg-amber-50 px-4 py-2.5 text-xs font-extrabold text-amber-950 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
-                  >
-                    <AlertTriangle className="h-4 w-4 text-amber-700" />
-                    Override with Reason
-                  </button>
-                </>
-              )}
+            <div className="text-[11px] font-semibold text-slate-600">
+              All changes (MJSDDS fixed price, VIP discount, contact info &amp; block status) are
+              saved permanently to the server database and cloud backup.
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -659,7 +1165,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                 }}
                 className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
-                Cancel
+                Back to List
               </button>
               <button
                 type="submit"
@@ -719,13 +1225,13 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           </form>
         )}
 
-        {/* Delete Rider Account (Danger Zone — Full Admins Jack & Mandi Only) */}
-        {canManageSensitiveActions && (
+        {/* Delete Rider Account (Danger Zone — Main Admin Jack Hardy ONLY) */}
+        {canManageSensitiveActions && isJackMainAdmin && (
           <div className="border-t border-red-200 bg-red-50/50 p-5 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="space-y-0.5">
               <div className="font-extrabold text-red-950 flex items-center gap-1.5">
                 <Trash2 className="h-4 w-4 text-red-700" />
-                Delete Rider Account
+                Delete Rider Account (Jack Hardy Only)
               </div>
               <p className="text-xs text-red-900/80">
                 Permanently removes <strong>{r.name}</strong>&apos;s rider account, active sessions,
@@ -781,8 +1287,9 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
               All Riders — Edit Information &amp; Account Management
             </h3>
             <p className="mt-0.5 text-xs text-slate-600">
-              View all riders, update contact/address/VIP details (credit card &amp; payment
-              methods cannot be edited by Admins), or permanently delete a rider account.
+              View all riders and update contact, address, and VIP details (credit card &amp; payment
+              methods cannot be edited by Admins; customer records are permanently preserved unless
+              explicitly deleted by Jack Hardy).
             </p>
           </div>
           <div className="text-xs font-extrabold text-amber-900 flex items-center gap-1.5">
@@ -870,6 +1377,25 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
         </div>
       </div>
 
+      {listInlineFeedback && (
+        <div className="px-5 pt-3">
+          <div
+            className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold flex items-center gap-2 ${
+              listInlineFeedback.type === 'success'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                : 'border-red-300 bg-red-50 text-red-900'
+            }`}
+          >
+            {listInlineFeedback.type === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-700" />
+            )}
+            <span>{listInlineFeedback.message}</span>
+          </div>
+        </div>
+      )}
+
       <div className="divide-y divide-slate-200 text-xs">
         {filteredRiders.length === 0 ? (
           <div className="p-6 text-center text-xs text-slate-500">
@@ -883,7 +1409,8 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
           </div>
         ) : (
           filteredRiders.map((r) => {
-            const isVip = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
+            const isVip = Boolean(r.isVip);
+            const isMjsdds = Boolean(r.mjsddsEnabled);
             const blocks = activeBlocksByRider.get(r.id) || [];
             const riderIsBlocked = isRiderCurrentlyBlocked(r);
             const isConfirmingDelete = confirmDeleteRiderId === r.id;
@@ -894,9 +1421,11 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                 className={`w-full flex flex-wrap items-center justify-between gap-4 px-5 py-4 transition-colors ${
                   riderIsBlocked
                     ? 'bg-red-50/35 hover:bg-red-50/75'
-                    : isVip
-                      ? 'bg-amber-50/25 hover:bg-amber-50/60'
-                      : 'bg-white hover:bg-blue-50/40'
+                    : isMjsdds
+                      ? 'bg-blue-50/35 hover:bg-blue-50/65'
+                      : isVip
+                        ? 'bg-amber-50/25 hover:bg-amber-50/60'
+                        : 'bg-white hover:bg-blue-50/40'
                 }`}
               >
                 <div className="flex items-start gap-3">
@@ -914,6 +1443,11 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                   <div className="space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-900">
                       <span>{r.name}</span>
+                      {isMjsdds && (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-blue-100 border border-blue-300 px-2 py-0.5 text-xs font-extrabold text-blue-900">
+                          MJSDDS · ${Number(r.mjsddsDiscountAmount || 0).toFixed(2)} (Jack Only)
+                        </span>
+                      )}
                       {isVip && (
                         <span className="inline-flex items-center gap-1 text-xs font-extrabold text-amber-800">
                           <Crown className="h-3.5 w-3.5 text-amber-600" />
@@ -969,17 +1503,38 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                     {togglingDiscountId === r.id
                       ? 'Saving...'
                       : isVip
-                        ? 'Discount Active'
-                        : 'Add Discount'}
+                        ? 'VIP Active'
+                        : 'Add VIP'}
                   </button>
                   <button
                     type="button"
                     onClick={() => openCustomerRecord(r)}
                     className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100 cursor-pointer"
                   >
-                    Edit Info
+                    {isJackMainAdmin ? 'Edit / MJSDDS' : 'Edit Info'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (listBlockOpenRiderId === r.id) {
+                        setListBlockOpenRiderId(null);
+                        setListBlockReason('');
+                      } else {
+                        setListBlockOpenRiderId(r.id);
+                        setListBlockReason('');
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer ${
+                      riderIsBlocked
+                        ? 'border-emerald-400 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                        : 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100'
+                    }`}
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    {riderIsBlocked ? 'Unblock Rider' : 'Block Rider'}
                   </button>
                   {canManageSensitiveActions &&
+                    isJackMainAdmin &&
                     (isConfirmingDelete ? (
                       <>
                         <button
@@ -1011,6 +1566,76 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
                       </button>
                     ))}
                 </div>
+
+                {/* Inline Block / Unblock Reason Drawer Directly on Each Rider Row */}
+                {listBlockOpenRiderId === r.id && (
+                  <div
+                    className={`w-full mt-2 rounded-xl border p-3 space-y-2 ${
+                      riderIsBlocked
+                        ? 'border-emerald-300 bg-emerald-50/80'
+                        : 'border-red-300 bg-red-50/80'
+                    }`}
+                  >
+                    <div
+                      className={`text-xs font-extrabold ${
+                        riderIsBlocked ? 'text-emerald-950' : 'text-red-950'
+                      }`}
+                    >
+                      {riderIsBlocked
+                        ? `Unblock ${r.name} & Restore System Access (Saved Permanently)`
+                        : `Block ${r.name} From Using the System (Saved Permanently)`}
+                    </div>
+                    {riderIsBlocked && r.blockReason && (
+                      <div className="text-[11px] text-red-900">
+                        <strong>Current Block Reason:</strong> {r.blockReason}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={listBlockReason}
+                        onChange={(e) => setListBlockReason(e.target.value)}
+                        placeholder={
+                          riderIsBlocked
+                            ? 'Enter reason for unblocking this rider...'
+                            : 'Enter reason for blocking this rider from the system...'
+                        }
+                        className="flex-1 min-w-[220px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setListBlockOpenRiderId(null);
+                          setListBlockReason('');
+                        }}
+                        className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={listBlockBusyId === r.id || listBlockReason.trim().length < 3}
+                        onClick={() =>
+                          riderIsBlocked
+                            ? void handlePermanentUnblockRider(r, listBlockReason, true)
+                            : void handlePermanentBlockRider(r, listBlockReason, true)
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold text-white disabled:opacity-40 cursor-pointer ${
+                          riderIsBlocked
+                            ? 'bg-emerald-700 hover:bg-emerald-800'
+                            : 'bg-red-700 hover:bg-red-800'
+                        }`}
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {listBlockBusyId === r.id
+                          ? 'Saving...'
+                          : riderIsBlocked
+                            ? 'Save Unblock'
+                            : 'Save Block'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })

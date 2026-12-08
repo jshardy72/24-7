@@ -1,5 +1,16 @@
 export const LIMITED_ADMIN_MAX_REFUND_DOLLARS = 25;
 
+export const ADMIN_ONLY_PROTOCOL_TITLE =
+  'Admin Only (Live Fleet, Scheduled Rides, Chat, Riders & ≤$25 Refunds)';
+
+export const ADMIN_ONLY_ALLOWED_CATEGORIES = [
+  'Live Fleet (Drivers Available & Queue Moving)',
+  'Scheduled Rides',
+  'Supervisor Chat',
+  'Riders',
+  `Transactions (Refunds up to $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)} max)`,
+] as const;
+
 export interface AdminIdentityLike {
   id?: string | null;
   name?: string | null;
@@ -32,11 +43,16 @@ export function isMandiAdmin(user?: AdminIdentityLike | null): boolean {
 }
 
 /**
- * Anyone labeled as Admin Only (including Gage, Alex, and any onboarded Admin Only account)
- * is strictly limited to:
- *  1) Live Fleet (including Drivers Available & Queue Moving override controls)
- *  2) Riders
- *  3) Transactions (refunds up to $25.00 only)
+ * Permanent Admin-Only Protocol (Gage Benner Standard):
+ * EVERY onboarded Admin-Only account (including Gage Benner and ALL future Admin-Only hires)
+ * is permanently limited exclusively to these 5 categories:
+ *  1) Live Fleet (Drivers Available & Queue Moving override controls)
+ *  2) Scheduled Rides (view all scheduled rides & trigger reminders)
+ *  3) Supervisor Chat
+ *  4) Riders (view/support — no sensitive account deletions/bans/VIP overrides)
+ *  5) Transactions (refunds up to $25.00 max)
+ * Admin-Only accounts never have access to Onboarding, Driver Checkout, Daily Totals, Payouts,
+ * Analytics, Admin Management, or Full Admin settings.
  */
 export function isLimitedChatRefundAdmin(user?: AdminIdentityLike | null): boolean {
   if (!user) return false;
@@ -94,7 +110,7 @@ export function getMaxRefundAmountForAdmin(user?: AdminIdentityLike | null): num
 export function getAdminPermissionSummary(user?: AdminIdentityLike | null): string {
   if (!user) return 'Admin';
   if (isLimitedChatRefundAdmin(user)) {
-    return `Admin Only · Live Fleet, Riders & Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)}`;
+    return `Admin Only · Live Fleet, Scheduled Rides, Supervisor Chat, Riders & Refunds ≤ $${LIMITED_ADMIN_MAX_REFUND_DOLLARS.toFixed(2)}`;
   }
   if (isFullAdminAccount(user)) {
     return 'Full Admin · All Admin Responsibilities';

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { getSessionRequestHeaders } from '../utils/sessionHeaders';
 import {
   AlertTriangle,
   Car,
@@ -109,7 +110,7 @@ export const DriverAuthGate: React.FC<DriverAuthGateProps> = ({
       const res = await fetch('/api/auth/driver-login', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getSessionRequestHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ phone: phone.trim(), identifier: phone.trim(), password }),
       });
       const data = await res.json();

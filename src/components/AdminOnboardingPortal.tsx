@@ -400,6 +400,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
     try {
       const resp = await fetch(`/api/admin/staff/${encodeURIComponent(entry.user.id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${authToken}`,
         },
@@ -445,6 +446,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
     try {
       const resp = await fetch('/api/admin/my-profile', {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -527,6 +529,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
 
       const resp = await fetch('/api/admin/drivers/onboard', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -571,6 +574,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
             ? 'Driver & Admin'
             : '';
 
+      await onRefresh();
       let backedUpToCloud = false;
       if (isCloudAdminVerified && savedId) {
         backedUpToCloud = await saveCloudStaffRecord({
@@ -633,7 +637,6 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
         vipRidesApproved: false,
         vipOnly: false,
       });
-      await onRefresh();
       setScreen('existing');
       const wentToBlocked = Boolean(data.docsExpiredLocked);
       setDriverTab(wentToBlocked ? 'blocked' : 'current');
@@ -694,6 +697,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
 
       const resp = await fetch(`/api/admin/staff/${encodeURIComponent(selectedEntry.user.id)}`, {
         method: 'PATCH',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -707,6 +711,8 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
         onError(msg);
         return;
       }
+
+      await onRefresh();
 
       if (isCloudAdminVerified && selectedEntry.user.id !== 'admin-2') {
         const isAdminAcc =
@@ -768,7 +774,6 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
         });
       }
 
-      await onRefresh();
       onNotice(
         `Saved updates for ${editDraft.name.trim()} (${CLASSIFICATION_LABELS[editDraft.classification]}).`
       );
@@ -1206,7 +1211,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                       <div className="text-[11px] text-amber-900">
                         {isAutoVipPhone
                           ? 'Automatically enabled for Jack & Mandi. All VIP rides pay 100% to driver (gas offset) with company-assumed fees.'
-                          : 'Receives both Regular and VIP rides. All VIP rides pay 100% to driver (gas offset) with $0 company/booking/card fees.'}
+                          : 'Receives both Regular and VIP rides. All VIP rides pay 100% to driver (gas offset) with $0 company & card fees.'}
                       </div>
                     </div>
                   </label>
@@ -1237,7 +1242,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                         VIP Only
                       </div>
                       <div className="text-[11px] text-amber-900">
-                        ONLY dispatches VIP rides to this driver (100% paid to driver for gas; company assumes booking &amp; card fees for charity).
+                        ONLY dispatches VIP rides to this driver (100% paid to driver for gas; company assumes card fees for charity).
                       </div>
                     </div>
                   </label>
@@ -1791,7 +1796,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                       {
                         value: 'admin_only' as const,
                         label: 'Admin Only',
-                        hint: 'No DL, insurance, vehicle, or plate required',
+                        hint: 'Permanent limited access (Gage Benner protocol): Live Fleet, Scheduled Rides, Chat, Riders & ≤$25 Refunds',
                       },
                       {
                         value: 'driver_and_admin' as const,
@@ -1824,6 +1829,21 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                     );
                   })}
                 </div>
+                {newClassification === 'admin_only' && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-[11px] text-amber-950 space-y-1">
+                    <div className="font-extrabold">
+                      Permanent Admin-Only Access Protocol (Gage Benner Standard)
+                    </div>
+                    <p className="leading-relaxed">
+                      Every onboarded <strong>Admin Only</strong> account is permanently restricted
+                      exclusively to: <strong>Live Fleet (Drivers Available &amp; Queue Moving)</strong>,{' '}
+                      <strong>Scheduled Rides</strong>, <strong>Supervisor Chat</strong>,{' '}
+                      <strong>Riders</strong>, and <strong>Transactions (Refunds up to $25.00 max)</strong>.
+                      No access to Onboarding, Driver Checkout, Daily Totals, Payouts, Analytics, or
+                      Full Admin controls.
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* CORE IDENTITY FIELDS (ALL CLASSIFICATIONS) */}
@@ -2180,7 +2200,7 @@ export const AdminOnboardingPortal: React.FC<AdminOnboardingPortalProps> = ({
                             VIP Only
                           </div>
                           <div className="text-[11px] text-amber-900">
-                            ONLY dispatches VIP rides to this driver (100% paid to driver for gas; company assumes booking &amp; card fees for charity).
+                            ONLY dispatches VIP rides to this driver (100% paid to driver for gas; company assumes card fees for charity).
                           </div>
                         </div>
                       </label>

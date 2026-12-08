@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
+import { getSessionRequestHeaders } from '../utils/sessionHeaders';
 
 export interface SafeRefreshOptions {
   activeTokens: string[];
-  workspace: 'rider' | 'driver' | 'admin';
+  workspace: 'home' | 'rider' | 'driver' | 'admin';
 }
 
 /**
@@ -172,9 +173,9 @@ export function useAppUpdate(enabledForNotifications: boolean) {
             fetch('/api/auth/keep-alive', {
               method: 'POST',
               credentials: 'same-origin',
-              headers: {
+              headers: getSessionRequestHeaders({
                 Authorization: `Bearer ${tok}`,
-              },
+              }),
             }).catch(() => {
               // Best-effort flush
             })
@@ -185,7 +186,11 @@ export function useAppUpdate(enabledForNotifications: boolean) {
       // 2. Preserve current workspace (?app=driver / ?app=admin / ?app=rider) in URL so refresh returns right back here
       try {
         const url = new URL(window.location.href);
-        url.searchParams.set('app', workspace);
+        if (workspace === 'home') {
+          url.searchParams.delete('app');
+        } else {
+          url.searchParams.set('app', workspace);
+        }
         window.history.replaceState(null, '', url.pathname + url.search + url.hash);
       } catch {
         // Non-fatal

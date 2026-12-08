@@ -21,6 +21,7 @@ import type {
 interface AdminTransactionsPanelProps {
   authToken: string;
   isMainAdmin: boolean;
+  businessDate?: string;
   maxRefundAmount?: number | null;
   range: AdminTransactionRange;
   onChangeRange: (nextRange: AdminTransactionRange) => void;
@@ -61,12 +62,13 @@ function formatTypeLabel(type: AdminTransactionType): string {
 export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
   authToken,
   isMainAdmin,
+  businessDate,
   maxRefundAmount = null,
   range,
   onChangeRange,
   onRefundIssued,
 }) => {
-  const effectiveRange: AdminTransactionRange = isMainAdmin ? range : '90d';
+  const effectiveRange: AdminTransactionRange = !isMainAdmin && range === '12m' ? '90d' : range;
 
   const [data, setData] = useState<AdminTransactionsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -105,7 +107,7 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
 
   useEffect(() => {
     void loadTransactions();
-  }, [loadTransactions]);
+  }, [loadTransactions, businessDate]);
 
   const filteredTransactions = useMemo(() => {
     const list = data?.transactions || [];
@@ -212,25 +214,42 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Header with 90-Day Transactions button (both admins) & ALL Transactions 12-Month button (Main Admin only) */}
+      {/* Header with Daily Rides (Today), 90-Day Transactions (both admins) & ALL Transactions 12-Month (Main Admin only) */}
       <div className="rounded-2xl border border-slate-200 bg-white px-5 py-4 flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
             <Receipt className="h-4 w-4 text-slate-700" />
             <h2 className="text-base font-extrabold tracking-tight text-slate-900">
-              {effectiveRange === '12m'
-                ? 'ALL Transactions History — Up to 12 Months (Main Admin Archive)'
-                : '90-Day Transactions History'}
+              {effectiveRange === 'daily'
+                ? `Daily Rides & Current Transactions — ${data?.businessDate || businessDate || 'Today'} (00:00–23:59)`
+                : effectiveRange === '12m'
+                  ? 'ALL Transactions History — Up to 12 Months (Main Admin Archive)'
+                  : '90-Day Transactions History'}
             </h2>
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
-            {effectiveRange === '12m'
-              ? 'Includes active 90-day transactions plus backend-archived history up to 12 months (Main Admin only).'
-              : 'All transactions by date & time with unique transaction numbers for research and instant refunds (up to 90 days; older records archived on backend for Main Admin).'}
+            {effectiveRange === 'daily'
+              ? "Shows ONLY the current business day at hand plus safeguarded scheduled rides. Scheduled rides never disappear before completion and move to 90-Day & 12-Month Transaction History at 00:00 after the scheduled ride's business day (never purged)."
+              : effectiveRange === '12m'
+                ? 'Includes all preserved daily ride records & settlements up to 12 months (Main Admin only; never purged).'
+                : 'Preserved daily ride records, refunds & settlements from the past 90 days (older records move to the 12-month archive for Main Admin).'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onChangeRange('daily')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
+              effectiveRange === 'daily'
+                ? 'border-emerald-700 bg-emerald-700 text-white'
+                : 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+            }`}
+          >
+            <Receipt className="h-3.5 w-3.5" />
+            Daily Rides (Today)
+          </button>
+
           <button
             type="button"
             onClick={() => onChangeRange('90d')}
@@ -300,9 +319,11 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
             {data?.totalCount ?? 0}
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
-            {effectiveRange === '12m'
-              ? `${data?.archivedCount ?? 0} from >90d backend archive`
-              : 'Past 90 days active ledger'}
+            {effectiveRange === 'daily'
+              ? `Current business day (${data?.businessDate || businessDate || 'Today'}) · resets at 00:00`
+              : effectiveRange === '12m'
+                ? `${data?.archivedCount ?? 0} from >90d backend archive`
+                : 'Past 90 days preserved ledger'}
           </div>
         </div>
         <div className="px-5 py-4">
@@ -407,8 +428,10 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
             Transaction Ledger ({filteredTransactions.length} matching)
           </h3>
           <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-            Showing up to {effectiveRange === '12m' ? '12 months (365 days)' : '90 days'} · Sorted
-            by date &amp; time
+            {effectiveRange === 'daily'
+              ? `Current Business Day (${data?.businessDate || businessDate || 'Today'} · 00:00–23:59)`
+              : `Showing up to ${effectiveRange === '12m' ? '12 months (365 days)' : '90 days'}`}{' '}
+            · Sorted by date &amp; time
           </span>
         </div>
 
@@ -420,9 +443,15 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
           </div>
         ) : filteredTransactions.length === 0 ? (
           <div className="p-10 text-center">
-            <p className="text-sm font-bold text-slate-700">No transactions match this filter.</p>
+            <p className="text-sm font-bold text-slate-700">
+              {effectiveRange === 'daily' && !searchQuery && typeFilter === 'all'
+                ? `No current transactions recorded yet for business day ${data?.businessDate || businessDate || 'today'} (00:00–23:59).`
+                : 'No transactions match this filter.'}
+            </p>
             <p className="mt-1 text-xs text-slate-500">
-              Try clearing your search filter or switching date windows.
+              {effectiveRange === 'daily'
+                ? 'Previous business days roll off at 00:00 Eastern Time and remain preserved in 90-Day & 12-Month Transaction History.'
+                : 'Try clearing your search filter or switching date windows.'}
             </p>
           </div>
         ) : (

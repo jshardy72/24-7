@@ -7,34 +7,86 @@ export const DOWNTOWN_MANSFIELD = {
   lng: -82.5122,
 };
 
+// Section 1.0: Pickup and Drop-Off Fees (measured from Downtown Mansfield; applied separately to pickup and drop-off)
+// - 0 to 30 miles: $0
+// - More than 30 up to 45 miles: $15
+// - More than 45 miles: $25
 export const SERVICE_RADIUS_MILES = 30;
-export const IN_ZONE_MILEAGE_RATE = 1.25; // Req 50: $1.25/mi inside 30-mile radius from Downtown Mansfield, Ohio, USA
-export const OUT_ZONE_MILEAGE_RATE = 1.50; // Req 50: $1.50/mi outside 30-mile radius from Downtown Mansfield, Ohio, USA
-export const TIME_RATE_PER_MIN = 0.50; // Req 1: $0.50/min
-export const WAIT_RATE_PER_MIN = 0.75; // Req 27/33/41/43: $0.75/min after 5 free minutes
-export const FREE_WAIT_MINUTES = 5;
-export const BOOKING_FEE = 3.50; // $3.50 flat booking fee (100% Company)
-export const CARD_PROCESSING_FEE_RATE = 0.045; // 4.5% Credit Card/Debit Card processing fee (100% Company)
-export const CASH_PAYOUT_ATM_FEE = 5.00; // Req 41: $5.00 ATM fee deducted from credit when requesting cash
-export const DRIVER_BASE_SPLIT = 0.70; // Req 18/50: 70% Driver
-export const COMPANY_BASE_SPLIT = 0.30; // Req 18/50: 30% Company
-export const DISCOUNT_RATE = 0.50; // 50% rate after 30 miles for Admin-verified Senior or Veteran accounts
-export const SENIOR_VETERAN_FLAT_FARE = 10.00; // $10 flat charge for first 30 miles (100% goes to Driver)
-export const SENIOR_VETERAN_FLAT_MILES = 30; // First 30 miles covered by $10 flat charge
-export const SENIOR_VETERAN_AFTER_30_MULTIPLIER = 0.50; // 50% of per-mile & dropoff zone fee after 30 miles
+export const LONG_DISTANCE_PERIMETER_MAX_MILES = 45;
+export const EXTENDED_PERIMETER_MIN_MILES = 45.01;
+export const LONG_DISTANCE_PERIMETER_FEE = 15.00;
+export const EXTENDED_PERIMETER_FEE = 25.00;
 
-export const DRIVER_IN_RANGE_CANCEL_FEE = 15.00; // Req 56: $15 no-show in-range (70% driver / 30% company)
-export const NO_CHILD_SEAT_ARRIVAL_FEE = 50.00; // $50 flat fee when attempting to enter vehicle without a car seat after driver arrival (75% driver / 25% company)
-export const DRIVER_OUT_RANGE_CANCEL_BASE = 50.00; // Req 60: $50 + pickup fee (90% driver / 10% company)
-export const DRIVER_OUT_RANGE_VIP_CANCEL_FEE = 25.00; // VIP out-of-range no-show: $25.00 flat (100% driver / $0 company)
-export const RIDER_EARLY_CANCEL_FEE = 7.50; // $7.50 if rider cancels within 5 min after acceptance before arrival (70% driver / 30% company)
-export const RIDER_LATE_CANCEL_FEE = 10.00; // Req 56: $10 if rider cancels >5 min after acceptance before arrival (70% driver / 30% company)
+// Section 2.0: Ride Rates and Other Charges
+export const DISTANCE_RATE_PER_MILE = 1.75;
+export const IN_ZONE_MILEAGE_RATE = 1.75; // Kept for backwards compatibility across imports
+export const OUT_ZONE_MILEAGE_RATE = 1.75; // Kept for backwards compatibility across imports
+export const TIME_RATE_PER_MIN = 0.60;
+export const WAIT_RATE_PER_MIN = 0.75; // Unchanged: $0.75/min after 5 free minutes
+export const FREE_WAIT_MINUTES = 5;
+export const BOOKING_FEE = 0.00; // Booking fee removed ($0.00)
+export const CAR_SEAT_FEE = 50.00; // $50.00 added automatically when car seat option is checked — no exceptions (70% Driver / 30% Company)
+export const CARD_PROCESSING_FEE_RATE = 0.0; // 0% on all credit/debit card transactions
+export const CASH_PAYOUT_ATM_FEE = 5.00;
+
+// Section 4.0: Payment Split Between Driver and Company
+export const DRIVER_BASE_SPLIT = 0.70;
+export const COMPANY_BASE_SPLIT = 0.30;
+
+// Admin-checked VIP Senior / Veteran pricing constants
+export const DISCOUNT_RATE = 0.50;
+export const SENIOR_VETERAN_FLAT_FARE = 10.00;
+export const SENIOR_VETERAN_FLAT_MILES = 20;
+export const SENIOR_VETERAN_AFTER_30_MULTIPLIER = 0.50;
+
+// Section 3.0: Cancellations and No-Shows
+export const RIDER_CANCEL_FREE_WINDOW_MINUTES = 5;
+export const RIDER_CANCEL_FEE_WITHIN_30_MI = 10.00;
+export const RIDER_CANCEL_FEE_30_TO_45_MI = 20.00;
+export const RIDER_CANCEL_FEE_OVER_45_MI = 35.00;
+export const AFTER_ARRIVAL_CANCEL_RATE = 0.90; // 90% of estimated fare (distance * $1.75 + time * $0.60)
+export const NO_SHOW_FEE_RATE = 0.75; // 75% of estimated fare (distance * $1.75 + time * $0.60)
+export const MID_RIDE_CANCEL_FEE = 50.00; // $50.00 flat (70% Driver / 30% Company)
+export const NO_CHILD_SEAT_ARRIVAL_FEE = 50.00; // $50.00 flat (70% Driver / 30% Company)
+
+// Legacy constant aliases kept so existing references compile cleanly
+export const DRIVER_IN_RANGE_CANCEL_FEE = RIDER_CANCEL_FEE_WITHIN_30_MI;
+export const DRIVER_OUT_RANGE_CANCEL_BASE = MID_RIDE_CANCEL_FEE;
+export const DRIVER_OUT_RANGE_VIP_CANCEL_FEE = 25.00;
+export const RIDER_EARLY_CANCEL_FEE = 0.00;
+export const RIDER_LATE_CANCEL_FEE = RIDER_CANCEL_FEE_WITHIN_30_MI;
+
+// Section 5.0 & 6.0: Official Rider Notices
+export const DRIVER_CASH_LIMIT_NOTICE =
+  'Drivers carry less than $20 in cash at all times (two $5 bills and ten $1 bills for change).';
+export const CASH_ROUNDING_NOTICE =
+  'All cash, credit card, and debit card transactions are rounded to the nearest whole dollar ($0.50 or more rounds up; $0.49 or less rounds down), with 0% card processing fee.';
+export const RIDER_VIDEO_RECORDING_NOTICE =
+  'Most cars have video and audio recording, and entering the vehicle counts as consent. Videos will NEVER be posted online — they are used only for driver safety and as proof if a crime is committed.';
+export const RIDER_NO_FACIAL_COVERINGS_NOTICE =
+  'No facial coverings are allowed in the ride at any time.';
+export const RIDER_KEEP_APP_OPEN_NOTICE =
+  'Keep the Rider App open until the ride is finished so you receive notifications, such as your driver’s arrival.';
 
 export const COMPANY_CONTACT_PHONE = '863-614-3476';
 export const HIDDEN_ADMIN_CHAT_RELAY = '863-614-3476';
 export const JACK_HARDY_PHONE = '614-512-4390';
+export const JACK_HARDY_USER_ID = 'admin-2';
 export const REQUESTED_DRIVER_RESPONSE_WINDOW_MINUTES = 30;
 export const SUPERVISOR_VET_SR_DRIVER_IDS = ['admin-1', 'admin-2'] as const;
+
+export function isJackHardyDriver(driver?: {
+  userId?: string | null;
+  phone?: string | null;
+} | null): boolean {
+  if (!driver) return false;
+  if (driver.userId === JACK_HARDY_USER_ID) return true;
+  if (driver.phone) {
+    const digits = driver.phone.replace(/\D/g, '').slice(-10);
+    if (digits === '6145124390') return true;
+  }
+  return false;
+}
 
 export function isSupervisorVetSrDriver(driverId?: string | null, phone?: string | null): boolean {
   if (driverId === 'admin-1' || driverId === 'admin-2') return true;
@@ -52,7 +104,6 @@ export function isDriverRegularQueueEligible(driver?: {
   vipOnly?: boolean | number | null;
 } | null): boolean {
   if (!driver) return false;
-  // Drivers marked "VIP Only" NEVER receive regular rides — ONLY VIP rides
   if (Boolean(driver.vipOnly)) return false;
   if (isSupervisorVetSrDriver(driver.userId, driver.phone)) return true;
   if (driver.regularRidesApproved === undefined || driver.regularRidesApproved === null) {
@@ -70,11 +121,8 @@ export function isDriverVipQueueEligible(driver?: {
   vetSrApproved?: boolean | number | null;
 } | null): boolean {
   if (!driver) return false;
-  // Drivers marked "VIP Only" are ALWAYS eligible for VIP rides (and ONLY VIP rides)
   if (Boolean(driver.vipOnly)) return true;
-  // Jack Hardy (6145124390) and Mandi Bonnette (8636143476) are ALWAYS automatically eligible for VIP rides
   if (isSupervisorVetSrDriver(driver.userId, driver.phone)) return true;
-  // All other drivers MUST have BOTH Driver (regular) AND VIP Rides checked in Driver Onboarding
   const hasDriverCheck = isDriverRegularQueueEligible(driver);
   const hasVipCheck = Boolean(driver.vipRidesApproved ?? driver.vetSrApproved);
   return hasDriverCheck && hasVipCheck;
@@ -91,11 +139,21 @@ export function isDriverVetSrEligible(driver?: {
   return isDriverVipQueueEligible(driver);
 }
 
-export function isVipRideRecord(ride?: {
-  isVipRide?: boolean | number | null;
+export function isMjsddsRideRecord(ride?: {
+  isMjsddsRide?: boolean | number | null;
   discountType?: string | null;
 } | null): boolean {
   if (!ride) return false;
+  return Boolean(ride.isMjsddsRide) || ride.discountType === 'mjsdds';
+}
+
+export function isVipRideRecord(ride?: {
+  isVipRide?: boolean | number | null;
+  isMjsddsRide?: boolean | number | null;
+  discountType?: string | null;
+} | null): boolean {
+  if (!ride) return false;
+  if (isMjsddsRideRecord(ride)) return false;
   return (
     Boolean(ride.isVipRide) ||
     ride.discountType === 'vip' ||
@@ -115,10 +173,15 @@ export function canDriverReceiveRide(
   } | null | undefined,
   ride: {
     isVipRide?: boolean | number | null;
+    isMjsddsRide?: boolean | number | null;
     discountType?: string | null;
   } | null | undefined
 ): boolean {
   if (!driver || !ride) return false;
+  // MJSDDS rides: 100% dispatched exclusively to Jack Hardy ONLY
+  if (isMjsddsRideRecord(ride)) {
+    return isJackHardyDriver(driver);
+  }
   if (isVipRideRecord(ride)) {
     return isDriverVipQueueEligible(driver);
   }
@@ -136,10 +199,6 @@ export interface AirportPreset {
   lng: number;
 }
 
-/**
- * The ONLY presets allowed on the Rider App main screen (Apple & Android):
- * John Glenn Columbus International Airport (CMH) and Cleveland Hopkins International Airport (CLE).
- */
 export const AIRPORT_PRESETS: readonly AirportPreset[] = [
   {
     code: 'CMH',
@@ -204,56 +263,56 @@ export const PRESET_LOCATIONS: PresetLocation[] = [
     category: 'mansfield',
   },
   {
-    label: 'Ashland University (In 30mi)',
+    label: 'Ashland University (0–30 mi)',
     address: '401 College Ave, Ashland, OH 44805',
     lat: 40.8617,
     lng: -82.3237,
     category: 'regional',
   },
   {
-    label: 'Shelby, OH (In 30mi)',
+    label: 'Shelby, OH (0–30 mi)',
     address: '43 W Main St, Shelby, OH 44875',
     lat: 40.8814,
     lng: -82.6618,
     category: 'regional',
   },
   {
-    label: 'Medina, OH (Out of 30mi — Ex. 2)',
+    label: 'Medina, OH (>30–45 mi)',
     address: '132 N Elmwood Ave, Medina, OH 44256',
     lat: 41.1384,
     lng: -81.8638,
     category: 'out_of_zone',
   },
   {
-    label: 'Columbus Airport — CMH (Out of 30mi)',
+    label: 'Columbus Airport — CMH (>45 mi)',
     address: '4600 International Gateway, Columbus, OH 43219',
     lat: 39.9980,
     lng: -82.8919,
     category: 'out_of_zone',
   },
   {
-    label: 'Mentor, OH (Out of 30mi — Ex. 1)',
+    label: 'Mentor, OH (>45 mi)',
     address: '8500 Civic Center Blvd, Mentor, OH 44060',
     lat: 41.6662,
     lng: -81.3396,
     category: 'out_of_zone',
   },
   {
-    label: 'Lakewood, OH (Out of 30mi — Ex. 1)',
+    label: 'Lakewood, OH (>45 mi)',
     address: '12650 Detroit Ave, Lakewood, OH 44107',
     lat: 41.4820,
     lng: -81.7982,
     category: 'out_of_zone',
   },
   {
-    label: 'Cleveland Hopkins Airport — CLE (Ex. 3)',
+    label: 'Cleveland Hopkins Airport — CLE (>45 mi)',
     address: '5300 Riverside Dr, Cleveland, OH 44135',
     lat: 41.4117,
     lng: -81.8498,
     category: 'out_of_zone',
   },
   {
-    label: 'Dayton, OH Downtown (Ex. 3)',
+    label: 'Dayton, OH Downtown (>45 mi)',
     address: '101 W Third St, Dayton, OH 45402',
     lat: 39.7589,
     lng: -84.1916,
@@ -266,17 +325,105 @@ export function round2(val: number): number {
 }
 
 /**
+ * Nearest Whole-Dollar Rounding Rule (Applies to ALL Cash, Credit Card, and Debit Card transactions):
+ * 50 cents or more rounds UP to the next dollar; 49 cents or less rounds DOWN.
+ */
+export function roundToNearestDollar(amountDollars: number): number {
+  const safe = round2(Math.max(0, Number.isFinite(amountDollars) ? amountDollars : 0));
+  const totalCents = Math.round(safe * 100);
+  const wholeDollars = Math.floor(totalCents / 100);
+  const remainderCents = totalCents % 100;
+  return remainderCents >= 50 ? wholeDollars + 1 : wholeDollars;
+}
+
+/**
+ * Alias kept for backwards compatibility across imports; applies nearest-dollar rounding
+ * ($0.50+ rounds UP, $0.49 or less rounds DOWN).
+ */
+export function roundCashToNearestDollar(amountDollars: number): number {
+  return roundToNearestDollar(amountDollars);
+}
+
+/**
+ * Section 4.0: 70/30 Whole-Dollar Split (Driver 70% / Company 30%)
+ * - Driver receives 70% rounded to the nearest whole dollar ($0.50+ rounds UP; $0.49 or less rounds DOWN).
+ * - Company receives the exact remainder (30% rounded to complement) so driverShare + companyShare === totalDollars.
+ *
+ * Examples:
+ * - $9.00 fare -> 70% = $6.30 -> Driver = $6.00, Company = $3.00
+ * - $10.00 fare -> 70% = $7.00 -> Driver = $7.00, Company = $3.00
+ * - $18.00 fare -> 70% = $12.60 -> Driver = $13.00, Company = $5.00
+ */
+export function split7030(totalDollars: number): { driverShare: number; companyShare: number } {
+  const safeTotal = round2(Math.max(0, Number.isFinite(totalDollars) ? totalDollars : 0));
+  const exactDriver = round2(safeTotal * DRIVER_BASE_SPLIT);
+  const driverShare = Math.min(safeTotal, roundToNearestDollar(exactDriver));
+  const companyShare = round2(Math.max(0, safeTotal - driverShare));
+  return {
+    driverShare,
+    companyShare,
+  };
+}
+
+/**
+ * Requirement 6 & 8 (Section 3.0):
+ * Estimated fare for after-arrival (90%) and no-show (75%) cancellation charges:
+ * distanceMiles * $1.75 + durationMinutes * $0.60
+ */
+export function calculateEstimatedTripFare(distanceMiles: number, durationMinutes: number): number {
+  const safeMiles = Math.max(0, Number.isFinite(distanceMiles) ? distanceMiles : 0);
+  const safeMinutes = Math.max(0, Number.isFinite(durationMinutes) ? durationMinutes : 0);
+  return round2(safeMiles * DISTANCE_RATE_PER_MILE + safeMinutes * TIME_RATE_PER_MIN);
+}
+
+/**
  * Authoritative Daily Driver Payout & Total Board Formula:
- *   Credit Cards + Tips - Cash = Net
+ *   Credit Cards (70% of card fares minus tips) + Card Tips (100%) − Cash Owed to Company (30% of cash fares minus tips) = Net
  * - Negative (< 0): Cash owed to Admins
  * - Positive (> 0): Owed to Driver for Admin payout
  */
 export function calculateDriverDailyNet(
   creditCards: number,
   tips: number,
-  cash: number
+  cashOwedToCompany: number
 ): number {
-  return round2(Number(creditCards || 0) + Number(tips || 0) - Number(cash || 0));
+  return round2(Number(creditCards || 0) + Number(tips || 0) - Number(cashOwedToCompany || 0));
+}
+
+/**
+ * Cash Owed to Company / Admins on a Cash Ride:
+ * On cash rides, the driver keeps their 70% share of the fare (minus tips) plus 100% of any cash tip in hand.
+ * Only the Company's 30% share of the fare minus tips (plus 30% of any $50 car seat fee; $0 on VIP without car seat
+ * and $0 on MJSDDS rides) is owed to the Company/Admins and subtracted from Credit Cards + Card Tips.
+ *
+ * Example: $10.00 fare + $5.00 tip = $15.00 total cash collected ->
+ *   Company owed = 30% of $10.00 = $3.00 (subtracted from Credit Cards + Tips);
+ *   Driver keeps = 70% of $10.00 ($7.00) + $5.00 tip = $12.00.
+ */
+export function calculateCashOwedToCompany(params: {
+  paymentMethod: 'card' | 'cash';
+  companyShare?: number | null;
+  totalFare?: number;
+  tipAmount?: number;
+  discountType?: string | null;
+  carSeatFee?: number;
+}): number {
+  if (params.paymentMethod !== 'cash') return 0;
+  if (isMjsddsRideRecord({ discountType: params.discountType })) return 0;
+  if (isVipRideRecord({ discountType: params.discountType })) {
+    return split7030(params.carSeatFee || 0).companyShare;
+  }
+  if (
+    typeof params.companyShare === 'number' &&
+    Number.isFinite(params.companyShare) &&
+    params.companyShare >= 0
+  ) {
+    return round2(params.companyShare);
+  }
+  const total = round2(Math.max(0, Number(params.totalFare || 0)));
+  const tip = round2(Math.max(0, Number(params.tipAmount || 0)));
+  const fareMinusTips = round2(Math.max(0, total - tip));
+  return split7030(fareMinusTips).companyShare;
 }
 
 export function normalizeAddress(address: string): string {
@@ -307,10 +454,6 @@ export function haversineMiles(
   return R * c;
 }
 
-/**
- * Regional Ohio & US ZIP-code centroids used alongside street address matching
- * whenever live Google Maps Geocoding is unavailable or offline.
- */
 export const ZIP_CODE_CENTROIDS: Record<string, { lat: number; lng: number; city: string; state: string }> = {
   '44901': { lat: 40.7591, lng: -82.5122, city: 'Mansfield', state: 'OH' },
   '44902': { lat: 40.7591, lng: -82.5122, city: 'Mansfield', state: 'OH' },
@@ -362,11 +505,36 @@ export function combineStreetAndZip(street: string, zip: string): string {
   return `${cleanStreet}, ${cleanZip}`;
 }
 
-/**
- * Deterministic coordinate geocoder for manually typed addresses when Google Geocoding
- * is unavailable or offline. Recognizes 5-digit ZIP codes, Ohio cities/presets, and hashes
- * custom street numbers cleanly within the matching ZIP or Mansfield metro grid.
- */
+export function combineHouseStreetZip(houseNumber: string, street: string, zip: string): string {
+  const cleanHouse = String(houseNumber || '').trim();
+  const cleanStreet = String(street || '').trim();
+  const cleanZip = String(zip || '').replace(/[^\d-]/g, '').slice(0, 10).trim();
+  const streetPart = [cleanHouse, cleanStreet].filter(Boolean).join(' ').trim();
+  return combineStreetAndZip(streetPart, cleanZip);
+}
+
+export function parseHouseStreetZip(fullAddress: string): {
+  houseNumber: string;
+  street: string;
+  zip: string;
+} {
+  const trimmed = String(fullAddress || '').trim();
+  if (!trimmed) return { houseNumber: '', street: '', zip: '' };
+  const zip = extractZipCode(trimmed);
+  const withoutZip = zip
+    ? trimmed.replace(new RegExp(`[\\s,]*${zip}(?:-\\d{4})?\\s*$`), '').trim()
+    : trimmed;
+  const match = withoutZip.match(/^(\d+[A-Za-z0-9-]*)\s+(.+)$/);
+  if (match) {
+    return {
+      houseNumber: match[1].trim(),
+      street: match[2].replace(/,\s*$/, '').trim(),
+      zip,
+    };
+  }
+  return { houseNumber: '', street: withoutZip.replace(/,\s*$/, '').trim(), zip };
+}
+
 export function resolveAddressCoordinates(address: string): {
   lat: number;
   lng: number;
@@ -384,7 +552,6 @@ export function resolveAddressCoordinates(address: string): {
     return { lat: DOWNTOWN_MANSFIELD.lat, lng: DOWNTOWN_MANSFIELD.lng };
   }
 
-  // Deterministic micro-offset derived from street string so distinct houses in the same ZIP resolve distinctly
   let hash = 0;
   for (let i = 0; i < lower.length; i++) {
     hash = (hash * 31 + lower.charCodeAt(i)) % 10000;
@@ -392,7 +559,6 @@ export function resolveAddressCoordinates(address: string): {
   const smallLatOffset = ((hash % 100) / 100 - 0.5) * 0.022;
   const smallLngOffset = (Math.floor(hash / 100) / 100 - 0.5) * 0.028;
 
-  // 1. Check 5-digit ZIP code centroid first
   const zip = extractZipCode(address);
   if (zip && ZIP_CODE_CENTROIDS[zip]) {
     const base = ZIP_CODE_CENTROIDS[zip];
@@ -426,7 +592,6 @@ export function resolveAddressCoordinates(address: string): {
     return { lat: 40.3934, lng: -82.4857 };
   }
 
-  // Deterministic offset inside Mansfield, OH for manually typed local street addresses
   const latOffset = ((hash % 100) / 100 - 0.5) * 0.08;
   const lngOffset = (Math.floor(hash / 100) / 100 - 0.5) * 0.1;
   return {
@@ -435,9 +600,6 @@ export function resolveAddressCoordinates(address: string): {
   };
 }
 
-/**
- * Estimates road miles & traffic-adjusted minutes between two points.
- */
 export function estimateLegMetrics(
   lat1: number,
   lng1: number,
@@ -446,94 +608,57 @@ export function estimateLegMetrics(
 ): { miles: number; minutes: number } {
   const straight = haversineMiles(lat1, lng1, lat2, lng2);
   const miles = Math.max(0.8, round2(straight * 1.22));
-  // Local streets avg ~27mph; regional roads ~38–48mph; Ohio interstate >30mi avg ~60mph
   const avgSpeedMph = miles > 30 ? 60 : miles > 15 ? 48 : miles > 8 ? 38 : 27;
-  const trafficFactor = miles > 30 ? 1.08 : 1.12; // Normal daytime Mansfield/Ohio traffic
+  const trafficFactor = miles > 30 ? 1.08 : 1.12;
   const minutes = Math.max(4, Math.round((miles / avgSpeedMph) * 60 * trafficFactor));
   return { miles, minutes };
 }
 
 /**
- * Splits a leg's estimated road miles into miles inside vs. outside the 30-mile
- * radius from Downtown Mansfield, plus tracks which miles fall after cumulative
- * trip mile 30 (for VIP / Senior / Veteran over-30 pricing).
+ * Section 1.0 Pickup and Drop-Off Fees (measured from Downtown Mansfield):
+ * - 0 to 30 miles: $0
+ * - More than 30 up to 45 miles: $15
+ * - More than 45 miles: $25
  */
-function sampleLegZoneMiles(
-  lat1: number,
-  lng1: number,
-  lat2: number,
-  lng2: number,
-  legMiles: number,
-  cumulativeMilesBeforeLeg: number
-): {
-  inZoneMiles: number;
-  outZoneMiles: number;
-  extraInZoneOver30: number;
-  extraOutZoneOver30: number;
-} {
-  const STEPS = 200;
-  const stepMiles = legMiles / STEPS;
-  let inZoneMiles = 0;
-  let outZoneMiles = 0;
-  let extraInZoneOver30 = 0;
-  let extraOutZoneOver30 = 0;
-
-  for (let s = 0; s < STEPS; s++) {
-    const t = (s + 0.5) / STEPS;
-    const lat = lat1 + (lat2 - lat1) * t;
-    const lng = lng1 + (lng2 - lng1) * t;
-    const distFromCenter = haversineMiles(
-      DOWNTOWN_MANSFIELD.lat,
-      DOWNTOWN_MANSFIELD.lng,
-      lat,
-      lng
-    );
-    const isInside = distFromCenter <= SERVICE_RADIUS_MILES;
-    if (isInside) {
-      inZoneMiles += stepMiles;
-    } else {
-      outZoneMiles += stepMiles;
-    }
-
-    const segStart = cumulativeMilesBeforeLeg + s * stepMiles;
-    const segEnd = segStart + stepMiles;
-    if (segEnd > SENIOR_VETERAN_FLAT_MILES) {
-      const overMiles = segEnd - Math.max(segStart, SENIOR_VETERAN_FLAT_MILES);
-      if (isInside) {
-        extraInZoneOver30 += overMiles;
-      } else {
-        extraOutZoneOver30 += overMiles;
-      }
-    }
+export function getPerimeterFeeForDistance(distFromMansfieldMiles: number): number {
+  if (distFromMansfieldMiles <= SERVICE_RADIUS_MILES) return 0;
+  if (distFromMansfieldMiles <= LONG_DISTANCE_PERIMETER_MAX_MILES) {
+    return LONG_DISTANCE_PERIMETER_FEE;
   }
-
-  return {
-    inZoneMiles,
-    outZoneMiles,
-    extraInZoneOver30,
-    extraOutZoneOver30,
-  };
+  return EXTENDED_PERIMETER_FEE;
 }
 
 /**
- * Exact 24/7 Rides Fare & Split Calculator:
- * - Zero surge pricing.
- * - Mileage: $1.25/mi for miles inside the 30-mi radius of Downtown Mansfield,
- *   $1.50/mi ONLY for miles outside the 30-mi radius of Downtown Mansfield.
- * - Time: $0.50/min.
- * - Driver pickup distance charge ONLY if driver is >15 minutes away.
- * - Out-of-zone flat fees (100% to Driver; 50% off for VIP):
- *     * Pickup IN 30mi, Dropoff OUT 30mi => $25 (VIP: $12.50)
- *     * Pickup OUT 30mi, Dropoff IN 30mi => $25 (VIP: $12.50)
- *     * Pickup OUT 30mi, Dropoff OUT 30mi =>
- *         - Trip >55 mi => $50 ($25 pickup + $25 dropoff; VIP: $25.00)
- *         - Trip <=55 mi => $35 flat drive fee (VIP: $17.50)
- * - Booking Fee: $3.50 (100% Company; $0 for VIP).
- * - Wait Time: $0.75/min after 5 free minutes (70% Driver / 30% Company; 100% Driver for VIP).
- * - VIP / Senior / Veteran: $10 flat first 30 mi, then 50% of applicable per-mile rate
- *   ($0.625/mi in-zone, $0.75/mi out-of-zone), 100% paid to Driver (including 100% of cash transactions).
- * - Tip: 15%, 20%, 25%, or Custom (100% Driver).
- * - Credit Card/Debit Card processing fee: 4.5% (100% paid to Company; $0 on cash & VIP).
+ * Section 3.0 Rider Cancellation Fee Tier (when rider cancels > 5 min after dispatch, before arrival):
+ * - Within 30 miles: $10
+ * - More than 30 up to 45 miles: $20
+ * - More than 45 miles: $35
+ */
+export function getRiderCancellationFeeForDistance(distFromMansfieldMiles: number): number {
+  if (distFromMansfieldMiles <= SERVICE_RADIUS_MILES) {
+    return RIDER_CANCEL_FEE_WITHIN_30_MI;
+  }
+  if (distFromMansfieldMiles <= LONG_DISTANCE_PERIMETER_MAX_MILES) {
+    return RIDER_CANCEL_FEE_30_TO_45_MI;
+  }
+  return RIDER_CANCEL_FEE_OVER_45_MI;
+}
+
+/**
+ * 24/7 Rides Fare & Split Calculator (App Change Requirements Sections 1.0 - 5.0):
+ * - Pickup & Drop-Off Fees (applied SEPARATELY to pickup and drop-off from Downtown Mansfield):
+ *     * 0 to 30 mi: $0
+ *     * >30 up to 45 mi: $15
+ *     * >45 mi: $25
+ *   (All other pickup/drop-off fees removed immediately.)
+ * - Distance rate: $1.75 / mile
+ * - Time rate: $0.60 / minute
+ * - Wait time rate: $0.75 / minute (after 5 free minutes)
+ * - Booking fee: $0.00 (removed)
+ * - Car seat charge: $50.00 automatically added when checked (No exceptions; 70% Driver / 30% Company)
+ * - Credit card processing fee: 0% ($0.00) on ALL card transactions
+ * - Payment split: 70% Driver / 30% Company on Fare MINUS Tips rounded to nearest dollar (100% of Tips to Driver; 0% of Tips to Company)
+ * - Payment amounts: Cash, Credit Card, and Debit Card all rounded to nearest whole dollar (>=50¢ up, <=49¢ down)
  */
 export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
   const pickupDist = round2(
@@ -556,7 +681,8 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
   const isPickupOutOfRange = pickupDist > SERVICE_RADIUS_MILES;
   const isDropoffOutOfRange = dropoffDist > SERVICE_RADIUS_MILES;
 
-  // Compute multi-stop trip total distance, in-zone vs. out-of-zone mileage, & duration
+  // Trip distance & time are measured STRICTLY from Pickup -> Stops -> Drop-Off.
+  // There are ZERO per-minute and ZERO per-mile charges for the driver traveling to pickup.
   const waypoints = [
     { lat: input.pickupLat, lng: input.pickupLng },
     ...(input.stops || []),
@@ -565,11 +691,6 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
 
   let distanceMiles = 0;
   let durationMinutes = 0;
-  let rawInZoneMiles = 0;
-  let rawOutZoneMiles = 0;
-  let rawExtraInZoneOver30 = 0;
-  let rawExtraOutZoneOver30 = 0;
-
   for (let i = 0; i < waypoints.length - 1; i++) {
     const leg = estimateLegMetrics(
       waypoints[i].lat,
@@ -577,162 +698,159 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
       waypoints[i + 1].lat,
       waypoints[i + 1].lng
     );
-    const zoneSplit = sampleLegZoneMiles(
-      waypoints[i].lat,
-      waypoints[i].lng,
-      waypoints[i + 1].lat,
-      waypoints[i + 1].lng,
-      leg.miles,
-      distanceMiles
-    );
-    rawInZoneMiles += zoneSplit.inZoneMiles;
-    rawOutZoneMiles += zoneSplit.outZoneMiles;
-    rawExtraInZoneOver30 += zoneSplit.extraInZoneOver30;
-    rawExtraOutZoneOver30 += zoneSplit.extraOutZoneOver30;
     distanceMiles += leg.miles;
     durationMinutes += leg.minutes;
   }
 
   distanceMiles = round2(distanceMiles);
-  const inZoneMiles = round2(Math.min(distanceMiles, rawInZoneMiles));
-  const outZoneMiles = round2(Math.max(0, distanceMiles - inZoneMiles));
-
-  const inZoneMileageFee = round2(inZoneMiles * IN_ZONE_MILEAGE_RATE);
-  const outZoneMileageFee = round2(outZoneMiles * OUT_ZONE_MILEAGE_RATE);
-  const baseMileageFee = round2(inZoneMileageFee + outZoneMileageFee);
-
-  const mileageRatePerMile =
-    outZoneMiles === 0
-      ? IN_ZONE_MILEAGE_RATE
-      : inZoneMiles === 0
-        ? OUT_ZONE_MILEAGE_RATE
-        : distanceMiles > 0
-          ? round2(baseMileageFee / distanceMiles)
-          : IN_ZONE_MILEAGE_RATE;
-
+  const baseMileageFee = round2(distanceMiles * DISTANCE_RATE_PER_MILE);
   const baseTimeFee = round2(durationMinutes * TIME_RATE_PER_MIN);
+  const estimatedTripFare = calculateEstimatedTripFare(distanceMiles, durationMinutes);
 
-  // Req 3: Pickup time/mileage ONLY for drivers > 15 minutes away
-  const driverPickupMin = input.driverPickupMinutes ?? 0;
-  const driverPickupMiles = input.driverPickupMiles ?? 0;
-  const pickupMileageRate = isPickupOutOfRange
-    ? OUT_ZONE_MILEAGE_RATE
-    : IN_ZONE_MILEAGE_RATE;
-  let pickupDistanceFee = 0;
-  if (driverPickupMin > 15) {
-    const billableMin = driverPickupMin - 15;
-    const billableMiles = Math.max(0, driverPickupMiles - 7);
-    pickupDistanceFee = round2(
-      billableMin * TIME_RATE_PER_MIN + billableMiles * pickupMileageRate
-    );
-  }
+  // Zero per-minute & zero per-mile charge to pickup (all obsolete pickup/dropoff travel fees removed).
+  const pickupDistanceFee = 0;
 
-  // Out-of-zone flat fees (100% to Driver)
-  let outOfRangeFee = 0;
+  // Section 1.0: Location-based Pickup Fee & Drop-Off Fee still apply separately from Downtown Mansfield:
+  // 0 to 30 mi = $0 | >30 to 45 mi = $15 | >45 mi = $25
+  const pickupZoneFee = getPerimeterFeeForDistance(pickupDist);
+  const dropoffZoneFee = getPerimeterFeeForDistance(dropoffDist);
+  const outOfRangeFee = round2(pickupZoneFee + dropoffZoneFee);
+
   let outOfRangeLabel: string | null = null;
-  if (!isPickupOutOfRange && isDropoffOutOfRange) {
-    outOfRangeFee = 25.0;
-    outOfRangeLabel = 'Destination Outside 30-Mi Pickup Zone Fee ($25 — 100% Driver)';
-  } else if (isPickupOutOfRange && !isDropoffOutOfRange) {
-    outOfRangeFee = 25.0;
-    outOfRangeLabel = 'Outside 30-Mi Pickup Zone Fee ($25 — 100% Driver)';
-  } else if (isPickupOutOfRange && isDropoffOutOfRange) {
-    if (distanceMiles > 55) {
-      outOfRangeFee = 50.0;
-      outOfRangeLabel =
-        'Two-Zone Out-of-Area Fee: $25 Pickup + $25 Dropoff ($50 — 100% Driver)';
-    } else {
-      outOfRangeFee = 35.0;
-      outOfRangeLabel =
-        'Outside-Zone Origin & Destination Drive Fee ($35 — 100% Driver)';
-    }
+  if (pickupZoneFee > 0 && dropoffZoneFee > 0) {
+    outOfRangeLabel = `Pickup Fee ($${pickupZoneFee.toFixed(0)}) + Drop-Off Fee ($${dropoffZoneFee.toFixed(0)})`;
+  } else if (pickupZoneFee > 0) {
+    outOfRangeLabel = `Pickup Fee (${pickupDist <= 45 ? '>30–45 mi' : '>45 mi'} from Mansfield)`;
+  } else if (dropoffZoneFee > 0) {
+    outOfRangeLabel = `Drop-Off Fee (${dropoffDist <= 45 ? '>30–45 mi' : '>45 mi'} from Mansfield)`;
   }
 
   const waitMinutes = Math.max(0, input.waitMinutes ?? 0);
   const waitFee = round2(waitMinutes * WAIT_RATE_PER_MIN);
 
-  // Admin-marked VIP / Senior / Veteran pricing (charity & community program):
-  // - $10.00 flat for first 30 miles
-  // - After 30 miles: 50% of per-mile rate ($0.625/mi inside 30-mi radius, $0.75/mi outside 30-mi radius)
-  //   and 50% of out-of-zone flat fee ($12.50 / $17.50 / $25.00)
-  // - Zero time charges ($0.00)
-  // - Zero booking / platform setup fees ($0.00 — assumed by Company as charity & community contribution)
-  // - Zero credit card processing fees ($0.00 — assumed by Company as charity & community contribution)
-  // - ALL VIP RIDES ARE 100% PAID TO DRIVER (including 100% of cash transactions; companyShare = $0.00)
-  const discountType: 'senior' | 'military' | 'vip' | null = input.isVip
-    ? 'vip'
-    : input.militaryDiscount
-      ? 'military'
-      : input.seniorDiscount
-        ? 'senior'
-        : null;
+  // Section 2.0: Car seat charge $50.00 added automatically when checked — NO EXCEPTIONS (70% Driver / 30% Company)
+  const carSeatFee = input.needsCarSeat ? CAR_SEAT_FEE : 0;
+
+  // Section 2.0: Credit card processing fee is 0% on ALL card transactions
+  const cardProcessingFee = 0;
+
+  // MJSDDS Discount (Configured exclusively by Jack Hardy):
+  // - Jack enters the exact Customer Price (total fare the rider will ALWAYS pay)
+  // - $0 booking fee, $0 card processing fee
+  // - 100% of rides dispatched to Jack Hardy ONLY & 100% of the fare paid to Jack Hardy (driverShare = totalFare, companyShare = 0)
+  if (input.isMjsdds) {
+    const standardFareBeforeTip = round2(
+      baseMileageFee + baseTimeFee + waitFee + outOfRangeFee + carSeatFee + BOOKING_FEE
+    );
+    const fixedCustomerPrice = round2(
+      Math.max(
+        0,
+        Number.isFinite(Number(input.mjsddsDiscountAmount))
+          ? Number(input.mjsddsDiscountAmount)
+          : 0
+      )
+    );
+    const subtotalBeforeCardFeeAndTip = fixedCustomerPrice;
+    const discountAmount = round2(Math.max(0, standardFareBeforeTip - fixedCustomerPrice));
+
+    let rawTipAmount = 0;
+    if (typeof input.customTipAmount === 'number' && input.customTipAmount > 0) {
+      rawTipAmount = round2(input.customTipAmount);
+    } else if (input.tipPercent && input.tipPercent > 0) {
+      rawTipAmount = round2((subtotalBeforeCardFeeAndTip * input.tipPercent) / 100);
+    }
+    const tipAmount = roundToNearestDollar(rawTipAmount);
+
+    const rawTotal = round2(subtotalBeforeCardFeeAndTip + rawTipAmount);
+    const roundedBaseFare = roundToNearestDollar(subtotalBeforeCardFeeAndTip);
+    const totalFare = roundToNearestDollar(roundedBaseFare + tipAmount);
+    const cashRoundingDelta = round2(totalFare - rawTotal);
+
+    return {
+      distanceMiles,
+      durationMinutes,
+      pickupDistanceFromMansfield: pickupDist,
+      dropoffDistanceFromMansfield: dropoffDist,
+      isPickupOutOfRange,
+      isDropoffOutOfRange,
+      mileageRatePerMile: DISTANCE_RATE_PER_MILE,
+      inZoneMiles: distanceMiles,
+      outZoneMiles: 0,
+      inZoneMileageFee: baseMileageFee,
+      outZoneMileageFee: 0,
+      baseMileageFee: fixedCustomerPrice,
+      baseTimeFee: 0,
+      pickupDistanceFee: 0,
+      pickupZoneFee: 0,
+      dropoffZoneFee: 0,
+      outOfRangeFee: 0,
+      outOfRangeLabel: null,
+      carSeatFee: 0,
+      bookingFee: 0,
+      waitFee: 0,
+      estimatedTripFare,
+      discountType: 'mjsdds',
+      discountAmount,
+      isSeniorOrVeteranFare: false,
+      isSupervisorVetSrFullPayout: false,
+      isVipFullDriverPayout: false,
+      isMjsddsFullDriverPayout: true,
+      subtotalBeforeCardFeeAndTip,
+      cardProcessingFee: 0,
+      tipAmount,
+      cashRoundingDelta,
+      totalFare,
+      driverShare: totalFare,
+      companyShare: 0,
+    };
+  }
+
+  const discountType: 'senior' | 'military' | 'vip' | null =
+    input.isVip === false
+      ? null
+      : input.isVip
+        ? 'vip'
+        : input.militaryDiscount
+          ? 'military'
+          : input.seniorDiscount
+            ? 'senior'
+            : null;
 
   if (discountType) {
-    // Compute standard comparable pre-tip total (including standard booking & card processing fees) to show exact savings
-    const standardBase = round2(baseMileageFee + baseTimeFee + pickupDistanceFee + waitFee);
-    const standardPreCard = round2(standardBase + BOOKING_FEE + outOfRangeFee);
-    const standardCardFee =
-      input.paymentMethod === 'card' ? round2(standardPreCard * CARD_PROCESSING_FEE_RATE) : 0;
-    const standardTotalBeforeTip = round2(standardPreCard + standardCardFee);
+    const standardFareBeforeTip = round2(
+      baseMileageFee + baseTimeFee + waitFee + outOfRangeFee + carSeatFee + BOOKING_FEE
+    );
 
     const flatFirst30Fee = SENIOR_VETERAN_FLAT_FARE;
     const extraMilesOver30 = round2(Math.max(0, distanceMiles - SENIOR_VETERAN_FLAT_MILES));
-    const extraInZoneMilesOver30 = round2(
-      Math.min(extraMilesOver30, rawExtraInZoneOver30)
-    );
-    const extraOutZoneMilesOver30 = round2(
-      Math.max(0, extraMilesOver30 - extraInZoneMilesOver30)
-    );
-    const extraMileageFee = round2(
-      extraInZoneMilesOver30 * (IN_ZONE_MILEAGE_RATE * SENIOR_VETERAN_AFTER_30_MULTIPLIER) +
-        extraOutZoneMilesOver30 * (OUT_ZONE_MILEAGE_RATE * SENIOR_VETERAN_AFTER_30_MULTIPLIER)
-    );
-    const extraMileageRatePerMile =
-      extraMilesOver30 > 0
-        ? extraOutZoneMilesOver30 === 0
-          ? IN_ZONE_MILEAGE_RATE * SENIOR_VETERAN_AFTER_30_MULTIPLIER
-          : extraInZoneMilesOver30 === 0
-            ? OUT_ZONE_MILEAGE_RATE * SENIOR_VETERAN_AFTER_30_MULTIPLIER
-            : Number((extraMileageFee / extraMilesOver30).toFixed(3))
-        : (isPickupOutOfRange || isDropoffOutOfRange
-            ? OUT_ZONE_MILEAGE_RATE
-            : IN_ZONE_MILEAGE_RATE) * SENIOR_VETERAN_AFTER_30_MULTIPLIER;
-
+    const extraMileageRatePerMile = round2(DISTANCE_RATE_PER_MILE * SENIOR_VETERAN_AFTER_30_MULTIPLIER);
+    const extraMileageFee = round2(extraMilesOver30 * extraMileageRatePerMile);
     const discountedOutOfRangeFee =
       outOfRangeFee > 0 ? round2(outOfRangeFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER) : 0;
-    const discountedOutOfRangeLabel =
-      discountedOutOfRangeFee > 0 && outOfRangeLabel
-        ? `${outOfRangeLabel.replace(/\(\$\d+[^)]*\)/, '').trim()} (50% VIP Rate — $${discountedOutOfRangeFee.toFixed(2)}, 100% Driver)`
-        : null;
 
-    const svBookingFee = 0; // Company assumes $3.50 booking fee for charity & community
-    const svTimeFee = 0; // Zero time charges
-    const svPickupDistanceFee = 0; // Zero time/pickup charges
-    const svCardProcessingFee = 0; // Company assumes 4.5% card processing fee for charity & community
-
+    // Car seat charge ($50) still applies with NO EXCEPTIONS
     const subtotalBeforeCardFeeAndTip = round2(
-      flatFirst30Fee + extraMileageFee + waitFee + discountedOutOfRangeFee
+      flatFirst30Fee + extraMileageFee + waitFee + discountedOutOfRangeFee + carSeatFee
     );
 
-    // Optional driver tip (100% to Driver)
-    let tipAmount = 0;
+    let rawTipAmount = 0;
     if (typeof input.customTipAmount === 'number' && input.customTipAmount > 0) {
-      tipAmount = round2(input.customTipAmount);
+      rawTipAmount = round2(input.customTipAmount);
     } else if (input.tipPercent && input.tipPercent > 0) {
-      tipAmount = round2((subtotalBeforeCardFeeAndTip * input.tipPercent) / 100);
+      rawTipAmount = round2((subtotalBeforeCardFeeAndTip * input.tipPercent) / 100);
     }
+    const tipAmount = roundToNearestDollar(rawTipAmount);
 
-    const totalFare = round2(subtotalBeforeCardFeeAndTip + tipAmount);
+    const rawTotal = round2(subtotalBeforeCardFeeAndTip + rawTipAmount);
+    const roundedBaseFare = roundToNearestDollar(subtotalBeforeCardFeeAndTip);
+    const totalFare = roundToNearestDollar(roundedBaseFare + tipAmount);
+    const cashRoundingDelta = round2(totalFare - rawTotal);
 
-    // Revenue split for ALL VIP rides:
-    // - 100% of ENTIRE fare (base, >30 mi, wait, out-of-zone, tip, & 100% of cash transactions) goes to Driver
-    // - $0.00 company share; Company assumes all booking ($3.50) & credit card processing fees for charity & community
-    const assumedCardProcessingFee =
-      input.paymentMethod === 'card' ? round2(totalFare * CARD_PROCESSING_FEE_RATE) : 0;
-    const companyAssumedCharityFees = round2(BOOKING_FEE + assumedCardProcessingFee);
-    const driverShare = totalFare;
-    const companyShare = 0;
-    const discountAmount = round2(Math.max(0, standardTotalBeforeTip - subtotalBeforeCardFeeAndTip));
+    // VIP rides pay 100% of ride fare + tip to driver; car seat $50 splits 70/30 per Section 4.0
+    const carSeatSplit = split7030(carSeatFee);
+    const companyShare = carSeatSplit.companyShare;
+    const driverShare = round2(totalFare - companyShare);
+    const discountAmount = round2(Math.max(0, standardFareBeforeTip - subtotalBeforeCardFeeAndTip));
 
     return {
       distanceMiles,
@@ -742,72 +860,75 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
       isPickupOutOfRange,
       isDropoffOutOfRange,
       mileageRatePerMile: extraMileageRatePerMile,
-      inZoneMiles,
-      outZoneMiles,
-      inZoneMileageFee,
-      outZoneMileageFee,
+      inZoneMiles: distanceMiles,
+      outZoneMiles: 0,
+      inZoneMileageFee: baseMileageFee,
+      outZoneMileageFee: 0,
       baseMileageFee: round2(flatFirst30Fee + extraMileageFee),
-      baseTimeFee: svTimeFee,
-      pickupDistanceFee: svPickupDistanceFee,
+      baseTimeFee: 0,
+      pickupDistanceFee: 0,
+      pickupZoneFee: pickupZoneFee > 0 ? round2(pickupZoneFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER) : 0,
+      dropoffZoneFee: dropoffZoneFee > 0 ? round2(dropoffZoneFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER) : 0,
       outOfRangeFee: discountedOutOfRangeFee,
-      outOfRangeLabel: discountedOutOfRangeLabel,
-      bookingFee: svBookingFee,
+      outOfRangeLabel: discountedOutOfRangeFee > 0 ? `${outOfRangeLabel} (50% VIP)` : null,
+      carSeatFee,
+      bookingFee: 0,
       waitFee,
+      estimatedTripFare,
       discountType,
       discountAmount,
       isSeniorOrVeteranFare: true,
       isSupervisorVetSrFullPayout: true,
       isVipFullDriverPayout: true,
-      companyAssumedCharityFees,
+      companyAssumedCharityFees: BOOKING_FEE,
       flatFirst30Fee,
       extraMilesOver30,
-      extraInZoneMilesOver30,
-      extraOutZoneMilesOver30,
+      extraInZoneMilesOver30: extraMilesOver30,
+      extraOutZoneMilesOver30: 0,
       extraMileageRatePerMile,
       extraMileageFee,
       subtotalBeforeCardFeeAndTip,
-      cardProcessingFee: svCardProcessingFee,
+      cardProcessingFee: 0,
       tipAmount,
+      cashRoundingDelta,
       totalFare,
       driverShare,
       companyShare,
     };
   }
 
-  // Standard (non-Senior / non-Veteran) pricing
-  const netBaseFare = round2(baseMileageFee + baseTimeFee + pickupDistanceFee + waitFee);
-
-  const subtotalBeforeCardFeeAndTip = round2(
-    netBaseFare + BOOKING_FEE + outOfRangeFee
+  // Standard Fare Calculation (Sections 1.0, 2.0, 4.0, 5.0)
+  // Fare portion subject to 70/30 split: distance + time + wait + pickup/dropoff fees + car seat (NO booking fee)
+  const splitEligibleFare = round2(
+    baseMileageFee + baseTimeFee + waitFee + outOfRangeFee + carSeatFee
   );
 
-  // Tip calculation (100% to Driver)
-  let tipAmount = 0;
+  const subtotalBeforeCardFeeAndTip = splitEligibleFare;
+
+  // Optional Driver Tip (100% Driver / 0% Company, rounded to nearest dollar)
+  let rawTipAmount = 0;
   if (typeof input.customTipAmount === 'number' && input.customTipAmount > 0) {
-    tipAmount = round2(input.customTipAmount);
+    rawTipAmount = round2(input.customTipAmount);
   } else if (input.tipPercent && input.tipPercent > 0) {
-    tipAmount = round2((subtotalBeforeCardFeeAndTip * input.tipPercent) / 100);
+    rawTipAmount = round2((subtotalBeforeCardFeeAndTip * input.tipPercent) / 100);
   }
+  const tipAmount = roundToNearestDollar(rawTipAmount);
 
-  // Credit Card/Debit Card 4.5% processing fee included in quote for card rides (100% paid to Company)
-  const cardProcessingFee =
-    input.paymentMethod === 'card'
-      ? round2((subtotalBeforeCardFeeAndTip + tipAmount) * CARD_PROCESSING_FEE_RATE)
-      : 0;
+  const rawTotal = round2(subtotalBeforeCardFeeAndTip + rawTipAmount);
+  // Section 5.0: ALL Cash, Credit Card, and Debit Card transactions rounded to nearest whole dollar (>=50¢ up, <=49¢ down)
+  const roundedBaseFare = roundToNearestDollar(subtotalBeforeCardFeeAndTip);
+  const totalFare = roundToNearestDollar(roundedBaseFare + tipAmount);
+  const cashRoundingDelta = round2(totalFare - rawTotal);
 
-  const totalFare = round2(
-    subtotalBeforeCardFeeAndTip + tipAmount + cardProcessingFee
-  );
-
-  // Revenue split:
-  // Driver: 70% of netBaseFare + 100% outOfRangeFee + 100% tip
-  // Company: 30% of netBaseFare + 100% bookingFee ($3.50) + 100% card processing fee (4.5%)
-  const driverShare = round2(
-    netBaseFare * DRIVER_BASE_SPLIT + outOfRangeFee + tipAmount
-  );
-  const companyShare = round2(
-    netBaseFare * COMPANY_BASE_SPLIT + BOOKING_FEE + cardProcessingFee
-  );
+  // Section 4.0 Split:
+  // - Booking Fee: $0.00 (removed)
+  // - Tip => 100% Driver / 0% Company
+  // - Fare MINUS Tips => 70% Driver / 30% Company rounded to nearest whole dollar via split7030.
+  //   Example: $9 fare + $20 tip = $29 total -> Company gets 30% of $9 = $3.00; Driver gets 70% of $9 ($6.00) + $20.00 tip = $26.00.
+  const effectiveSplitBase = round2(Math.max(0, totalFare - tipAmount));
+  const fareSplit = split7030(effectiveSplitBase);
+  const driverShare = round2(fareSplit.driverShare + tipAmount);
+  const companyShare = fareSplit.companyShare;
 
   return {
     distanceMiles,
@@ -816,24 +937,29 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
     dropoffDistanceFromMansfield: dropoffDist,
     isPickupOutOfRange,
     isDropoffOutOfRange,
-    mileageRatePerMile,
-    inZoneMiles,
-    outZoneMiles,
-    inZoneMileageFee,
-    outZoneMileageFee,
+    mileageRatePerMile: DISTANCE_RATE_PER_MILE,
+    inZoneMiles: distanceMiles,
+    outZoneMiles: 0,
+    inZoneMileageFee: baseMileageFee,
+    outZoneMileageFee: 0,
     baseMileageFee,
     baseTimeFee,
     pickupDistanceFee,
+    pickupZoneFee,
+    dropoffZoneFee,
     outOfRangeFee,
     outOfRangeLabel,
+    carSeatFee,
     bookingFee: BOOKING_FEE,
     waitFee,
+    estimatedTripFare,
     discountType: null,
     discountAmount: 0,
     isSeniorOrVeteranFare: false,
     subtotalBeforeCardFeeAndTip,
     cardProcessingFee,
     tipAmount,
+    cashRoundingDelta,
     totalFare,
     driverShare,
     companyShare,
@@ -841,119 +967,133 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
 }
 
 /**
- * Cancellation Fee Calculator
+ * Section 3.0 & 4.0 Cancellation & No-Show Calculator:
+ * - Rider cancels <= 5 min after accept (before arrival) OR before accept => $0.00
+ * - Rider cancels > 5 min after accept (before arrival):
+ *     * <= 30 mi from Downtown Mansfield => $10.00
+ *     * > 30 to 45 mi => $20.00
+ *     * > 45 mi => $35.00
+ * - Rider cancels after driver arrives (or asks driver to cancel after arrival) => 90% of estimated fare ($1.75/mi + $0.60/min)
+ * - No-Show => 75% of estimated fare ($1.75/mi + $0.60/min)
+ * - Mid-ride cancellation (cancels during active ride to avoid paying) => $50.00
+ * - Attempted entry without required car seat => $50.00
+ * All of the above split 70% Driver / 30% Company using split7030 (half-cent rounds UP for Driver; Company gets exact remainder).
  */
 export function calculateCancellationFee(params: {
   cancelledBy: 'driver' | 'rider';
-  reason: 'no_child_seat' | 'no_show' | 'rider_cancelled';
+  reason:
+    | 'no_child_seat'
+    | 'no_show'
+    | 'rider_cancelled'
+    | 'rider_cancelled_in_motion'
+    | 'rider_requested_after_arrival';
   hasArrived: boolean;
   hasAccepted?: boolean;
+  isMidRide?: boolean;
   minutesSinceAccepted: number;
-  isPickupOutOfRange: boolean;
-  outOfRangePickupFee: number;
+  pickupDistanceFromMansfield?: number;
+  isPickupOutOfRange?: boolean;
+  outOfRangePickupFee?: number;
+  distanceMiles?: number;
+  durationMinutes?: number;
   estimatedTotalFare: number;
   childrenWithoutSeat?: number;
   isVipRide?: boolean;
+  isMjsddsRide?: boolean;
 }): {
   cancelFee: number;
   driverShare: number;
   companyShare: number;
   splitLabel: string;
 } {
-  const isVip = Boolean(params.isVipRide);
-  const splitFor = (total: number, drvPct: number, regularLabel: string) => {
-    if (isVip) {
+  // Estimated trip fare from $1.75/mi + $0.60/min whenever distance & duration are available
+  const estimatedFare =
+    typeof params.distanceMiles === 'number' &&
+    typeof params.durationMinutes === 'number' &&
+    (params.distanceMiles > 0 || params.durationMinutes > 0)
+      ? calculateEstimatedTripFare(params.distanceMiles, params.durationMinutes)
+      : round2(Math.max(0, Number(params.estimatedTotalFare || 0)));
+
+  const build7030 = (total: number, label: string) => {
+    const cleanTotal = roundToNearestDollar(Math.max(0, total));
+    if (params.isMjsddsRide) {
       return {
-        cancelFee: total,
-        driverShare: total,
+        cancelFee: cleanTotal,
+        driverShare: cleanTotal,
         companyShare: 0,
-        splitLabel: `${regularLabel.split('·')[0].trim()} · VIP 100% Driver / $0 Company`,
+        splitLabel: `${label} (MJSDDS 100% Jack: $${cleanTotal.toFixed(2)} / Company: $0.00)`,
       };
     }
-    const driverShare = round2(total * drvPct);
-    const companyShare = round2(total - driverShare);
+    const { driverShare, companyShare } = split7030(cleanTotal);
     return {
-      cancelFee: total,
+      cancelFee: cleanTotal,
       driverShare,
       companyShare,
-      splitLabel: regularLabel,
+      splitLabel: `${label} (70% Driver: $${driverShare.toFixed(2)} / 30% Company: $${companyShare.toFixed(2)})`,
     };
   };
 
+  // 1. Mid-ride cancellation (rider cancels during active ride to avoid paying): $50 flat (70/30)
+  if (params.isMidRide || params.reason === 'rider_cancelled_in_motion') {
+    return build7030(MID_RIDE_CANCEL_FEE, 'Mid-Ride Cancellation Fee ($50.00)');
+  }
+
+  // 2. Driver cancellation reasons
   if (params.cancelledBy === 'driver') {
-    // Child Car Seat Requirement after driver has arrived => $50.00 flat fee
-    if (params.reason === 'no_child_seat' && params.hasArrived) {
-      const total = round2(NO_CHILD_SEAT_ARRIVAL_FEE);
-      return splitFor(
-        total,
-        0.75,
-        `Attempted to Enter Vehicle Without Car Seat ($${total.toFixed(2)} Flat Fee · 75% Driver / 25% Company)`
+    if (params.reason === 'no_child_seat') {
+      return build7030(NO_CHILD_SEAT_ARRIVAL_FEE, 'No Car Seat Fee ($50.00)');
+    }
+    if (params.reason === 'rider_requested_after_arrival') {
+      const fee90 = round2(estimatedFare * AFTER_ARRIVAL_CANCEL_RATE);
+      return build7030(
+        fee90,
+        `After-Arrival Cancellation (90% of $${estimatedFare.toFixed(2)} Estimated Fare = $${fee90.toFixed(2)})`
       );
     }
-    // Driver cancel after arrival: No Show
-    if (params.isPickupOutOfRange) {
-      if (isVip) {
-        // VIP out-of-range no-show: $25.00 flat (100% Driver / $0 Company)
-        return {
-          cancelFee: DRIVER_OUT_RANGE_VIP_CANCEL_FEE,
-          driverShare: DRIVER_OUT_RANGE_VIP_CANCEL_FEE,
-          companyShare: 0,
-          splitLabel: 'Out-of-Range VIP No-Show ($25.00 · VIP 100% Driver / $0 Company)',
-        };
-      }
-      // Req 60: $50 + pickup fee, 90% Driver / 10% Company
-      const pickupFee = params.outOfRangePickupFee > 0 ? params.outOfRangePickupFee : 25;
-      const total = round2(DRIVER_OUT_RANGE_CANCEL_BASE + pickupFee);
-      return splitFor(
-        total,
-        0.9,
-        'Out-of-Range Driver Cancel ($50 + Pickup Fee · 90% Driver / 10% Company)'
-      );
-    }
-    // Req 56: $15 no-show fee protocol, 70% Driver / 30% Company (100% Driver / $0 Company for VIP)
-    return splitFor(
-      DRIVER_IN_RANGE_CANCEL_FEE,
-      0.7,
-      'In-Range Driver Cancel ($15.00 · 70% Driver / 30% Company)'
+    // No-Show: 75% of estimated fare (70/30)
+    const fee75 = round2(estimatedFare * NO_SHOW_FEE_RATE);
+    return build7030(
+      fee75,
+      `Rider No-Show Charge (75% of $${estimatedFare.toFixed(2)} Estimated Fare = $${fee75.toFixed(2)})`
     );
   }
 
-  // Rider cancellation
+  // 3. Rider cancellation after driver has arrived: 90% of estimated fare (70/30)
   if (params.hasArrived) {
-    // Req 1 & 56: 50% of estimated fare after driver arrived (100% Driver / $0 Company for VIP)
-    const total = round2(params.estimatedTotalFare * 0.5);
-    return splitFor(
-      total,
-      0.7,
-      'Rider Cancelled After Arrival (50% Fare · 70% Driver / 30% Company)'
+    const fee90 = round2(estimatedFare * AFTER_ARRIVAL_CANCEL_RATE);
+    return build7030(
+      fee90,
+      `After-Arrival Cancellation (90% of $${estimatedFare.toFixed(2)} Estimated Fare = $${fee90.toFixed(2)})`
     );
   }
 
-  // Free only if cancelled before any driver has accepted
-  if (params.hasAccepted === false) {
+  // 4. Rider cancellation before driver accepts or within 5 minutes of dispatch: $0
+  if (params.hasAccepted === false || params.minutesSinceAccepted <= RIDER_CANCEL_FREE_WINDOW_MINUTES) {
     return {
       cancelFee: 0,
       driverShare: 0,
       companyShare: 0,
-      splitLabel: 'Free cancellation (before driver accepts)',
+      splitLabel: 'Free cancellation (within 5 minutes of dispatch / before acceptance)',
     };
   }
 
-  if (params.minutesSinceAccepted >= 5) {
-    // Req 56: $10 cancel fee after 5 minutes of being accepted (100% Driver / $0 Company for VIP)
-    return splitFor(
-      RIDER_LATE_CANCEL_FEE,
-      0.7,
-      'Rider Cancelled >5 Min Post-Accept ($10.00 · 70% Driver / 30% Company)'
-    );
-  }
+  // 5. Rider cancellation > 5 minutes after acceptance (before arrival): $10 / $20 / $35 by distance from Mansfield
+  const pickupDist =
+    typeof params.pickupDistanceFromMansfield === 'number' &&
+    Number.isFinite(params.pickupDistanceFromMansfield)
+      ? params.pickupDistanceFromMansfield
+      : params.isPickupOutOfRange
+        ? 35
+        : 0;
+  const tierFee = getRiderCancellationFeeForDistance(pickupDist);
+  const tierText =
+    pickupDist <= SERVICE_RADIUS_MILES
+      ? 'Within 30 mi ($10.00)'
+      : pickupDist <= LONG_DISTANCE_PERIMETER_MAX_MILES
+        ? '>30–45 mi ($20.00)'
+        : '>45 mi ($35.00)';
 
-  // Within 5 minutes of driver acceptance (before arrival): $7.50 cancel fee
-  return splitFor(
-    RIDER_EARLY_CANCEL_FEE,
-    0.7,
-    'Rider Cancelled ≤5 Min Post-Accept ($7.50 · 70% Driver / 30% Company)'
-  );
+  return build7030(tierFee, `Cancellation Fee >5 Min After Dispatch — ${tierText}`);
 }
 
 export function getBusinessDateString(date = new Date()): string {
@@ -979,35 +1119,155 @@ export function getBusinessDateString(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-/**
- * Scheduled rides are dispatched 30 minutes prior to the requested pickup time
- * so the assigned driver has ample lead time and can never be late.
- */
 export const SCHEDULED_DISPATCH_LEAD_MINUTES = 30;
+export const SCHEDULED_REDISPATCH_MINUTES = 15;
+export const SCHEDULED_MIN_DISPATCH_LEAD_MINUTES = 15;
+export const SCHEDULED_MAX_DISPATCH_LEAD_MINUTES = 45;
+export const SCHEDULED_SMS_REMINDER_MINUTES = 120;
+export const SCHEDULED_PAST_GRACE_MINUTES = 30;
 
-export function getScheduledDispatchOpenAt(scheduledFor?: string | null): Date | null {
+const RIDE_STATUS_LIFECYCLE_RANK: Record<string, number> = {
+  pending_admin_approval: 0,
+  requested: 1,
+  queued: 2,
+  accepted: 3,
+  arrived: 4,
+  in_progress: 5,
+  at_stop: 6,
+  completed: 10,
+  cancelled_rider: 10,
+  cancelled_driver: 10,
+};
+
+export function isRideStatusTerminal(status?: string | null): boolean {
+  const s = String(status || '');
+  return s === 'completed' || s === 'cancelled_rider' || s === 'cancelled_driver';
+}
+
+export function getRideStatusLifecycleRank(status?: string | null): number {
+  const s = String(status || '');
+  return RIDE_STATUS_LIFECYCLE_RANK[s] ?? 1;
+}
+
+export function isScheduledRidePastExpired(
+  ride: {
+    isScheduled?: boolean | number | null;
+    scheduledFor?: string | null;
+    status?: string | null;
+  },
+  nowMs = Date.now()
+): boolean {
+  if (!ride.isScheduled || !ride.scheduledFor) return false;
+  if (isRideStatusTerminal(ride.status)) {
+    return true;
+  }
+  // Never mark a live trip already in motion as expired
+  if (ride.status && ['arrived', 'in_progress', 'at_stop'].includes(String(ride.status))) {
+    return false;
+  }
+  const schedMs = Date.parse(ride.scheduledFor);
+  if (!Number.isFinite(schedMs)) return false;
+  const minsUntil = (schedMs - nowMs) / 60_000;
+  return minsUntil < -SCHEDULED_PAST_GRACE_MINUTES;
+}
+
+export function computeScheduledDispatchLeadMinutes(
+  distanceMiles?: number | null
+): number {
+  if (typeof distanceMiles !== 'number' || !Number.isFinite(distanceMiles) || distanceMiles < 0) {
+    return SCHEDULED_DISPATCH_LEAD_MINUTES;
+  }
+  const estimatedDriveMinutes = Math.ceil(distanceMiles * 2.0);
+  const withBuffer = estimatedDriveMinutes + 10;
+  return Math.max(
+    SCHEDULED_MIN_DISPATCH_LEAD_MINUTES,
+    Math.min(SCHEDULED_MAX_DISPATCH_LEAD_MINUTES, withBuffer)
+  );
+}
+
+export function getScheduledReminderAt(scheduledFor?: string | null): Date | null {
   if (!scheduledFor) return null;
   const ms = Date.parse(scheduledFor);
   if (!Number.isFinite(ms)) return null;
-  return new Date(ms - SCHEDULED_DISPATCH_LEAD_MINUTES * 60_000);
+  return new Date(ms - SCHEDULED_SMS_REMINDER_MINUTES * 60_000);
+}
+
+export function getScheduledRedispatchAt(scheduledFor?: string | null): Date | null {
+  if (!scheduledFor) return null;
+  const ms = Date.parse(scheduledFor);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms - SCHEDULED_REDISPATCH_MINUTES * 60_000);
+}
+
+export function isScheduledRideIn15MinRedispatchWindow(
+  ride: {
+    isScheduled?: boolean | number | null;
+    scheduledFor?: string | null;
+    scheduledRedispatch15mAt?: string | null;
+    status?: string | null;
+  },
+  nowMs = Date.now()
+): boolean {
+  if (!ride.isScheduled || !ride.scheduledFor) return false;
+  if (isScheduledRidePastExpired(ride, nowMs)) return false;
+  if (ride.scheduledRedispatch15mAt) return true;
+  const redispatchAt = getScheduledRedispatchAt(ride.scheduledFor);
+  if (!redispatchAt) return false;
+  return nowMs >= redispatchAt.getTime();
+}
+
+export function getMinutesUntilScheduledPickup(
+  scheduledFor?: string | null,
+  nowMs = Date.now()
+): number | null {
+  if (!scheduledFor) return null;
+  const ms = Date.parse(scheduledFor);
+  if (!Number.isFinite(ms)) return null;
+  return Math.round((ms - nowMs) / 60_000);
+}
+
+export function getScheduledDispatchOpenAt(
+  scheduledFor?: string | null,
+  leadMinutes?: number | null
+): Date | null {
+  if (!scheduledFor) return null;
+  const ms = Date.parse(scheduledFor);
+  if (!Number.isFinite(ms)) return null;
+  const effectiveLead =
+    typeof leadMinutes === 'number' && Number.isFinite(leadMinutes)
+      ? Math.max(
+          SCHEDULED_MIN_DISPATCH_LEAD_MINUTES,
+          Math.min(SCHEDULED_MAX_DISPATCH_LEAD_MINUTES, Math.round(leadMinutes))
+        )
+      : SCHEDULED_DISPATCH_LEAD_MINUTES;
+  return new Date(ms - effectiveLead * 60_000);
 }
 
 export function isScheduledRideReadyForDispatch(
-  ride: { isScheduled?: boolean | number | null; scheduledFor?: string | null },
+  ride: {
+    isScheduled?: boolean | number | null;
+    scheduledFor?: string | null;
+    scheduledDispatchLeadMinutes?: number | null;
+    status?: string | null;
+  },
   nowMs = Date.now()
 ): boolean {
   if (!ride.isScheduled || !ride.scheduledFor) return true;
-  const openAt = getScheduledDispatchOpenAt(ride.scheduledFor);
+  if (isScheduledRidePastExpired(ride, nowMs)) return false;
+  const openAt = getScheduledDispatchOpenAt(
+    ride.scheduledFor,
+    ride.scheduledDispatchLeadMinutes
+  );
   if (!openAt) return true;
   return nowMs >= openAt.getTime();
 }
 
 export function getMinutesUntilScheduledDispatch(
   scheduledFor?: string | null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  leadMinutes?: number | null
 ): number {
-  const openAt = getScheduledDispatchOpenAt(scheduledFor);
+  const openAt = getScheduledDispatchOpenAt(scheduledFor, leadMinutes);
   if (!openAt) return 0;
   return Math.max(0, Math.ceil((openAt.getTime() - nowMs) / 60_000));
 }
-

@@ -18,10 +18,11 @@ interface LiveMapProps {
   navApp?: NavAppPreference;
   heightClass?: string;
   showAllRides?: boolean;
+  hideNavLinks?: boolean;
 }
 
 /**
- * 100% Free Interactive Mansfield, OH 30-Mile Radius Live GPS Dispatch Map.
+ * 100% Free Interactive Mansfield, OH 20-Mile Radius Live GPS Dispatch Map.
  * Uses ZERO billable Google Maps Platform APIs ($0.00 cost) and launches directly
  * into the driver's or rider's installed Google Maps app via official free rideshare deep links:
  * - iOS: comgooglemaps-x-callback:// (with traffic & Return-to-24/7-Rides button)
@@ -39,6 +40,7 @@ export const LiveMap: React.FC<LiveMapProps> = ({
   navApp: _navApp,
   heightClass = 'h-[360px]',
   showAllRides = false,
+  hideNavLinks = false,
 }) => {
   const visibleDrivers = useMemo(
     () =>
@@ -165,7 +167,7 @@ export const LiveMap: React.FC<LiveMapProps> = ({
           strokeWidth="0.8"
         />
 
-        {/* 30-Mile Service Geofence Ring around Downtown Mansfield */}
+        {/* 20-Mile Service Geofence Ring around Downtown Mansfield */}
         <circle
           cx={mansfieldXY.x}
           cy={mansfieldXY.y}
@@ -217,7 +219,7 @@ export const LiveMap: React.FC<LiveMapProps> = ({
         <div className="flex flex-col items-center">
           <div className="h-2.5 w-2.5 rounded-full bg-blue-700 ring-4 ring-blue-700/20" />
           <span className="mt-1 rounded bg-white/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 shadow-xs border border-slate-200 whitespace-nowrap">
-            Downtown Mansfield, OH · 30-Mi Radius
+            Downtown Mansfield, OH · {SERVICE_RADIUS_MILES}-Mi Radius
           </span>
         </div>
       </div>
@@ -313,8 +315,8 @@ export const LiveMap: React.FC<LiveMapProps> = ({
         {showAllRides && <span className="text-red-700 font-semibold">Locked</span>}
       </div>
 
-      {/* 100% Free Google Maps Launcher Bar (Auto-shows on CarPlay & Android Auto when attached) */}
-      {(() => {
+      {/* 100% Free Google Maps Launcher Bar (hidden in Driver App where navigation auto-launches by default) */}
+      {!hideNavLinks && (() => {
         const mapHref = freeNavUrls ? freeNavUrls.primaryUrl : freeAreaUrls.universalUrl;
         const webHref = freeNavUrls ? freeNavUrls.universalUrl : freeAreaUrls.universalUrl;
         const isNativeScheme =

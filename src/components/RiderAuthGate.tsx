@@ -16,7 +16,6 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type { EmployeeOption, SquarePublicConfig } from '../shared/types';
-import { SquareCardForm, type SquareCardFormHandle } from './SquareCardForm';
 import {
   CARD_PRIVACY_REMINDER,
   detectCardBrand,
@@ -24,6 +23,7 @@ import {
   formatCardNumberVisible,
   validateCardEntry,
 } from '../shared/cardUtils';
+import { SquareCardForm, type SquareCardFormHandle } from './SquareCardForm';
 
 export interface RiderAuthSession {
   token: string;
@@ -45,6 +45,7 @@ interface RiderAuthGateProps {
   onSignOut: () => void;
   onContinueAsGuest: () => void;
   onRefreshState: () => Promise<void>;
+  initialTab?: 'login' | 'signup';
 }
 
 async function compressFacePhotoToDataUrl(file: File): Promise<string> {
@@ -85,8 +86,13 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
   onSignOut,
   onContinueAsGuest,
   onRefreshState,
+  initialTab = 'login',
 }) => {
-  const [tab, setTab] = useState<'login' | 'signup'>('login');
+  const [tab, setTab] = useState<'login' | 'signup'>(initialTab);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -150,38 +156,24 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
   const [regCardCvv, setRegCardCvv] = useState('');
   const [regCardBillingSame, setRegCardBillingSame] = useState(true);
   const [regCardBillingAddress, setRegCardBillingAddress] = useState('');
-  const [squareConfig, setSquareConfig] = useState<SquarePublicConfig>({
-    configured: false,
-    applicationId: null,
-    locationId: null,
-    environment: 'unconfigured',
-    locationName: null,
-  });
-  const signupSquareCardRef = useRef<SquareCardFormHandle | null>(null);
   const [disclaimerChecked, setDisclaimerChecked] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const signupSquareCardRef = useRef<SquareCardFormHandle | null>(null);
+  const [squareConfig, setSquareConfig] = useState<SquarePublicConfig | null>(null);
 
   useEffect(() => {
-    let active = true;
+    let cancelled = false;
     fetch('/api/payments/square/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: SquarePublicConfig | null) => {
-        if (active && data) setSquareConfig(data);
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setSquareConfig(data as SquarePublicConfig);
       })
-      .catch(() => {
-        // ignore transient errors
-      });
+      .catch(() => {});
     return () => {
-      active = false;
+      cancelled = true;
     };
   }, []);
-
-  const squareLive =
-    squareConfig.configured &&
-    Boolean(squareConfig.applicationId) &&
-    Boolean(squareConfig.locationId) &&
-    squareConfig.environment !== 'unconfigured';
 
   const handleFacePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -253,8 +245,10 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
       if (!res.ok) {
         setErrorMsg(data.error || 'Could not open Supervisor Chat for password reset.');
       } else {
-        setResetChatThreadKey(String(data.threadKey));
-        setResetChatPhone(String(data.phone || loginPhone.trim()));
+        if (data.threadKey) {
+          setResetChatThreadKey(String(data.threadKey));
+          setResetChatPhone(String(data.phone || loginPhone.trim()));
+        }
         setNoticeMsg(
           data.message ||
             'Supervisor Chat opened! Provide the last 4 digits of your last accepted payment so an Admin can verify and send your reset password.'
@@ -391,21 +385,31 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
         setErrorMsg('Please enter the billing address associated with this card.');
         return;
       }
-      if (squareLive) {
-        if (!signupSquareCardRef.current?.isReady()) {
-          setErrorMsg('Square secure card entry is still loading. Please wait a moment and try again.');
+
+      if (squareConfig?.configured) {
+        if (!signupSquareCardRef.current) {
+          setErrorMsg('Secure Square card input is still loading. Please try again.');
           return;
         }
-        const tokenized = await signupSquareCardRef.current.tokenize();
-        if (tokenized.error || !tokenized.token) {
-          setErrorMsg(tokenized.error || 'Please enter valid debit/credit card details.');
+        try {
+          const tokenized = await signupSquareCardRef.current.tokenize();
+          cardPayload = {
+            saveCard: true,
+            squareSourceId: tokenized.sourceId,
+            cardLast4: tokenized.cardLast4,
+            cardBrand: tokenized.cardBrand,
+            cardExpMonth: tokenized.expMonth,
+            cardExpYear: tokenized.expYear,
+            cardBillingAddress: effectiveCardBilling,
+          };
+        } catch (sqErr) {
+          setErrorMsg(
+            sqErr instanceof Error
+              ? sqErr.message
+              : 'Please check your debit or credit card details.'
+          );
           return;
         }
-        cardPayload = {
-          saveCard: true,
-          squareSourceId: tokenized.token,
-          cardBillingAddress: effectiveCardBilling,
-        };
       } else {
         const cardCheck = validateCardEntry({
           cardNumber: regCardNumber,
@@ -1019,17 +1023,20 @@ export const RiderAuthGate: React.FC<RiderAuthGateProps> = ({
 
               {saveCardAtSignup && (
                 <div className="space-y-3 rounded-xl border border-blue-200 bg-white p-3.5">
-                  {squareLive && squareConfig.applicationId && squareConfig.locationId && squareConfig.environment !== 'unconfigured' ? (
-                    <div className="space-y-3">
-                      <SquareCardForm
-                        ref={signupSquareCardRef}
-                        applicationId={squareConfig.applicationId}
-                        locationId={squareConfig.locationId}
-                        environment={squareConfig.environment}
-                        label="Debit / Credit Card (Full number visible while entering; masked to last 4 after saving)"
-                        disabled={submitting}
-                      />
-                    </div>
+                  {squareConfig?.configured ? (
+                    <SquareCardForm
+                      ref={signupSquareCardRef}
+                      config={squareConfig}
+                      postalCode={
+                        (regCardBillingSame
+                          ? billingSameAsHome
+                            ? regHomeAddress
+                            : regBillingAddress
+                          : regCardBillingAddress
+                        ).match(/\b(\d{5})\b/)?.[1]
+                      }
+                      disabled={submitting}
+                    />
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="sm:col-span-2">

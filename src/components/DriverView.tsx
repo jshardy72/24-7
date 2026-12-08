@@ -1,17 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getSessionRequestHeaders } from '../utils/sessionHeaders';
 import {
   AlertTriangle,
   Calendar,
   Car,
   CheckCircle2,
+  ChevronDown,
   ClipboardCheck,
   Clock,
   Coffee,
-  Copy,
   CreditCard,
   Crosshair,
   DollarSign,
-  ExternalLink,
   FileCheck2,
   Flag,
   KeyRound,
@@ -24,10 +24,11 @@ import {
   Plus,
   Power,
   QrCode,
-  RefreshCw,
   ShieldAlert,
   Smartphone,
   Trash2,
+  UserCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -37,15 +38,22 @@ import type {
 } from '../shared/types';
 import { RideProgressIndicator } from './RideProgressIndicator';
 import {
+  AFTER_ARRIVAL_CANCEL_RATE,
+  CAR_SEAT_FEE,
   CASH_PAYOUT_ATM_FEE,
+  NO_SHOW_FEE_RATE,
   SCHEDULED_DISPATCH_LEAD_MINUTES,
+  SERVICE_RADIUS_MILES,
   calculateDriverDailyNet,
+  calculateEstimatedTripFare,
   canDriverReceiveRide,
   getScheduledDispatchOpenAt,
+  isScheduledRideIn15MinRedispatchWindow,
+  isScheduledRidePastExpired,
   isScheduledRideReadyForDispatch,
+  split7030,
 } from '../shared/pricing';
 import {
-  buildGoogleMapsAppUrls,
   computeLiveWaitTimer,
   iphoneAlarm,
   launchFreeGoogleMapsDirections,
@@ -61,6 +69,8 @@ import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
 import { DailySafetyChecklistModal } from './DailySafetyChecklistModal';
 import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
+import { useFirebase } from '../contexts/FirebaseContext';
+import { isRideStatusTerminal } from '../shared/pricing';
 
 export interface InMotionCancelAlert {
   rideId: string;
@@ -100,45 +110,88 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [refreshingDispatch, setRefreshingDispatch] = useState(false);
+  const [driverSection, setDriverSection] = useState<'dispatch' | 'earnings'>('dispatch');
+  const [showScheduledModal, setShowScheduledModal] = useState(false);
+  const [showQuickLocations, setShowQuickLocations] = useState(false);
 
-  const handleRefreshDispatch = useCallback(
-    async (manual = false) => {
-      if (manual) setRefreshingDispatch(true);
-      try {
-        await fetch('/api/auth/keep-alive', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { Authorization: `Bearer ${authToken}` },
-        }).catch(() => {});
-        await onRefresh();
-      } finally {
-        if (manual) setRefreshingDispatch(false);
-      }
-    },
-    [authToken, onRefresh]
+  // Permanent Block / Unblock Rider controls (only available during an active ride with the rider)
+  const [riderBlockOpenKey, setRiderBlockOpenKey] = useState<string | null>(null);
+  const [riderBlockReason, setRiderBlockReason] = useState('');
+  const [riderBlockSaving, setRiderBlockSaving] = useState(false);
+  const [riderBlockFeedback, setRiderBlockFeedback] = useState<{
+    key: string;
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const allRiderAccounts = useMemo(
+    () =>
+      state.users
+        .filter((u) => u.role === 'rider')
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [state.users]
   );
 
-  // Auto-refresh dispatch & keep backend active every 20s while Driver is online & waiting for dispatch
+  const riderAccountById = useMemo(
+    () => new Map(allRiderAccounts.map((u) => [u.id, u])),
+    [allRiderAccounts]
+  );
+
+  const activeBlockedAddressCountByRider = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const b of state.blockedAddresses) {
+      if (!b.clearedAt && b.riderId) {
+        map.set(b.riderId, (map.get(b.riderId) || 0) + 1);
+      }
+    }
+    return map;
+  }, [state.blockedAddresses]);
+
+  const isRiderAccountBlocked = useCallback(
+    (riderId: string | null | undefined): boolean => {
+      if (!riderId) return false;
+      const u = riderAccountById.get(riderId);
+      const addrCount = activeBlockedAddressCountByRider.get(riderId) || 0;
+      return Boolean(u && (u.isBlocked || u.isBanned)) || addrCount > 0;
+    },
+    [riderAccountById, activeBlockedAddressCountByRider]
+  );
+
+  const handleSilentKeepAlive = useCallback(async () => {
+    try {
+      await fetch('/api/auth/keep-alive', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getSessionRequestHeaders({ Authorization: `Bearer ${authToken}` }),
+      }).catch(() => {});
+      await onRefresh();
+    } catch {
+      // Silent retry on next interval
+    }
+  }, [authToken, onRefresh]);
+
+  // Silent background dispatch refresh & keep-alive every 20s while Driver is online
   useEffect(() => {
     if (driver.status !== 'available' && driver.status !== 'on_ride') return;
     const interval = window.setInterval(() => {
-      void handleRefreshDispatch(false);
+      void handleSilentKeepAlive();
     }, 20_000);
     return () => window.clearInterval(interval);
-  }, [driver.status, handleRefreshDispatch]);
-  const [arrivalCancelTab, setArrivalCancelTab] = useState<'no_child_seat' | 'no_show'>(
-    'no_child_seat'
-  );
+  }, [driver.status, handleSilentKeepAlive]);
+  const [arrivalCancelTab, setArrivalCancelTab] = useState<
+    'no_show' | 'rider_requested_after_arrival' | 'no_child_seat'
+  >('no_show');
   const [noSeatChildCount, setNoSeatChildCount] = useState<number>(1);
   const [attemptedEntryConfirmed, setAttemptedEntryConfirmed] = useState<boolean>(false);
+  const [incidentRideId, setIncidentRideId] = useState<string | null>(null);
+  const [incidentType, setIncidentType] = useState<'cleanup' | 'vehicle_damage'>('cleanup');
+  const [incidentNotes, setIncidentNotes] = useState<string>('');
+  const [incidentSubmitting, setIncidentSubmitting] = useState<boolean>(false);
   const [showDocsPanel, setShowDocsPanel] = useState(false);
   const [requestingReset, setRequestingReset] = useState(false);
 
   // Always-on silent Background GPS (never shown or disableable by drivers)
   const [driverPhoneGps, setDriverPhoneGps] = useState<PhoneGpsReading | null>(null);
-  const [showNavUrls, setShowNavUrls] = useState(false);
-  const [copiedUrlLabel, setCopiedUrlLabel] = useState<string | null>(null);
   const [showSupervisorChatModal, setShowSupervisorChatModal] = useState(false);
   const [showSafetyChecklistModal, setShowSafetyChecklistModal] = useState(false);
   const [checklistAutoGoAvailable, setChecklistAutoGoAvailable] = useState(true);
@@ -276,16 +329,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
   }, [driver.locateRequestedAt, syncSilentBackgroundGps]);
 
-  const handleCopyText = async (label: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedUrlLabel(label);
-      setTimeout(() => setCopiedUrlLabel(null), 2000);
-    } catch {
-      showToast('Copy not supported in this browser.', true);
-    }
-  };
-
   const handleAddLocationFromGps = async () => {
     setCustomLocating(true);
     try {
@@ -351,23 +394,46 @@ export const DriverView: React.FC<DriverViewProps> = ({
     [state.rides, driver.userId, state.businessDate]
   );
 
+  const { cloudScheduledRides } = useFirebase();
+  const cloudTerminalScheduledRideIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const sr of cloudScheduledRides) {
+      if (sr.rideId && isRideStatusTerminal(sr.status)) {
+        ids.add(sr.rideId);
+      }
+    }
+    return ids;
+  }, [cloudScheduledRides]);
+
   const scheduledRides = useMemo(
     () =>
       state.rides
         .filter((r) => {
-          if (!r.isScheduled || !r.scheduledFor) return false;
+          if (!r.isScheduled) return false;
           if (['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)) return false;
+          if (cloudTerminalScheduledRideIds.has(r.id)) return false;
+          if (r.status === 'requested' && isScheduledRidePastExpired(r, nowMs)) return false;
           if (r.driverId === driver.userId || r.requestedDriverId === driver.userId) return true;
-          // Also surface unassigned upcoming scheduled rides this driver is eligible for
-          return (
-            r.status === 'requested' &&
-            !r.driverId &&
-            !r.requestedDriverId &&
-            canDriverReceiveRide(driver, r)
-          );
+          if (r.status !== 'requested' || r.driverId) return false;
+          if (!canDriverReceiveRide(driver, r)) return false;
+          if (!r.requestedDriverId) return true;
+          // Fallback: if rider's requested driver is offline, on break, declined, or within 15 min of pickup,
+          // surface this scheduled ride to all eligible drivers so it NEVER disappears!
+          const requestedDrv = state.drivers.find((d) => d.userId === r.requestedDriverId);
+          const requestedOnline =
+            Boolean(requestedDrv) &&
+            (requestedDrv!.status === 'available' || requestedDrv!.status === 'on_ride');
+          const requestedDeclined =
+            Array.isArray(r.declinedByDriverIds) && r.declinedByDriverIds.includes(r.requestedDriverId);
+          const schedMs = r.scheduledFor ? Date.parse(r.scheduledFor) : NaN;
+          const minsUntil = Number.isFinite(schedMs) ? (schedMs - nowMs) / 60_000 : 999;
+          return !requestedOnline || requestedDeclined || minsUntil <= 15;
         })
-        .sort((a, b) => Date.parse(a.scheduledFor || '') - Date.parse(b.scheduledFor || '')),
-    [state.rides, driver]
+        .sort(
+          (a, b) =>
+            Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt)
+        ),
+    [state.rides, state.drivers, driver, nowMs, cloudTerminalScheduledRideIds]
   );
 
   const waitTimer = useMemo(() => {
@@ -386,12 +452,71 @@ export const DriverView: React.FC<DriverViewProps> = ({
     return null;
   }, [activeRide, nowMs]);
 
-  // Authoritative Driver Payout & Daily Total Board Formula: Credit Cards + Tips - Cash
+  // Authoritative Driver Payout & Daily Total Board Formula:
+  //   Credit Cards (70% of card fares minus tips) + Card Tips (100%) - Cash Owed (30% of cash fares minus tips) = Net
   const netDailyBalance = calculateDriverDailyNet(
     driver.dailyCreditEarned,
     driver.dailyTips,
     driver.dailyCashCollected
   );
+
+  // Driver's End-of-Day Manual Payout settlements (keeps pending $70+ payouts visible after Log Off for Day!)
+  const driverSettlements = useMemo(
+    () =>
+      (state.settlements || []).filter((s) => s.driverId === driver.userId),
+    [state.settlements, driver.userId]
+  );
+  const pendingManualPayouts = useMemo(
+    () => driverSettlements.filter((s) => s.status === 'pending' && s.netAmount > 0),
+    [driverSettlements]
+  );
+  const pendingCashOwedSettlements = useMemo(
+    () => driverSettlements.filter((s) => s.status === 'pending' && s.netAmount < 0),
+    [driverSettlements]
+  );
+  const recentPaidSettlements = useMemo(
+    () => driverSettlements.filter((s) => s.status === 'paid').slice(0, 4),
+    [driverSettlements]
+  );
+  const totalPendingManualPayout = useMemo(
+    () =>
+      Math.round(
+        pendingManualPayouts.reduce((sum, s) => sum + Math.max(0, s.netAmount), 0) * 100
+      ) / 100,
+    [pendingManualPayouts]
+  );
+
+  // Today's Gross Credit vs Cash 70/30 Collection Breakdown (excluding tips)
+  const todayCollectionSummary = useMemo(() => {
+    const completedToday = todayRides.filter((r) => r.status === 'completed');
+    let grossCreditFares = 0;
+    let grossCashFares = 0;
+    let cardTips = 0;
+    let cashTips = 0;
+    let totalDriverShare = 0;
+    let totalCompanyShare = 0;
+    for (const r of completedToday) {
+      const fareExclTip = Math.max(0, r.totalFare - r.tipAmount);
+      if (r.paymentMethod === 'card') {
+        grossCreditFares += fareExclTip;
+        cardTips += r.tipAmount;
+      } else {
+        grossCashFares += fareExclTip;
+        cashTips += r.tipAmount;
+      }
+      totalDriverShare += r.driverShare;
+      totalCompanyShare += r.companyShare;
+    }
+    return {
+      grossCreditFares: Math.round(grossCreditFares * 100) / 100,
+      grossCashFares: Math.round(grossCashFares * 100) / 100,
+      totalFaresExclTips: Math.round((grossCreditFares + grossCashFares) * 100) / 100,
+      cardTips: Math.round(cardTips * 100) / 100,
+      cashTips: Math.round(cashTips * 100) / 100,
+      totalDriverShare: Math.round(totalDriverShare * 100) / 100,
+      totalCompanyShare: Math.round(totalCompanyShare * 100) / 100,
+    };
+  }, [todayRides]);
 
   const nextStopExists =
     activeRide &&
@@ -503,13 +628,14 @@ export const DriverView: React.FC<DriverViewProps> = ({
     setActionError(null);
     const res = await fetch(url, {
       method,
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${authToken}`,
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showToast(data.error || 'Action could not be completed.', true);
     } else if (successMsg) {
@@ -517,6 +643,60 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
     await onRefresh();
     return { ok: res.ok, data };
+  };
+
+  const handleDriverRiderBlockStatus = async (
+    riderId: string,
+    riderName: string,
+    shouldBlock: boolean,
+    uiKey: string
+  ) => {
+    const trimmed = riderBlockReason.trim();
+    if (trimmed.length < 3) {
+      const msg = `Please enter a reason (at least 3 characters) to ${shouldBlock ? 'block' : 'unblock'} ${riderName}.`;
+      setRiderBlockFeedback({ key: uiKey, type: 'error', message: msg });
+      showToast(msg, true);
+      return;
+    }
+    setRiderBlockSaving(true);
+    setRiderBlockFeedback(null);
+    try {
+      const res = await fetch(`/api/driver/riders/${encodeURIComponent(riderId)}/block-status`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          blocked: shouldBlock,
+          reason: trimmed,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg =
+          data.error ||
+          `Could not ${shouldBlock ? 'block' : 'unblock'} ${riderName}.`;
+        setRiderBlockFeedback({ key: uiKey, type: 'error', message: msg });
+        showToast(msg, true);
+        return;
+      }
+      setRiderBlockReason('');
+      setRiderBlockOpenKey(null);
+      await onRefresh();
+      const successMsg = shouldBlock
+        ? `Permanently blocked ${riderName} from using the system. Reason saved: "${trimmed}".`
+        : `Permanently unblocked ${riderName}. System access restored (Reason: "${trimmed}").`;
+      setRiderBlockFeedback({ key: uiKey, type: 'success', message: successMsg });
+      showToast(successMsg);
+    } catch {
+      const msg = `Network error while saving block status for ${riderName}.`;
+      setRiderBlockFeedback({ key: uiKey, type: 'error', message: msg });
+      showToast(msg, true);
+    } finally {
+      setRiderBlockSaving(false);
+    }
   };
 
   const handleRequestPasswordChange = async () => {
@@ -538,10 +718,10 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
   return (
     <div className={phone.isPhone ? (phone.isLandscape ? 'space-y-3' : 'space-y-4') : 'space-y-6'}>
-      {/* Driver Top Status & Shift Control Bar (NO "one ride at a time" icon, NO flash toggle, NO bank section!) */}
+      {/* Simplified Driver Top Status & Primary Actions */}
       <div
         className={`rounded-2xl border border-slate-200 bg-white ${
-          phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-5'
+          phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-4 sm:p-5'
         }`}
       >
         <div
@@ -549,15 +729,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
             phone.isPhone ? 'gap-3' : 'gap-4'
           }`}
         >
-          <div>
-            {phone.isPhone && (
-              <div className="mb-1.5 inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-900">
-                <Smartphone className="h-3.5 w-3.5 text-blue-700 shrink-0" />
-                <span>
-                  {phone.platformLabel} View · {phone.isLandscape ? 'Landscape' : 'Portrait'}
-                </span>
-              </div>
-            )}
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1
                 className={`${
@@ -566,7 +738,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
               >
                 {driver.name}
               </h1>
-              <span className="text-xs font-bold text-slate-500">·</span>
+              <span className="text-xs font-bold text-slate-400">·</span>
               <span
                 className={`text-xs font-extrabold uppercase ${
                   driver.status === 'available'
@@ -590,18 +762,15 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 <>
                   <span className="text-xs text-slate-400">·</span>
                   <span className="font-mono text-xs font-bold text-slate-800">
-                    Queue Position #{driver.queuePosition}
+                    Queue #{driver.queuePosition}
                   </span>
                 </>
               )}
             </div>
             <p className="mt-1 text-xs text-slate-600">
               {driver.vehicleColor} {driver.vehicleYear} {driver.vehicleMake} {driver.vehicleModel}{' '}
-              ({driver.licensePlate}) · Rating ★{driver.ratingAvg.toFixed(2)} ({driver.ratingCount}{' '}
-              trips) · Business Day {state.businessDate} (00:00–23:59)
-              {driver.inPersonVerifiedByAdmin
-                ? ` · In-Person Verified by ${driver.inPersonVerifiedByAdmin}`
-                : ''}
+              ({driver.licensePlate}) · ★{driver.ratingAvg.toFixed(2)}
+              {driver.dailySafetyChecklistCompletedToday ? ' · 5/5 Inspection Passed' : ''}
             </p>
           </div>
 
@@ -610,7 +779,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
               phone.isPhone && phone.isPortrait ? 'w-full' : ''
             }`}
           >
-            {/* Shift Controls: Online / Take Break / Return from Break / Log Off for Day */}
+            {/* Primary Shift Controls */}
             {driver.status === 'offline' && !driver.docsExpiredLocked && (
               <button
                 type="button"
@@ -631,12 +800,12 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     setShowSafetyChecklistModal(true);
                   }
                 }}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Power className="h-4 w-4" />
                 {driver.dailySafetyChecklistCompletedToday
                   ? 'Go Online'
-                  : 'Complete 5-Point Inspection & Go Online'}
+                  : 'Inspect & Go Online'}
               </button>
             )}
 
@@ -651,7 +820,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     'Paused for temporary break (removed from available list).'
                   )
                 }
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-amber-400 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-amber-400 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Coffee className="h-4 w-4" />
                 Take Break
@@ -678,7 +847,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     setShowSafetyChecklistModal(true);
                   }
                 }}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Power className="h-4 w-4" />
                 Return from Break
@@ -707,36 +876,53 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     );
                   }
                 }}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <LogOut className="h-4 w-4 text-red-600" />
-                Log Off for Day
+                Log Off
               </button>
             )}
 
+            {/* Dedicated Scheduled Rides Button (replaces permanent main-page block) */}
             <button
               type="button"
-              onClick={() => setShowDocsPanel(!showDocsPanel)}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer"
+              onClick={() => setShowScheduledModal(true)}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                scheduledRides.length > 0
+                  ? 'border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+              }`}
             >
-              <FileCheck2 className="h-4 w-4 text-blue-700" />
-              Compliance Docs
+              <Calendar
+                className={`h-4 w-4 ${
+                  scheduledRides.length > 0 ? 'text-amber-700' : 'text-blue-700'
+                }`}
+              />
+              <span>Scheduled Rides</span>
+              {scheduledRides.length > 0 && (
+                <span className="rounded-md bg-amber-600 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-white tabular-nums">
+                  {scheduledRides.length}
+                </span>
+              )}
             </button>
 
             <button
               type="button"
-              disabled={requestingReset}
-              onClick={handleRequestPasswordChange}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              onClick={() => setShowDocsPanel(!showDocsPanel)}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+                showDocsPanel
+                  ? 'border-blue-600 bg-blue-50 text-blue-900'
+                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+              }`}
             >
-              <KeyRound className="h-4 w-4 text-blue-700" />
-              Request Password Change
+              <FileCheck2 className="h-4 w-4 text-blue-700" />
+              Account &amp; Docs
             </button>
 
             <button
               type="button"
               onClick={onOpenQR}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <QrCode className="h-4 w-4" />
               Share QR
@@ -745,7 +931,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
             <button
               type="button"
               onClick={onSignOut}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100 px-3 py-2 text-xs font-bold text-slate-800 hover:bg-slate-200 cursor-pointer"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100 px-3 py-2 text-xs font-bold text-slate-800 hover:bg-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="h-4 w-4 text-slate-700" />
               Sign Out
@@ -753,70 +939,31 @@ export const DriverView: React.FC<DriverViewProps> = ({
           </div>
         </div>
 
-        {/* 100% Free Google Maps Status Bar (Auto CarPlay & Android Auto when attached) */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2 text-slate-700">
-            <Navigation className="h-4 w-4 text-blue-700 shrink-0" />
-            <span className="font-bold text-slate-900">Free Google Maps Navigation:</span>
-            <span>
-              Directions launch automatically when you accept or start a ride (automatically shows on{' '}
-              <strong>Apple CarPlay</strong> or <strong>Android Auto</strong> if connected).
-            </span>
-          </div>
-        </div>
-
-        {/* 5-Point Vehicle Inspection Strip (Strictly Once Per Business Day) */}
-        <div
-          className={`mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
-            driver.dailySafetyChecklistCompletedToday
-              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
-              : 'border-amber-300 bg-amber-50/80 text-amber-950'
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            {driver.dailySafetyChecklistCompletedToday ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-            ) : (
+        {/* Show 5-Point Vehicle Inspection Strip ONLY when not yet completed today */}
+        {!driver.dailySafetyChecklistCompletedToday && !driver.docsExpiredLocked && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950">
+            <div className="flex items-center gap-2">
               <ClipboardCheck className="h-4 w-4 shrink-0 text-amber-700" />
-            )}
-            <div>
-              <span className="font-extrabold">
-                5-Point Vehicle Inspection (Once Per Business Day):{' '}
+              <span>
+                <span className="font-extrabold">5-Point Vehicle Inspection:</span> Required once
+                today ({state.businessDate}) before going online.
               </span>
-              {driver.dailySafetyChecklistCompletedToday ? (
-                <span>
-                  Passed 5/5 at{' '}
-                  <span className="font-mono font-bold">
-                    {driver.dailySafetyChecklistCompletedAt
-                      ? new Date(driver.dailySafetyChecklistCompletedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })
-                      : 'today'}
-                  </span>{' '}
-                  · Valid for all log-ons today ({state.businessDate}, until 11:59 PM Eastern)
-                </span>
-              ) : (
-                <span>
-                  Required once per business day ({state.businessDate}) before going online.
-                </span>
-              )}
             </div>
-          </div>
-          {!driver.dailySafetyChecklistCompletedToday && !driver.docsExpiredLocked && (
             <button
               type="button"
               onClick={() => {
-                setChecklistAutoGoAvailable(driver.status === 'offline' || driver.status === 'on_break');
+                setChecklistAutoGoAvailable(
+                  driver.status === 'offline' || driver.status === 'on_break'
+                );
                 setShowSafetyChecklistModal(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-700 cursor-pointer"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-700 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ClipboardCheck className="h-3.5 w-3.5" />
-              Complete 5-Point Inspection
+              Complete Inspection
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* URGENT IN-MOTION RIDER CANCELLATION SAFETY ALERT MODAL */}
@@ -972,87 +1119,30 @@ export const DriverView: React.FC<DriverViewProps> = ({
         </div>
       )}
 
-      {/* Scheduled Ride Reminder Alerts (30-Minute Advance Dispatch) */}
-      {scheduledRides.length > 0 && (
-        <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold uppercase text-amber-950">
-            <span className="inline-flex items-center gap-2">
-              <Calendar className="h-4 w-4 text-amber-700" />
-              Upcoming Scheduled Rides ({SCHEDULED_DISPATCH_LEAD_MINUTES}-Min Early Dispatch)
-            </span>
-            <span className="text-[11px] font-bold normal-case text-amber-800">
-              Dispatched 30 minutes prior so drivers are never late
-            </span>
-          </div>
-          {scheduledRides.map((sr) => {
-            const minsUntil = sr.scheduledFor
-              ? Math.round((new Date(sr.scheduledFor).getTime() - nowMs) / 60000)
-              : 60;
-            const openAt = getScheduledDispatchOpenAt(sr.scheduledFor);
-            const dispatchReady = isScheduledRideReadyForDispatch(sr, nowMs);
-            return (
-              <div
-                key={sr.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-amber-200 px-3.5 py-2.5 text-xs"
-              >
-                <div className="space-y-0.5">
-                  <div>
-                    <span className="font-bold text-slate-900">{sr.riderName}</span> ·{' '}
-                    {sr.pickupAddress} → {sr.dropoffAddress}
-                  </div>
-                  <div className="text-slate-600">
-                    Scheduled Pickup:{' '}
-                    <span className="font-mono font-semibold text-slate-900">
-                      {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'TBD'}
-                    </span>{' '}
-                    ({minsUntil > 0 ? `in ${minsUntil} min` : 'DUE NOW'})
-                    {openAt && (
-                      <>
-                        {' '}· Dispatch Opens:{' '}
-                        <span className="font-mono font-semibold">
-                          {openAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    {sr.driverId === driver.userId
-                      ? 'Assigned to You'
-                      : sr.requestedDriverId === driver.userId
-                        ? 'Rider Specifically Chose You'
-                        : 'Open Scheduled Queue — First Available Driver at Dispatch Time'}
-                  </div>
-                </div>
-                {dispatchReady ? (
-                  <span className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-extrabold text-white">
-                    {sr.driverId ? 'HEAD TO PICKUP NOW' : '30-MIN DISPATCH ACTIVE'}
-                  </span>
-                ) : (
-                  <span className="rounded-lg bg-amber-100 px-2.5 py-1 text-[11px] font-bold text-amber-900">
-                    Opens 30 min prior
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Read-Only Compliance Documents & Onboarding Info (Admin-Only Editing) */}
+      {/* Read-Only Compliance Documents & Account Actions (Admin-Only Editing) */}
       {showDocsPanel && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-extrabold text-slate-900">
-                Driver Compliance Documents (Read-Only · Managed by Admin Onboarding)
+                Account &amp; Compliance Documents
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Profile settings, license, auto insurance, and registration records can only be updated by an Admin in the Onboarding Portal.
+                Managed by Admin Onboarding ·{' '}
+                {driver.isApproved ? 'Admin Approved' : 'Awaiting Admin Approval'}
+                {driver.inPersonVerifiedByAdmin
+                  ? ` · Verified by ${driver.inPersonVerifiedByAdmin}`
+                  : ''}
               </p>
             </div>
-            <span className="text-xs font-semibold text-slate-600">
-              Approval Status: {driver.isApproved ? 'Admin Approved' : 'Awaiting Admin Approval'}
-            </span>
+            <button
+              type="button"
+              onClick={() => setShowDocsPanel(false)}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              Close
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
@@ -1100,23 +1190,81 @@ export const DriverView: React.FC<DriverViewProps> = ({
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs">
             <span className="font-semibold text-slate-800">
-              Need to update your insurance, license, registration, or vehicle details? Contact an Admin to update your Onboarding file.
+              Need to update your documents, vehicle info, or password?
             </span>
-            <button
-              type="button"
-              onClick={() => setShowSupervisorChatModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 cursor-pointer shrink-0"
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              Request Update via Supervisor Chat
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={requestingReset}
+                onClick={handleRequestPasswordChange}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-blue-700" />
+                Request Password Change
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSupervisorChatModal(true)}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                Supervisor Chat
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Main 2-Column Driver Workspace */}
+      {/* Clean Driver Section Switcher (Dispatch · Earnings) */}
+      <div
+        role="tablist"
+        aria-label="Driver sections"
+        className="flex items-center gap-1.5 rounded-2xl border border-slate-200 bg-slate-100/90 p-1.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={driverSection === 'dispatch'}
+          onClick={() => setDriverSection('dispatch')}
+          className={`flex-1 inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer ${
+            driverSection === 'dispatch'
+              ? 'bg-white text-blue-800 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <Car className="h-4 w-4 shrink-0" />
+          <span>Dispatch{activeRide ? ' · Active' : ''}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={driverSection === 'earnings'}
+          onClick={() => setDriverSection('earnings')}
+          className={`flex-1 inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer ${
+            driverSection === 'earnings'
+              ? 'bg-white text-blue-800 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <DollarSign className="h-4 w-4 shrink-0" />
+          <span>Earnings</span>
+          <span
+            className={`font-mono text-[11px] font-extrabold tabular-nums ${
+              netDailyBalance >= 0 ? 'text-emerald-700' : 'text-red-700'
+            }`}
+          >
+            {netDailyBalance >= 0
+              ? `+$${netDailyBalance.toFixed(0)}`
+              : `$${Math.abs(netDailyBalance).toFixed(0)} Owed`}
+          </span>
+        </button>
+      </div>
+
+      {/* SECTION 1: DISPATCH (Simplified Main Driving Screen) */}
+      {driverSection === 'dispatch' && (
       <div
         className={
           phone.isPhone && phone.isLandscape
@@ -1124,12 +1272,12 @@ export const DriverView: React.FC<DriverViewProps> = ({
             : 'grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start'
         }
       >
-        {/* LEFT COLUMN (7 cols): Active Ride + Queued Ride + Daily Log */}
+        {/* LEFT COLUMN (7 cols): Active Ride / Waiting + Queued Ride + Compact Daily Summary */}
         <div
           className={
             phone.isPhone && phone.isLandscape
               ? 'col-span-7 space-y-3'
-              : 'lg:col-span-7 space-y-4 lg:space-y-6'
+              : 'lg:col-span-7 space-y-4 lg:space-y-5'
           }
         >
           {/* Active Ride Control Card */}
@@ -1152,28 +1300,36 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   </h2>
                 </div>
                 <div className="text-right">
-                  <div className="font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
-                    ${activeRide.totalFare.toFixed(2)}
-                  </div>
-                  <div className="text-xs font-semibold text-emerald-700">
-                    {activeRide.isVipRide || activeRide.discountType ? (
-                      <>
-                        VIP · 100% Paid to Driver (Gas Offset): ${activeRide.driverShare.toFixed(2)} (
-                        {activeRide.paymentMethod === 'cash'
-                          ? 'CASH — Keep 100%'
-                          : 'CARD — $0 Fees'})
-                      </>
-                    ) : (
-                      <>
-                        Driver Est. Share: ${activeRide.driverShare.toFixed(2)} (
-                        {activeRide.paymentMethod === 'cash' ? 'CASH' : 'CARD'})
-                      </>
-                    )}
-                  </div>
-                  {(activeRide.isVipRide || activeRide.discountType) && (
-                    <div className="mt-0.5 text-[11px] font-medium text-amber-800">
-                      Company assumes booking &amp; card fees (Charity &amp; Community)
-                    </div>
+                  {activeRide.paymentMethod === 'cash' ? (
+                    <>
+                      <div className="inline-block rounded-lg bg-amber-100 border border-amber-300 px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wide text-amber-950">
+                        Collect Cash Upfront
+                      </div>
+                      <div className="mt-0.5 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
+                        ${activeRide.totalFare.toFixed(2)}
+                      </div>
+                      <div className="text-[11px] font-semibold text-amber-900">
+                        Collect exact full fare shown above
+                        {activeRide.isMjsddsRide || activeRide.discountType === 'mjsdds'
+                          ? ' (MJSDDS · 100% Paid to Jack)'
+                          : (activeRide.isVipRide || activeRide.discountType) && ' (VIP Rate)'}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="inline-block rounded-lg bg-emerald-100 border border-emerald-300 px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wide text-emerald-950">
+                        Paid by Card · $0 Cash to Collect
+                      </div>
+                      <div className="mt-0.5 font-mono text-2xl font-extrabold text-slate-900 tabular-nums">
+                        ${activeRide.totalFare.toFixed(2)}
+                      </div>
+                      <div className="text-[11px] font-semibold text-emerald-800">
+                        Charged in-app
+                        {activeRide.isMjsddsRide || activeRide.discountType === 'mjsdds'
+                          ? ' (MJSDDS · 100% Paid to Jack)'
+                          : (activeRide.isVipRide || activeRide.discountType) && ' (VIP Rate)'}
+                      </div>
+                    </>
                   )}
                   {activeRide.receiptNumber && (
                     <div className="mt-0.5 font-mono text-[11px] font-bold text-blue-800">
@@ -1182,6 +1338,110 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* Driver Permanent Block / Unblock Rider Control on Active Ride */}
+              {!activeRide.isGuest && activeRide.riderId && (() => {
+                const arKey = `active-${activeRide.riderId}`;
+                const arAccount = riderAccountById.get(activeRide.riderId);
+                const arBlocked = isRiderAccountBlocked(activeRide.riderId);
+                const isOpen = riderBlockOpenKey === arKey;
+                return (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                            arBlocked
+                              ? 'bg-red-100 text-red-900 border border-red-300'
+                              : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                          }`}
+                        >
+                          {arBlocked ? 'Rider Blocked' : 'Rider Active'}
+                        </span>
+                        {arBlocked && arAccount?.blockReason && (
+                          <span className="text-[11px] font-semibold text-red-800">
+                            Reason: {arAccount.blockReason}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRiderBlockOpenKey(isOpen ? null : arKey);
+                          setRiderBlockReason('');
+                          setRiderBlockFeedback(null);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-extrabold cursor-pointer ${
+                          arBlocked
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                            : 'border-red-300 bg-red-50 text-red-900 hover:bg-red-100'
+                        }`}
+                      >
+                        {arBlocked ? (
+                          <>
+                            <UserCheck className="h-3.5 w-3.5" />
+                            {isOpen ? 'Close' : 'Unblock Rider'}
+                          </>
+                        ) : (
+                          <>
+                            <ShieldAlert className="h-3.5 w-3.5" />
+                            {isOpen ? 'Close' : 'Block Rider'}
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    {isOpen && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200">
+                        <input
+                          type="text"
+                          value={riderBlockReason}
+                          onChange={(e) => setRiderBlockReason(e.target.value)}
+                          placeholder={
+                            arBlocked
+                              ? `Enter reason to permanently unblock ${activeRide.riderName}...`
+                              : `Enter reason to permanently block ${activeRide.riderName} from the system...`
+                          }
+                          className="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={riderBlockSaving || riderBlockReason.trim().length < 3}
+                          onClick={() =>
+                            void handleDriverRiderBlockStatus(
+                              activeRide.riderId!,
+                              activeRide.riderName,
+                              !arBlocked,
+                              arKey
+                            )
+                          }
+                          className={`rounded-lg px-3 py-1.5 text-xs font-extrabold text-white disabled:opacity-50 cursor-pointer ${
+                            arBlocked
+                              ? 'bg-emerald-700 hover:bg-emerald-800'
+                              : 'bg-red-700 hover:bg-red-800'
+                          }`}
+                        >
+                          {riderBlockSaving
+                            ? 'Saving...'
+                            : arBlocked
+                              ? 'Save Unblock'
+                              : 'Save Block'}
+                        </button>
+                      </div>
+                    )}
+                    {riderBlockFeedback && riderBlockFeedback.key === arKey && (
+                      <div
+                        className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold ${
+                          riderBlockFeedback.type === 'success'
+                            ? 'bg-emerald-50 border border-emerald-300 text-emerald-900'
+                            : 'bg-red-50 border border-red-300 text-red-900'
+                        }`}
+                      >
+                        {riderBlockFeedback.message}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <RideProgressIndicator ride={activeRide} perspective="driver" />
 
@@ -1263,25 +1523,35 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 </div>
               </div>
 
-              {/* Live Automatic Wait Timer Readout (NO manual wait-charge button per Req 41!) */}
+              {/* Live Automatic Wait Timer Readout (Shared early-arrival + 5-min free countdown for Driver & Rider) */}
               {waitTimer && (
                 <div
-                  className={`rounded-xl border p-3.5 flex items-center justify-between ${
+                  className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
                     waitTimer.isChargingWait
                       ? 'border-red-300 bg-red-50 text-red-950'
-                      : 'border-amber-300 bg-amber-50 text-amber-950'
+                      : waitTimer.isEarlyScheduledArrival
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                        : 'border-amber-300 bg-amber-50 text-amber-950'
                   }`}
                 >
                   <div>
                     <div className="text-xs font-extrabold uppercase">
                       {waitTimer.isChargingWait
                         ? 'Automatic $0.75/Min Wait Billing Active'
-                        : 'Free 5-Minute Wait Countdown (Automatic)'}
+                        : waitTimer.isEarlyScheduledArrival
+                          ? `Arrived ${waitTimer.earlyArrivalMinutes} Min Early + 5 Free Min (${waitTimer.totalFreeMinutes} Min Total Free)`
+                          : 'Free 5-Minute Wait Countdown (Automatic)'}
                     </div>
                     <div className="text-xs">
                       {waitTimer.isChargingWait
                         ? `Auto-adding +$${waitTimer.liveWaitFee.toFixed(2)} (${waitTimer.billableMinutes} min) until you tap Proceed.`
-                        : 'Rider screen is flashing with alarm. Auto-charges $0.75/min after 5:00.'}
+                        : waitTimer.isEarlyScheduledArrival
+                          ? `Rider notified of early arrival. No wait fee until 5 min after scheduled time${
+                              waitTimer.freeWaitEndsAtMs
+                                ? ` (${new Date(waitTimer.freeWaitEndsAtMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})`
+                                : ''
+                            }.`
+                          : 'Rider screen is flashing with alarm. Auto-charges $0.75/min after 5:00.'}
                     </div>
                   </div>
                   <div className="font-mono text-2xl font-extrabold tabular-nums">
@@ -1289,184 +1559,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   </div>
                 </div>
               )}
-
-              {/* 100% Free Google Maps Driving Directions (Auto-shows on Apple CarPlay & Android Auto when attached) */}
-              {(() => {
-                const liveOriginLat = driverPhoneGps?.lat ?? driver.lat;
-                const liveOriginLng = driverPhoneGps?.lng ?? driver.lng;
-                const pickupNav = buildGoogleMapsAppUrls({
-                  originLat: liveOriginLat,
-                  originLng: liveOriginLng,
-                  destinationAddress: activeRide.pickupAddress,
-                  lat: activeRide.pickupLat,
-                  lng: activeRide.pickupLng,
-                });
-                const destNav = buildGoogleMapsAppUrls({
-                  originLat:
-                    activeRide.status === 'in_progress' || activeRide.status === 'at_stop'
-                      ? liveOriginLat
-                      : activeRide.pickupLat,
-                  originLng:
-                    activeRide.status === 'in_progress' || activeRide.status === 'at_stop'
-                      ? liveOriginLng
-                      : activeRide.pickupLng,
-                  destinationAddress: activeRide.dropoffAddress,
-                  lat: activeRide.dropoffLat,
-                  lng: activeRide.dropoffLng,
-                  waypoints: activeRide.stops.map((s) => s.address),
-                });
-                const isPickupPhase =
-                  activeRide.status === 'accepted' || activeRide.status === 'arrived';
-                const pickupIsNative =
-                  pickupNav.primaryUrl.startsWith('comgooglemaps') ||
-                  pickupNav.primaryUrl.startsWith('google.navigation:') ||
-                  pickupNav.primaryUrl.startsWith('intent://');
-                const destIsNative =
-                  destNav.primaryUrl.startsWith('comgooglemaps') ||
-                  destNav.primaryUrl.startsWith('google.navigation:') ||
-                  destNav.primaryUrl.startsWith('intent://');
-
-                return (
-                  <div className="rounded-xl border-2 border-blue-200 bg-blue-50/60 p-3.5 space-y-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="font-extrabold text-blue-950 flex items-center gap-1.5">
-                        <Smartphone className="h-4 w-4 text-blue-700" />
-                        Free Google Maps GPS Directions (Auto CarPlay &amp; Android Auto)
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setShowNavUrls((v) => !v)}
-                        className="text-[11px] font-bold text-blue-700 hover:underline cursor-pointer"
-                      >
-                        {showNavUrls ? 'Hide App URLs' : 'View Free Google Maps URLs'}
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                      {/* Leg 1: Drive to Pickup */}
-                      <div
-                        className={`rounded-xl border p-3 space-y-2 ${
-                          isPickupPhase
-                            ? 'border-blue-600 bg-white shadow-xs'
-                            : 'border-slate-200 bg-white/70'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-extrabold text-blue-900">
-                            1. Drive to Pickup Address
-                          </span>
-                          {isPickupPhase && (
-                            <span className="rounded bg-blue-700 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
-                              ACTIVE LEG
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-600 truncate">
-                          {activeRide.pickupAddress}
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          <a
-                            href={pickupNav.primaryUrl}
-                            target={pickupIsNative ? undefined : '_blank'}
-                            rel="noopener noreferrer"
-                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-blue-700 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-blue-800"
-                          >
-                            <Navigation className="h-3.5 w-3.5" />
-                            Free Google Maps (Pickup)
-                          </a>
-                          {pickupIsNative && (
-                            <a
-                              href={pickupNav.universalUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
-                            >
-                              Web
-                              <ExternalLink className="h-3 w-3" />
-                            </a>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Leg 2: Drive to Destination */}
-                      <div
-                        className={`rounded-xl border p-3 space-y-2 ${
-                          !isPickupPhase
-                            ? 'border-emerald-600 bg-white shadow-xs'
-                            : 'border-slate-200 bg-white/70'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-extrabold text-emerald-900">
-                            2. Drive to Destination
-                          </span>
-                          {!isPickupPhase && (
-                            <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
-                              ACTIVE LEG
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-600 truncate">
-                          {activeRide.dropoffAddress}
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          <a
-                            href={destNav.primaryUrl}
-                            target={destIsNative ? undefined : '_blank'}
-                            rel="noopener noreferrer"
-                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-2 text-[11px] font-extrabold text-white hover:bg-emerald-700"
-                          >
-                            <Navigation className="h-3.5 w-3.5" />
-                            Free Google Maps (Dropoff)
-                          </a>
-                          {destIsNative && (
-                            <a
-                              href={destNav.universalUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
-                            >
-                              Web
-                              <ExternalLink className="h-3 w-3" />
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {showNavUrls && (
-                      <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 text-[11px]">
-                        <div className="font-extrabold text-slate-800">
-                          Free Installed Google Maps App URLs (Auto CarPlay &amp; Android Auto · $0 API Fees)
-                        </div>
-                        {[
-                          { label: 'Pickup — iOS / Apple CarPlay (comgooglemaps-x-callback://)', url: pickupNav.iosCallbackUrl },
-                          { label: 'Pickup — Android / Android Auto (google.navigation:)', url: pickupNav.androidUrl },
-                          { label: 'Destination — iOS / Apple CarPlay (comgooglemaps-x-callback://)', url: destNav.iosCallbackUrl },
-                          { label: 'Destination — Android / Android Auto (google.navigation:)', url: destNav.androidUrl },
-                        ].map((item) => (
-                          <div key={item.label} className="space-y-0.5">
-                            <div className="flex items-center justify-between gap-2 font-bold text-slate-700">
-                              <span>{item.label}</span>
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyText(item.label, item.url)}
-                                className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
-                              >
-                                <Copy className="h-3 w-3" />
-                                {copiedUrlLabel === item.label ? 'Copied!' : 'Copy'}
-                              </button>
-                            </div>
-                            <div className="rounded bg-slate-100 px-2 py-1 font-mono text-[10px] text-slate-700 break-all">
-                              {item.url}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
 
               {/* Primary Trip Step Actions */}
               <div className="flex flex-wrap gap-2.5">
@@ -1657,182 +1749,342 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 )}
               </div>
 
-              {/* Driver Arrival Cancellation Protocol: No Car Seat ($50 Flat · 75% Driver / 25% Company) & No Show */}
-              {activeRide.status === 'arrived' && (
-                <div className="rounded-xl border border-red-200 bg-red-50/70 p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-extrabold text-red-900">
-                      Driver Arrival Cancellation Protocol (Logged for Administrative Review)
-                    </div>
-                    <div className="inline-flex rounded-lg bg-red-100/90 p-0.5 text-[11px] font-bold">
-                      <button
-                        type="button"
-                        onClick={() => setArrivalCancelTab('no_child_seat')}
-                        className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
-                          arrivalCancelTab === 'no_child_seat'
-                            ? 'bg-red-600 text-white shadow-xs'
-                            : 'text-red-900 hover:bg-red-200/70'
-                        }`}
-                      >
-                        No Car Seat ($50 Flat)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setArrivalCancelTab('no_show')}
-                        className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
-                          arrivalCancelTab === 'no_show'
-                            ? 'bg-red-800 text-white shadow-xs'
-                            : 'text-red-900 hover:bg-red-200/70'
-                        }`}
-                      >
-                        No Show
-                      </button>
-                    </div>
-                  </div>
-
-                  {arrivalCancelTab === 'no_child_seat' ? (
-                    <div className="space-y-3 rounded-xl border border-red-300 bg-white/95 p-3.5">
-                      <div className="text-xs font-extrabold text-red-900 flex items-center gap-1.5">
-                        <ShieldAlert className="h-4 w-4 text-red-600 shrink-0" />
-                        No Car Seat — Attempted to Get in the Ride Without a Car Seat
+              {/* Driver Arrival Cancellation Protocol: No Show (75%), Rider Asked to Cancel After Arrival (90%), & No Car Seat ($50) */}
+              {activeRide.status === 'arrived' && (() => {
+                const estTripFare = calculateEstimatedTripFare(
+                  activeRide.distanceMiles,
+                  activeRide.durationMinutes
+                );
+                const noShowFee = Math.round(estTripFare * NO_SHOW_FEE_RATE * 100) / 100;
+                const noShowSplit = split7030(noShowFee);
+                const afterArrivalFee = Math.round(estTripFare * AFTER_ARRIVAL_CANCEL_RATE * 100) / 100;
+                const afterArrivalSplit = split7030(afterArrivalFee);
+                const carSeatSplit = split7030(CAR_SEAT_FEE);
+                return (
+                  <div className="rounded-xl border border-red-200 bg-red-50/70 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-extrabold text-red-900">
+                        Driver Arrival Cancellation Protocol (Logged for Administrative Review)
                       </div>
-                      <p className="text-[11px] text-red-900/90 leading-relaxed">
-                        If a rider <strong>attempts to get in the ride without a car seat</strong>,
-                        a <strong>$50.00 flat fee</strong> is charged (
-                        {activeRide.isVipRide || activeRide.discountType ? (
-                          <strong>VIP 100% Driver = $50.00 / $0.00 Company</strong>
-                        ) : (
-                          <>
-                            <strong>75% Driver = $37.50</strong> /{' '}
-                            <strong>25% Company = $12.50</strong>
-                          </>
-                        )}
-                        ). Any unpaid fee immediately blocks BOTH the rider AND pickup address until
-                        paid or cleared by a Supervisor.
-                      </p>
-
-                      {/* Confirmation that rider attempted to get in the ride without a car seat */}
-                      <label className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs font-bold text-red-950 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={attemptedEntryConfirmed}
-                          onChange={(e) => setAttemptedEntryConfirmed(e.target.checked)}
-                          className="mt-0.5 h-4 w-4 accent-red-600"
-                        />
-                        <span>
-                          Confirmed: Rider attempted to get in the ride without a required child car
-                          seat (charge $50.00 flat fee —{' '}
-                          {activeRide.isVipRide || activeRide.discountType
-                            ? '100% Driver / $0 Company'
-                            : '75% Driver / 25% Company'}
-                          ).
-                        </span>
-                      </label>
-
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex flex-wrap rounded-lg bg-red-100/90 p-0.5 text-[11px] font-bold gap-0.5">
                         <button
                           type="button"
-                          disabled={!attemptedEntryConfirmed}
-                          onClick={async () => {
-                            const { ok, data } = await callApi(
-                              `/api/rides/${activeRide.id}/cancel-driver`,
+                          onClick={() => setArrivalCancelTab('no_show')}
+                          className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                            arrivalCancelTab === 'no_show'
+                              ? 'bg-red-800 text-white shadow-xs'
+                              : 'text-red-900 hover:bg-red-200/70'
+                          }`}
+                        >
+                          No Show (75% · ${noShowFee.toFixed(2)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setArrivalCancelTab('rider_requested_after_arrival')}
+                          className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                            arrivalCancelTab === 'rider_requested_after_arrival'
+                              ? 'bg-red-700 text-white shadow-xs'
+                              : 'text-red-900 hover:bg-red-200/70'
+                          }`}
+                        >
+                          Rider Asked to Cancel (90% · ${afterArrivalFee.toFixed(2)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setArrivalCancelTab('no_child_seat')}
+                          className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                            arrivalCancelTab === 'no_child_seat'
+                              ? 'bg-red-600 text-white shadow-xs'
+                              : 'text-red-900 hover:bg-red-200/70'
+                          }`}
+                        >
+                          No Car Seat ($50)
+                        </button>
+                      </div>
+                    </div>
+
+                    {arrivalCancelTab === 'no_show' ? (
+                      <div className="space-y-2.5 rounded-xl border border-red-300 bg-white/95 p-3.5">
+                        <div className="text-xs font-extrabold text-red-900">
+                          Rider NO SHOW — 75% of Estimated Fare (${noShowFee.toFixed(2)})
+                        </div>
+                        <p className="text-[11px] text-red-900/90 leading-relaxed">
+                          Estimated trip fare ({activeRide.distanceMiles.toFixed(1)} mi × $1.75 +{' '}
+                          {activeRide.durationMinutes} min × $0.60) ={' '}
+                          <strong>${estTripFare.toFixed(2)}</strong>. No-Show charge is{' '}
+                          <strong>75% = ${noShowFee.toFixed(2)}</strong> (
+                          <strong>70% Driver = ${noShowSplit.driverShare.toFixed(2)}</strong> /{' '}
+                          <strong>30% Company = ${noShowSplit.companyShare.toFixed(2)}</strong>).
+                          Any unpaid balance immediately blocks BOTH the rider AND pickup address
+                          until paid or cleared by a Supervisor.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const { ok, data } = await callApi(
+                                `/api/rides/${activeRide.id}/cancel-driver`,
+                                'POST',
+                                { reason: 'no_show' }
+                              );
+                              if (ok) {
+                                showToast(
+                                  `Cancelled (No Show — 75%): $${data.cancelFee.toFixed(2)} charged (Driver $${data.driverShare.toFixed(2)} / Co. $${data.companyShare.toFixed(2)}).${
+                                    data.unpaidBlocked
+                                      ? ' Rider & pickup address immediately BLOCKED.'
+                                      : ''
+                                  }`
+                                );
+                              }
+                            }}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-800 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-900 cursor-pointer"
+                          >
+                            <XCircle className="h-4 w-4" />
+                            Cancel: No Show (${noShowFee.toFixed(2)})
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              callApi(
+                                `/api/rides/${activeRide.id}/flag-banned`,
+                                'POST',
+                                {},
+                                'Rider & pickup address flagged as Banned Previous Customer for Admin review.'
+                              )
+                            }
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-400 bg-white px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-50 cursor-pointer"
+                          >
+                            <Flag className="h-4 w-4" />
+                            Flag Banned Customer
+                          </button>
+                        </div>
+                      </div>
+                    ) : arrivalCancelTab === 'rider_requested_after_arrival' ? (
+                      <div className="space-y-2.5 rounded-xl border border-red-300 bg-white/95 p-3.5">
+                        <div className="text-xs font-extrabold text-red-900">
+                          Rider Asked Driver to Cancel After Arrival — 90% of Estimated Fare ($
+                          {afterArrivalFee.toFixed(2)})
+                        </div>
+                        <p className="text-[11px] text-red-900/90 leading-relaxed">
+                          If the rider asks you to cancel after you have arrived, the app charges{' '}
+                          <strong>90% of the estimated fare</strong> (90% × $
+                          {estTripFare.toFixed(2)} = <strong>${afterArrivalFee.toFixed(2)}</strong>
+                          ;{' '}
+                          <strong>
+                            70% Driver = ${afterArrivalSplit.driverShare.toFixed(2)}
+                          </strong>{' '}
+                          /{' '}
+                          <strong>
+                            30% Company = ${afterArrivalSplit.companyShare.toFixed(2)}
+                          </strong>
+                          ).
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const { ok, data } = await callApi(
+                                `/api/rides/${activeRide.id}/cancel-driver`,
+                                'POST',
+                                { reason: 'rider_requested_after_arrival' }
+                              );
+                              if (ok) {
+                                showToast(
+                                  `Cancelled (Rider Asked to Cancel After Arrival — 90%): $${data.cancelFee.toFixed(2)} charged (Driver $${data.driverShare.toFixed(2)} / Co. $${data.companyShare.toFixed(2)}).${
+                                    data.unpaidBlocked
+                                      ? ' Rider & pickup address immediately BLOCKED.'
+                                      : ''
+                                  }`
+                                );
+                              }
+                            }}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-800 cursor-pointer"
+                          >
+                            <XCircle className="h-4 w-4" />
+                            Cancel: Rider Requested After Arrival (${afterArrivalFee.toFixed(2)})
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-3 rounded-xl border border-red-300 bg-white/95 p-3.5">
+                        <div className="text-xs font-extrabold text-red-900 flex items-center gap-1.5">
+                          <ShieldAlert className="h-4 w-4 text-red-600 shrink-0" />
+                          No Car Seat — Attempted to Get in the Ride Without a Car Seat ($50.00)
+                        </div>
+                        <p className="text-[11px] text-red-900/90 leading-relaxed">
+                          If a rider <strong>attempts to get in the ride without a car seat</strong>,
+                          a <strong>${CAR_SEAT_FEE.toFixed(2)} charge</strong> is applied with no
+                          exceptions (
+                          <strong>70% Driver = ${carSeatSplit.driverShare.toFixed(2)}</strong> /{' '}
+                          <strong>30% Company = ${carSeatSplit.companyShare.toFixed(2)}</strong>).
+                          Any unpaid fee immediately blocks BOTH the rider AND pickup address until
+                          paid or cleared by a Supervisor.
+                        </p>
+
+                        <label className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs font-bold text-red-950 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={attemptedEntryConfirmed}
+                            onChange={(e) => setAttemptedEntryConfirmed(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 accent-red-600"
+                          />
+                          <span>
+                            Confirmed: Rider attempted to get in the ride without a required child
+                            car seat (charge ${CAR_SEAT_FEE.toFixed(2)} — 70% Driver / 30% Company).
+                          </span>
+                        </label>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!attemptedEntryConfirmed}
+                            onClick={async () => {
+                              const { ok, data } = await callApi(
+                                `/api/rides/${activeRide.id}/cancel-driver`,
+                                'POST',
+                                {
+                                  reason: 'no_child_seat',
+                                  childrenWithoutSeat: noSeatChildCount,
+                                  attemptedEntryWithoutSeat: true,
+                                }
+                              );
+                              if (ok) {
+                                setAttemptedEntryConfirmed(false);
+                                setNoSeatChildCount(1);
+                                showToast(
+                                  `Cancelled (No Car Seat): $${data.cancelFee.toFixed(2)} charged (Driver $${data.driverShare.toFixed(2)} / Co. $${data.companyShare.toFixed(2)}).${
+                                    data.unpaidBlocked
+                                      ? ' Rider & pickup address immediately BLOCKED until paid or Supervisor override.'
+                                      : ''
+                                  }`
+                                );
+                              }
+                            }}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                          >
+                            <ShieldAlert className="h-4 w-4" />
+                            Cancel: Attempted Entry Without Car Seat ($50.00)
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              callApi(
+                                `/api/rides/${activeRide.id}/flag-banned`,
+                                'POST',
+                                {},
+                                'Rider & pickup address flagged as Banned Previous Customer for Admin review.'
+                              )
+                            }
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-400 bg-white px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-50 cursor-pointer"
+                          >
+                            <Flag className="h-4 w-4" />
+                            Flag Banned Customer
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Driver Incident Alert: Cleanup Fee (Mess) or Vehicle Damage — 100% to Driver */}
+              {['arrived', 'in_progress', 'at_stop'].includes(activeRide.status) && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+                      Vehicle Mess (Cleanup Fee) or Vehicle Damage? Alert Admin (100% to Driver)
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncidentRideId((prev) => (prev === activeRide.id ? null : activeRide.id));
+                      }}
+                      className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                    >
+                      {incidentRideId === activeRide.id ? 'Close Report Form' : 'Report Cleanup / Damage'}
+                    </button>
+                  </div>
+                  {incidentRideId === activeRide.id && (
+                    <div className="rounded-xl border border-amber-200 bg-white p-3 space-y-2.5 text-xs">
+                      <p className="text-[11px] text-slate-600 leading-relaxed">
+                        Alert Admin immediately. Admin obtains a quote from a certified cleaner or
+                        repair shop, sets the exact cost, and charges the rider. You receive{' '}
+                        <strong>100% of the cleanup fee or repair cost</strong> ($0 to company).
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIncidentType('cleanup')}
+                          className={`rounded-lg border px-3 py-2 text-left text-xs font-bold cursor-pointer ${
+                            incidentType === 'cleanup'
+                              ? 'border-amber-600 bg-amber-100 text-amber-950'
+                              : 'border-slate-200 bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          Cleanup Fee (Bodily Fluids / Odors / Mess)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIncidentType('vehicle_damage')}
+                          className={`rounded-lg border px-3 py-2 text-left text-xs font-bold cursor-pointer ${
+                            incidentType === 'vehicle_damage'
+                              ? 'border-red-600 bg-red-100 text-red-950'
+                              : 'border-slate-200 bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          Vehicle Damage (Repair Shop Quote)
+                        </button>
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={incidentNotes}
+                        onChange={(e) => setIncidentNotes(e.target.value)}
+                        placeholder={
+                          incidentType === 'cleanup'
+                            ? 'Describe the mess (e.g., bodily fluids, spill, heavy odor) for Admin & certified cleaner quote...'
+                            : 'Describe the vehicle damage for Admin & repair shop quote...'
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={incidentSubmitting}
+                        onClick={async () => {
+                          setIncidentSubmitting(true);
+                          try {
+                            const { ok } = await callApi(
+                              `/api/rides/${activeRide.id}/report-incident`,
                               'POST',
                               {
-                                reason: 'no_child_seat',
-                                childrenWithoutSeat: noSeatChildCount,
-                                attemptedEntryWithoutSeat: true,
+                                type: incidentType,
+                                driverNotes:
+                                  incidentNotes.trim() ||
+                                  (incidentType === 'cleanup'
+                                    ? 'Rider made a mess in vehicle — certified cleaner quote requested.'
+                                    : 'Rider damaged vehicle — repair shop quote requested.'),
                               }
                             );
                             if (ok) {
-                              setAttemptedEntryConfirmed(false);
-                              setNoSeatChildCount(1);
+                              setIncidentNotes('');
+                              setIncidentRideId(null);
                               showToast(
-                                `Cancelled (Attempted to Get in Ride Without Car Seat): $${data.cancelFee.toFixed(2)} flat fee logged (Driver $${data.driverShare.toFixed(2)} / Co. $${data.companyShare.toFixed(2)}).${
-                                  data.unpaidBlocked
-                                    ? ' Rider & pickup address immediately BLOCKED until paid or Supervisor override.'
-                                    : ''
-                                }`
+                                `Admin alerted for ${
+                                  incidentType === 'cleanup' ? 'Cleanup Fee' : 'Vehicle Damage'
+                                }! Once Admin enters the quote, 100% goes to you.`
                               );
                             }
-                          }}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-40 cursor-pointer"
-                        >
-                          <ShieldAlert className="h-4 w-4" />
-                          Cancel: Attempted Entry Without Car Seat ($50.00 Flat)
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            callApi(
-                              `/api/rides/${activeRide.id}/flag-banned`,
-                              'POST',
-                              {},
-                              'Rider & pickup address flagged as Banned Previous Customer for Admin review.'
-                            )
+                          } finally {
+                            setIncidentSubmitting(false);
                           }
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-400 bg-white px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-50 cursor-pointer"
-                        >
-                          <Flag className="h-4 w-4" />
-                          Flag Banned Customer
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <p className="text-[11px] text-red-900/90 leading-relaxed">
-                        <strong>No Show:</strong>{' '}
-                        {activeRide.pickupDistanceFromMansfield > 30
-                          ? activeRide.isVipRide || activeRide.discountType
-                            ? 'Out-of-Range VIP Pickup triggers $25.00 flat fee (100% Driver / $0 Company).'
-                            : 'Out-of-Range Pickup triggers $50 + pickup fee (90% Driver / 10% Company).'
-                          : activeRide.isVipRide || activeRide.discountType
-                            ? 'In-Range VIP Pickup triggers $15.00 fee (100% Driver / $0 Company).'
-                            : 'In-Range Pickup triggers $15.00 fee (70% Driver = $10.50 / 30% Company = $4.50).'}{' '}
-                        Any unpaid cancellation fee immediately blocks BOTH the rider AND pickup
-                        address until paid or cleared by a Supervisor.
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const { ok, data } = await callApi(
-                              `/api/rides/${activeRide.id}/cancel-driver`,
-                              'POST',
-                              { reason: 'no_show' }
-                            );
-                            if (ok) {
-                              showToast(
-                                `Cancelled (No Show): $${data.cancelFee.toFixed(2)} fee logged for Admin review (Driver $${data.driverShare.toFixed(2)} / Co. $${data.companyShare.toFixed(2)}).${
-                                  data.unpaidBlocked
-                                    ? ' Rider & pickup address immediately BLOCKED.'
-                                    : ''
-                                }`
-                              );
-                            }
-                          }}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-800 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-900 cursor-pointer"
-                        >
-                          <XCircle className="h-4 w-4" />
-                          Cancel: No Show
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            callApi(
-                              `/api/rides/${activeRide.id}/flag-banned`,
-                              'POST',
-                              {},
-                              'Rider & pickup address flagged as Banned Previous Customer for Admin review.'
-                            )
-                          }
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-400 bg-white px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-50 cursor-pointer"
-                        >
-                          <Flag className="h-4 w-4" />
-                          Flag Banned Customer
-                        </button>
-                      </div>
+                        }}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-amber-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        {incidentSubmitting ? 'Alerting Admin...' : 'Alert Admin for Quote (100% to Driver)'}
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1849,20 +2101,9 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     : 'Currently Offline'}
               </h2>
               <p className="text-xs text-slate-600 max-w-md mx-auto">
-                Incoming rides flash full-screen with Classic Alarm audio until accepted, declined,
-                or claimed by another driver. First driver to tap Accept wins the dispatch.
+                Incoming ride offers appear automatically with audio alert. First driver to tap
+                Accept wins the dispatch.
               </p>
-              <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  disabled={refreshingDispatch}
-                  onClick={() => void handleRefreshDispatch(true)}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-blue-300 bg-blue-50 px-4 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100 disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 text-blue-700 ${refreshingDispatch ? 'animate-spin' : ''}`} />
-                  <span>{refreshingDispatch ? 'Refreshing Dispatch...' : 'Refresh Dispatch'}</span>
-                </button>
-              </div>
               {todayRides[0] && todayRides[0].status === 'completed' && (
                 <div className="pt-3 mt-3 border-t border-slate-200 text-left space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1883,20 +2124,50 @@ export const DriverView: React.FC<DriverViewProps> = ({
             </div>
           )}
 
-          {/* Queued Ride Slot (Max 1 Queued Ride — Req 5, 41) */}
+          {/* Queued Ride Slot (Max 1 Queued Ride — Scheduled Rides Always #1 Priority) */}
           {queuedRide && (
-            <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-4 space-y-3">
+            <div
+              className={`rounded-2xl border-2 p-4 space-y-3 ${
+                queuedRide.isScheduled
+                  ? 'border-amber-400 bg-amber-50/90'
+                  : 'border-blue-200 bg-blue-50/70'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-extrabold uppercase text-blue-800">
-                    Next Queued Ride (1 of 1 Queue Slot Filled)
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`text-xs font-extrabold uppercase ${
+                        queuedRide.isScheduled ? 'text-amber-950' : 'text-blue-800'
+                      }`}
+                    >
+                      {queuedRide.isScheduled
+                        ? '#1 PRIORITY SCHEDULED RIDE — QUEUED NEXT'
+                        : 'Next Queued Ride (1 of 1 Queue Slot Filled)'}
+                    </span>
+                    {queuedRide.isScheduled && queuedRide.scheduledFor && (
+                      <span className="rounded-md bg-red-600 px-2 py-0.5 text-[10px] font-extrabold text-white">
+                        Pickup {new Date(queuedRide.scheduledFor).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                      </span>
+                    )}
+                    {queuedRide.scheduledRedispatch15mRiderAckAt && (
+                      <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                        Rider Confirmed: I am on my way
+                      </span>
+                    )}
                   </div>
                   <div className="text-sm font-bold text-slate-900">
                     {queuedRide.riderName} · {queuedRide.pickupAddress} → {queuedRide.dropoffAddress}
                   </div>
                 </div>
-                <div className="font-mono text-sm font-extrabold text-blue-900 tabular-nums">
-                  ${queuedRide.driverShare.toFixed(2)} est.
+                <div className="font-mono text-sm font-extrabold text-blue-900 tabular-nums text-right">
+                  {queuedRide.paymentMethod === 'cash' ? (
+                    <span className="text-amber-900">
+                      Collect Cash: ${queuedRide.totalFare.toFixed(2)}
+                    </span>
+                  ) : (
+                    <span>Card: ${queuedRide.totalFare.toFixed(2)} ($0 Cash)</span>
+                  )}
                 </div>
               </div>
               <RideProgressIndicator
@@ -1907,230 +2178,64 @@ export const DriverView: React.FC<DriverViewProps> = ({
             </div>
           )}
 
-          {/* Driver Daily Log (00:00–23:59) */}
+          {/* Compact Today's Earnings Snapshot on Main Screen */}
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-            <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  Driver Daily Earnings Log ({state.businessDate} · 00:00–23:59)
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Card ride fares (processed via Square) + 100% of tips = Credit to you · Cash
-                  collected = Debit owed · Net driver pay is distributed manually by Admin.
-                </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
+              <div className="text-xs font-extrabold text-slate-900">
+                Today&apos;s Summary ({state.businessDate} · {todayRides.length}{' '}
+                {todayRides.length === 1 ? 'trip' : 'trips'})
               </div>
+              <button
+                type="button"
+                onClick={() => setDriverSection('earnings')}
+                className="text-xs font-bold text-blue-700 hover:text-blue-900 cursor-pointer"
+              >
+                View Full Earnings →
+              </button>
             </div>
-
-            {/* Manual Driver Payouts & Square Card Processing Notice */}
-            <div className="border-b border-slate-200 bg-emerald-50/40 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-slate-900">
-                  <Landmark className="h-4 w-4 text-emerald-700" />
-                  <span>Direct Manual Driver Payouts</span>
-                  <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
-                    Managed by Admin
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-600">
-                  Rider credit cards are accepted through Square Up. Admin distributes your net
-                  daily driver pay manually via your agreed payout method (or in-person cash pickup
-                  below).
-                </p>
-              </div>
-            </div>
-
-            {/* Daily Total Board Formula: Credit Cards + Tips - Cash = Net */}
-            <div className="border-b border-slate-200 bg-slate-100/80 px-5 py-2 text-[11px] font-bold text-slate-700 flex flex-wrap items-center justify-between gap-2">
-              <span>
-                Daily Total Board Formula:{' '}
-                <strong className="font-mono text-slate-900">
-                  Credit Cards + Tips − Cash = Net
-                </strong>
-              </span>
-              <span className="text-slate-600">
-                Positive (+) = Owed to Driver · Negative (−) = Cash Owed to Admins
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-slate-200 border-b border-slate-200 bg-slate-50 text-center">
-              <div className="p-3.5">
-                <div className="text-[11px] font-semibold text-slate-500">
-                  Credit Cards (+)
-                </div>
-                <div className="mt-0.5 font-mono text-lg font-extrabold text-emerald-700 tabular-nums">
+            <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-slate-200 bg-slate-50/70 text-center">
+              <div className="p-3">
+                <div className="text-[11px] font-semibold text-slate-500">Credit (+)</div>
+                <div className="mt-0.5 font-mono text-base font-extrabold text-emerald-700 tabular-nums">
                   +${driver.dailyCreditEarned.toFixed(2)}
                 </div>
               </div>
-              <div className="p-3.5">
-                <div className="text-[11px] font-semibold text-slate-500">
-                  Tips (+)
-                </div>
-                <div className="mt-0.5 font-mono text-lg font-extrabold text-emerald-700 tabular-nums">
+              <div className="p-3">
+                <div className="text-[11px] font-semibold text-slate-500">Card Tips (+)</div>
+                <div className="mt-0.5 font-mono text-base font-extrabold text-emerald-700 tabular-nums">
                   +${driver.dailyTips.toFixed(2)}
                 </div>
               </div>
-              <div className="p-3.5">
-                <div className="text-[11px] font-semibold text-slate-500">
-                  Cash (−)
-                </div>
-                <div className="mt-0.5 font-mono text-lg font-extrabold text-amber-700 tabular-nums">
+              <div className="p-3">
+                <div className="text-[11px] font-semibold text-slate-500">Cash Owed (−)</div>
+                <div className="mt-0.5 font-mono text-base font-extrabold text-amber-700 tabular-nums">
                   -${driver.dailyCashCollected.toFixed(2)}
                 </div>
               </div>
-              <div className="p-3.5">
+              <div className="p-3">
                 <div className="text-[11px] font-semibold text-slate-500">
-                  {netDailyBalance >= 0 ? 'Owed to Driver (Payout)' : 'Cash Owed to Admins'}
+                  {netDailyBalance >= 0 ? 'Driver Payout' : 'Owed to Company'}
                 </div>
                 <div
-                  className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${
+                  className={`mt-0.5 font-mono text-base font-extrabold tabular-nums ${
                     netDailyBalance >= 0 ? 'text-blue-700' : 'text-red-700'
                   }`}
                 >
                   {netDailyBalance >= 0
                     ? `+$${netDailyBalance.toFixed(2)}`
-                    : `-$${Math.abs(netDailyBalance).toFixed(2)}`}
+                    : `$${Math.abs(netDailyBalance).toFixed(2)} Owed`}
                 </div>
               </div>
-            </div>
-
-            {(netDailyBalance < 0 || driver.status === 'locked_cash_owed') && (
-              <div className="border-b border-red-300 bg-red-50 px-5 py-3.5 text-xs font-bold text-red-950 flex items-start gap-2.5">
-                <Lock className="h-4 w-4 text-red-700 shrink-0 mt-0.5" />
-                <span>
-                  <strong>CASH OWED:</strong> Card ride earnings do not cover your cash rides. You owe{' '}
-                  <span className="font-mono text-red-800">
-                    ${Math.abs(Math.min(0, netDailyBalance)).toFixed(2)}
-                  </span>{' '}
-                  to 24/7 Rides. Pay <strong>Mandi Bonnette</strong> or <strong>Jack Hardy</strong>{' '}
-                  to be marked PAID before dispatch access is unlocked.
-                </span>
-              </div>
-            )}
-
-            <div className="border-b border-slate-200 px-5 py-4 bg-white space-y-3 text-xs">
-              {netDailyBalance >= 0 && driver.status !== 'locked_cash_owed' ? (
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-slate-600">
-                    Admin distributes your net daily balance manually from their payout app, or you
-                    can request an in-person Admin cash payout (-${CASH_PAYOUT_ATM_FEE.toFixed(2)}{' '}
-                    ATM fee).
-                  </div>
-                  <button
-                    type="button"
-                    disabled={netDailyBalance <= 0}
-                    onClick={async () => {
-                      const { ok } = await callApi(
-                        `/api/drivers/${driver.userId}/midday-settle`,
-                        'POST',
-                        { payoutMethod: 'cash_pickup' }
-                      );
-                      if (ok) {
-                        showToast(
-                          'Admin cash payout requested ($5.00 ATM fee noted). You can keep driving!'
-                        );
-                      }
-                    }}
-                    className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
-                  >
-                    Request Admin Cash Payout (-${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM)
-                  </button>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs font-bold text-red-800">
-                    Cash Owed: Pay ${Math.abs(Math.min(0, netDailyBalance)).toFixed(2)}{' '}
-                    to Mandi Bonnette or Jack Hardy
-                  </div>
-                  <button
-                    type="button"
-                    disabled={
-                      driver.dailyCreditEarned === 0 &&
-                      driver.dailyTips === 0 &&
-                      driver.dailyCashCollected === 0
-                    }
-                    onClick={async () => {
-                      const { ok, data } = await callApi(
-                        `/api/drivers/${driver.userId}/midday-settle`,
-                        'POST',
-                        { payoutMethod: 'cash_paid_to_admin' }
-                      );
-                      if (ok) {
-                        showToast(
-                          `Negative cashout (-$${Math.abs(data.netAmount).toFixed(2)}) logged. Account & self-checkout stay locked until Mandi Bonnette or Jack Hardy marks your cash balance PAID.`
-                        );
-                      }
-                    }}
-                    className="rounded-xl bg-red-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-800 disabled:opacity-40 cursor-pointer"
-                  >
-                    Submit Cash Owed Notice (-${Math.abs(Math.min(0, netDailyBalance)).toFixed(2)} Due)
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Ride-by-Ride Daily Log Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-4 py-2.5 font-semibold">Rider / Route</th>
-                    <th className="px-4 py-2.5 font-semibold">Type</th>
-                    <th className="px-4 py-2.5 font-semibold text-right">Total</th>
-                    <th className="px-4 py-2.5 font-semibold text-right">Driver Share</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {todayRides.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
-                        No completed or cancelled rides logged yet today.
-                      </td>
-                    </tr>
-                  ) : (
-                    todayRides.map((r) => (
-                      <tr key={r.id} className="hover:bg-slate-50">
-                        <td className="px-4 py-2.5">
-                          <div className="font-bold text-slate-900">{r.riderName}</div>
-                          <div className="text-[11px] text-slate-500 truncate max-w-[240px]">
-                            {r.pickupAddress} → {r.dropoffAddress}
-                          </div>
-                        </td>
-                        <td className="px-4 py-2.5 font-semibold text-slate-700">
-                          {r.status === 'completed'
-                            ? r.paymentMethod === 'cash'
-                              ? 'Cash Ride'
-                              : 'Card Ride'
-                            : `Cancel (${(r.cancelReason || '').replace(/_/g, ' ')})`}
-                          {(r.isVipRide || r.discountType) && (
-                            <div className="text-[10px] font-bold text-amber-700">
-                              VIP · 100% Driver (Gas Offset)
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-900">
-                          ${(r.status === 'completed' ? r.totalFare : r.cancelFee).toFixed(2)}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums text-emerald-700">
-                          $
-                          {(r.status === 'completed' ? r.driverShare : r.cancelDriverShare).toFixed(
-                            2
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
             </div>
           </div>
         </div>
 
-        {/* RIGHT COLUMN (5 cols): Live Map + Admin Chat */}
+        {/* RIGHT COLUMN (5 cols): Live Route Map + Collapsible Quick Waypoints */}
         <div
           className={
             phone.isPhone && phone.isLandscape
               ? 'col-span-5 space-y-3'
-              : 'lg:col-span-5 space-y-4 lg:space-y-6'
+              : 'lg:col-span-5 space-y-4'
           }
         >
           <div
@@ -2142,6 +2247,19 @@ export const DriverView: React.FC<DriverViewProps> = ({
               <h3 className="text-sm font-extrabold text-slate-900">
                 Mansfield Ride Route Map
               </h3>
+              <button
+                type="button"
+                onClick={() => setShowQuickLocations((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-bold text-blue-700 hover:text-blue-900 cursor-pointer"
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                <span>Quick Waypoints</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    showQuickLocations ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
             </div>
             <LiveMap
               drivers={[]}
@@ -2165,131 +2283,785 @@ export const DriverView: React.FC<DriverViewProps> = ({
               }
               originPoint={null}
               navApp={driver.defaultNavApp}
+              hideNavLinks
               heightClass={
                 phone.isPhone ? (phone.isLandscape ? 'h-[210px]' : 'h-[230px]') : 'h-[300px]'
               }
             />
-          </div>
 
-          {/* Add Location from Phone GPS or Street + ZIP (Driver Quick Waypoints & Directions) */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
-                <MapPin className="h-4 w-4 text-blue-700" />
-                Add Location (Phone GPS or Street + ZIP)
-              </h3>
-              <button
-                type="button"
-                disabled={customLocating}
-                onClick={handleAddLocationFromGps}
-                className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
-              >
-                <Crosshair className="h-3.5 w-3.5" />
-                Add My Phone GPS
-              </button>
-            </div>
-            <form onSubmit={handleAddLocationByStreetZip} className="grid grid-cols-[1fr_84px_auto] gap-1.5">
-              <input
-                type="text"
-                value={customStreet}
-                onChange={(e) => setCustomStreet(e.target.value)}
-                placeholder="Street address..."
-                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-              />
-              <input
-                type="text"
-                value={customZip}
-                onChange={(e) => setCustomZip(e.target.value.replace(/[^\d-]/g, '').slice(0, 10))}
-                placeholder="ZIP"
-                className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-mono"
-              />
-              <button
-                type="submit"
-                disabled={customLocating}
-                className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-900 hover:bg-blue-100 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add
-              </button>
-            </form>
-            {savedLocations.length > 0 && (
-              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-                {savedLocations.map((loc) => {
-                  const urls = buildGoogleMapsAppUrls({
-                    originLat: driverPhoneGps?.lat ?? driver.lat,
-                    originLng: driverPhoneGps?.lng ?? driver.lng,
-                    destinationAddress: loc.formattedAddress,
-                    lat: loc.lat,
-                    lng: loc.lng,
-                  });
-                  return (
-                    <div
-                      key={loc.formattedAddress}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="font-bold text-slate-900 truncate">
-                          {loc.formattedAddress}
-                        </div>
-                        <div className="font-mono text-[10px] text-slate-500">
-                          {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <a
-                          href={urls.iosUrl}
-                          className="rounded bg-slate-900 px-2 py-1 text-[10px] font-bold text-white hover:bg-slate-800"
-                        >
-                          iOS Nav
-                        </a>
-                        <a
-                          href={urls.androidUrl}
-                          className="rounded bg-emerald-700 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-800"
-                        >
-                          Android Nav
-                        </a>
+            {showQuickLocations && (
+              <div className="border-t border-slate-200 pt-3 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800">
+                    Add Location (Phone GPS or Street + ZIP)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={customLocating}
+                    onClick={handleAddLocationFromGps}
+                    className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Crosshair className="h-3.5 w-3.5" />
+                    Add My GPS
+                  </button>
+                </div>
+                <form
+                  onSubmit={handleAddLocationByStreetZip}
+                  className="grid grid-cols-[1fr_84px_auto] gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={customStreet}
+                    onChange={(e) => setCustomStreet(e.target.value)}
+                    placeholder="Street address..."
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={customZip}
+                    onChange={(e) =>
+                      setCustomZip(e.target.value.replace(/[^\d-]/g, '').slice(0, 10))
+                    }
+                    placeholder="ZIP"
+                    className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-mono"
+                  />
+                  <button
+                    type="submit"
+                    disabled={customLocating}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-900 hover:bg-blue-100 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add
+                  </button>
+                </form>
+                {savedLocations.length > 0 && (
+                  <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                    {savedLocations.map((loc) => (
+                      <div
+                        key={loc.formattedAddress}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                      >
                         <button
                           type="button"
                           onClick={() =>
-                            setSavedLocations((prev) =>
-                              prev.filter((item) => item.formattedAddress !== loc.formattedAddress)
-                            )
+                            launchFreeGoogleMapsDirections({
+                              originLat: driverPhoneGps?.lat ?? driver.lat,
+                              originLng: driverPhoneGps?.lng ?? driver.lng,
+                              destinationAddress: loc.formattedAddress,
+                              lat: loc.lat,
+                              lng: loc.lng,
+                            })
                           }
-                          className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                          aria-label="Remove saved location"
+                          className="min-w-0 flex-1 text-left font-bold text-slate-900 hover:text-blue-700 truncate cursor-pointer"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          {loc.formattedAddress}
                         </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSavedLocations((prev) =>
+                                prev.filter(
+                                  (item) => item.formattedAddress !== loc.formattedAddress
+                                )
+                              )
+                            }
+                            className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                            aria-label="Remove saved location"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
-
-          <AdminChatPanel
-            title="Supervisor Chat — Driver Questions & Concerns"
-            messages={state.chatMessages}
-            chatSessions={state.chatSessions}
-            currentUserId={driver.userId}
-            currentUserName={driver.name}
-            currentUserRole="driver"
-            activeRide={activeRide}
-            onSendMessage={async (payload) => {
-              await fetch('/api/chat', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${authToken}`,
-                },
-                body: JSON.stringify(payload),
-              });
-              await onRefresh();
-            }}
-          />
         </div>
       </div>
+      )}
+
+      {/* SECTION 2: EARNINGS (Full Daily Log & Manual Payouts) */}
+      {driverSection === 'earnings' && (
+          <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+            <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  Driver Daily Earnings Log ({state.businessDate} · 00:00–23:59)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  70/30 split applies to both Credit Cards and Cash (fares minus tips · 100% of tips
+                  to Driver). Credit is a plus (+); Cash owed (30%) is a debit (−). Net driver pay
+                  is distributed manually by Admin.
+                </p>
+              </div>
+            </div>
+
+            {/* Manual Driver Payouts Notice + Pending End-of-Day Payouts */}
+            <div className="border-b border-slate-200 bg-emerald-50/40 px-5 py-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-slate-900">
+                    <Landmark className="h-4 w-4 text-emerald-700" />
+                    <span>Direct Manual Driver Payouts</span>
+                    <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                      Managed by Admin
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    When Credit Card fares (70%) + Card Tips exceed Cash Owed (30% of cash fares),
+                    Admins pay you the difference manually. When Cash Owed exceeds your Credit +
+                    Card Tips, you pay the difference to Admins in cash at end of day.
+                  </p>
+                </div>
+                {(netDailyBalance > 0 || totalPendingManualPayout > 0) && (
+                  <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-right shrink-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wide text-blue-800">
+                      Total Owed to You (Manual Payout)
+                    </div>
+                    <div className="font-mono text-lg font-extrabold text-blue-700 tabular-nums">
+                      +${(Math.max(0, netDailyBalance) + totalPendingManualPayout).toFixed(2)}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {todayCollectionSummary.totalFaresExclTips > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[11px] grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div>
+                    <div className="text-slate-500 font-semibold">Gross Credit Collected</div>
+                    <div className="font-mono font-bold text-slate-900 tabular-nums">
+                      ${todayCollectionSummary.grossCreditFares.toFixed(2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-semibold">Gross Cash Collected</div>
+                    <div className="font-mono font-bold text-slate-900 tabular-nums">
+                      ${todayCollectionSummary.grossCashFares.toFixed(2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-semibold">Total Fares (Excl. Tips)</div>
+                    <div className="font-mono font-bold text-slate-900 tabular-nums">
+                      ${todayCollectionSummary.totalFaresExclTips.toFixed(2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-semibold">Company 30% / Driver 70%</div>
+                    <div className="font-mono font-bold text-slate-900 tabular-nums">
+                      ${todayCollectionSummary.totalCompanyShare.toFixed(2)} / $
+                      {(
+                        todayCollectionSummary.totalDriverShare -
+                        todayCollectionSummary.cardTips -
+                        todayCollectionSummary.cashTips
+                      ).toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {pendingManualPayouts.length > 0 && (
+                <div className="rounded-xl border border-blue-300 bg-blue-50/90 p-3 space-y-1.5 text-xs">
+                  <div className="font-extrabold text-blue-950">
+                    Pending End-of-Day Manual Payouts from Admins ({pendingManualPayouts.length})
+                  </div>
+                  {pendingManualPayouts.map((s) => (
+                    <div
+                      key={s.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white border border-blue-200 px-3 py-2"
+                    >
+                      <div className="text-[11px] text-slate-700">
+                        <span className="font-bold text-slate-900">
+                          {s.businessDate} · {s.receiptNumber || s.id}
+                        </span>{' '}
+                        · Credit+Tips +${s.creditEarned.toFixed(2)} − Cash Owed -$
+                        {s.cashCollected.toFixed(2)}
+                      </div>
+                      <div className="font-mono font-extrabold text-blue-700 tabular-nums">
+                        +${s.netAmount.toFixed(2)} Pending Admin Payout
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {pendingCashOwedSettlements.length > 0 && (
+                <div className="rounded-xl border border-red-300 bg-red-50/90 p-3 space-y-1.5 text-xs">
+                  <div className="font-extrabold text-red-950">
+                    Pending End-of-Day Cash Owed to Admins ({pendingCashOwedSettlements.length})
+                  </div>
+                  {pendingCashOwedSettlements.map((s) => (
+                    <div
+                      key={s.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white border border-red-200 px-3 py-2"
+                    >
+                      <div className="text-[11px] text-slate-700">
+                        <span className="font-bold text-slate-900">
+                          {s.businessDate} · {s.receiptNumber || s.id}
+                        </span>{' '}
+                        · Credit+Tips +${s.creditEarned.toFixed(2)} − Cash Owed -$
+                        {s.cashCollected.toFixed(2)}
+                      </div>
+                      <div className="font-mono font-extrabold text-red-700 tabular-nums">
+                        -${Math.abs(s.netAmount).toFixed(2)} Cash Due to Admins
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {recentPaidSettlements.length > 0 && (
+                <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span className="font-bold text-slate-700">Recent Completed Settlements:</span>
+                  {recentPaidSettlements.map((s) => (
+                    <span key={s.id} className="font-mono">
+                      {s.businessDate}:{' '}
+                      {s.netAmount >= 0
+                        ? `+$${s.netAmount.toFixed(2)} Paid`
+                        : `-$${Math.abs(s.netAmount).toFixed(2)} Cash Cleared`}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Daily Total Board Formula: Credit Cards + Card Tips - Cash Owed (30% of Cash Fares Minus Tips) = Net */}
+            <div className="border-b border-slate-200 bg-slate-100/80 px-5 py-2 text-[11px] font-bold text-slate-700 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Daily Total Board Formula:{' '}
+                <strong className="font-mono text-slate-900">
+                  Credit Cards (70%) + Card Tips (100%) − Cash Owed (30% of Cash Fares) = Net
+                </strong>
+              </span>
+              <span className="text-slate-600">
+                Positive (+) = Owed to Driver · Negative (−) = Cash Owed to Admins
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-slate-200 border-b border-slate-200 bg-slate-50 text-center">
+              <div className="p-3.5">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Credit Cards (+)
+                </div>
+                <div className="mt-0.5 font-mono text-lg font-extrabold text-emerald-700 tabular-nums">
+                  +${driver.dailyCreditEarned.toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Card Tips (+)
+                </div>
+                <div className="mt-0.5 font-mono text-lg font-extrabold text-emerald-700 tabular-nums">
+                  +${driver.dailyTips.toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Cash Owed — 30% (−)
+                </div>
+                <div className="mt-0.5 font-mono text-lg font-extrabold text-amber-700 tabular-nums">
+                  -${driver.dailyCashCollected.toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  {netDailyBalance >= 0 ? 'Owed to Driver (Payout)' : 'Owed to Company (Cash)'}
+                </div>
+                <div
+                  className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${
+                    netDailyBalance >= 0 ? 'text-blue-700' : 'text-red-700'
+                  }`}
+                >
+                  {netDailyBalance >= 0
+                    ? `+$${netDailyBalance.toFixed(2)}`
+                    : `$${Math.abs(netDailyBalance).toFixed(2)} Owed`}
+                </div>
+              </div>
+            </div>
+
+            {driver.status === 'locked_cash_owed' ? (
+              <div className="border-b border-red-300 bg-red-50 px-5 py-3.5 text-xs font-bold text-red-950 flex items-start gap-2.5">
+                <Lock className="h-4 w-4 text-red-700 shrink-0 mt-0.5" />
+                <span>
+                  <strong>END-OF-DAY CASH BALANCE OWED:</strong> You logged off for the day with a
+                  calculated balance of{' '}
+                  <span className="font-mono text-red-800">
+                    ${Math.abs(Math.min(0, netDailyBalance)).toFixed(2)}
+                  </span>{' '}
+                  owed to 24/7 Rides. Pay <strong>Mandi Bonnette</strong> or{' '}
+                  <strong>Jack Hardy</strong> to be marked PAID before your next shift.
+                </span>
+              </div>
+            ) : netDailyBalance < 0 ? (
+              <div className="border-b border-blue-200 bg-blue-50/70 px-5 py-3 text-xs font-medium text-blue-950 flex items-start gap-2.5">
+                <DollarSign className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Running Cash Total (-${Math.abs(netDailyBalance).toFixed(2)}):</strong>{' '}
+                  Cash rides are added to your daily totals while you keep driving — you are{' '}
+                  <strong>NOT</strong> logged off and do not need to check out mid-shift. Credit
+                  card rides and tips offset this automatically, and you are only required to settle
+                  the final calculated total when you tap <strong>Log Off for Day</strong>.
+                </span>
+              </div>
+            ) : null}
+
+            <div className="border-b border-slate-200 px-5 py-4 bg-white space-y-3 text-xs">
+              {driver.status === 'locked_cash_owed' ? (
+                <div className="text-xs font-bold text-red-800">
+                  End-of-Day Cash Due: Pay ${Math.abs(Math.min(0, netDailyBalance)).toFixed(2)} to
+                  Mandi Bonnette or Jack Hardy so an Admin can mark your shift PAID.
+                </div>
+              ) : netDailyBalance > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600">
+                    Admin distributes your net daily balance manually when you log off for the day,
+                    or you can request an in-person Admin cash payout (-${CASH_PAYOUT_ATM_FEE.toFixed(2)}{' '}
+                    ATM fee).
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const { ok } = await callApi(
+                        `/api/drivers/${driver.userId}/midday-settle`,
+                        'POST',
+                        { payoutMethod: 'cash_pickup' }
+                      );
+                      if (ok) {
+                        showToast(
+                          'Admin cash payout requested ($5.00 ATM fee noted). You can keep driving!'
+                        );
+                      }
+                    }}
+                    className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-amber-700 cursor-pointer"
+                  >
+                    Request Admin Cash Payout (-${CASH_PAYOUT_ATM_FEE.toFixed(2)} ATM)
+                  </button>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-600">
+                  Cash collected is tracked automatically in your running daily totals. Keep driving
+                  — your final calculated balance is only settled when you tap{' '}
+                  <strong>Log Off for Day</strong>.
+                </div>
+              )}
+            </div>
+
+            {/* Ride-by-Ride Daily Log Table */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-2.5 font-semibold">Rider / Route</th>
+                    <th className="px-4 py-2.5 font-semibold">Type</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Total</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Driver Share</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Incident</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {todayRides.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                        No completed or cancelled rides logged yet today.
+                      </td>
+                    </tr>
+                  ) : (
+                    todayRides.map((r) => (
+                      <React.Fragment key={r.id}>
+                        <tr className="hover:bg-slate-50">
+                          <td className="px-4 py-2.5">
+                            <div className="font-bold text-slate-900">{r.riderName}</div>
+                            <div className="text-[11px] text-slate-500 truncate max-w-[240px]">
+                              {r.pickupAddress} → {r.dropoffAddress}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 font-semibold text-slate-700">
+                            {r.status === 'completed'
+                              ? r.paymentMethod === 'cash'
+                                ? 'Cash Ride'
+                                : 'Card Ride'
+                              : `Cancel (${(r.cancelReason || '').replace(/_/g, ' ')})`}
+                            {r.isMjsddsRide || r.discountType === 'mjsdds' ? (
+                              <div className="text-[10px] font-extrabold text-blue-700">
+                                MJSDDS · 100% Paid to Jack
+                              </div>
+                            ) : (
+                              (r.isVipRide || r.discountType) && (
+                                <div className="text-[10px] font-bold text-amber-700">
+                                  VIP · 100% Driver (Gas Offset)
+                                </div>
+                              )
+                            )}
+                            {(r.cleanupFee ?? 0) > 0 && (
+                              <div className="text-[10px] font-bold text-emerald-700">
+                                +Cleanup ${(r.cleanupFee ?? 0).toFixed(2)} (100% Drv)
+                              </div>
+                            )}
+                            {(r.vehicleDamageFee ?? 0) > 0 && (
+                              <div className="text-[10px] font-bold text-emerald-700">
+                                +Damage Repair ${(r.vehicleDamageFee ?? 0).toFixed(2)} (100% Drv)
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-900">
+                            ${(r.status === 'completed' ? r.totalFare : r.cancelFee).toFixed(2)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums text-emerald-700">
+                            $
+                            {(r.status === 'completed'
+                              ? r.driverShare
+                              : r.cancelDriverShare
+                            ).toFixed(2)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setIncidentRideId((prev) => (prev === r.id ? null : r.id))
+                                }
+                                className="rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                              >
+                                {incidentRideId === r.id ? 'Close' : 'Cleanup / Damage'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {incidentRideId === r.id && (
+                          <tr className="bg-amber-50/70">
+                            <td colSpan={5} className="px-4 py-3 space-y-2">
+                              <div className="text-xs font-extrabold text-amber-950">
+                                Alert Admin: Cleanup Fee or Vehicle Damage for {r.riderName} (100%
+                                goes to Driver)
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setIncidentType('cleanup')}
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold cursor-pointer ${
+                                    incidentType === 'cleanup'
+                                      ? 'border-amber-600 bg-amber-200 text-amber-950'
+                                      : 'border-slate-300 bg-white text-slate-700'
+                                  }`}
+                                >
+                                  Cleanup Fee (Mess / Fluids / Odors)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setIncidentType('vehicle_damage')}
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold cursor-pointer ${
+                                    incidentType === 'vehicle_damage'
+                                      ? 'border-red-600 bg-red-200 text-red-950'
+                                      : 'border-slate-300 bg-white text-slate-700'
+                                  }`}
+                                >
+                                  Vehicle Damage (Repair Shop Quote)
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                <input
+                                  type="text"
+                                  value={incidentNotes}
+                                  onChange={(e) => setIncidentNotes(e.target.value)}
+                                  placeholder="Describe mess or damage for Admin quote..."
+                                  className="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={incidentSubmitting}
+                                  onClick={async () => {
+                                    setIncidentSubmitting(true);
+                                    try {
+                                      const { ok } = await callApi(
+                                        `/api/rides/${r.id}/report-incident`,
+                                        'POST',
+                                        {
+                                          type: incidentType,
+                                          driverNotes:
+                                            incidentNotes.trim() ||
+                                            (incidentType === 'cleanup'
+                                              ? 'Post-ride cleanup fee quote requested by driver.'
+                                              : 'Post-ride vehicle damage repair quote requested by driver.'),
+                                        }
+                                      );
+                                      if (ok) {
+                                        setIncidentNotes('');
+                                        setIncidentRideId(null);
+                                        showToast(
+                                          `Admin alerted for ${
+                                            incidentType === 'cleanup'
+                                              ? 'Cleanup Fee'
+                                              : 'Vehicle Damage'
+                                          }. 100% of the quoted charge goes to you.`
+                                        );
+                                      }
+                                    } finally {
+                                      setIncidentSubmitting(false);
+                                    }
+                                  }}
+                                  className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-800 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {incidentSubmitting ? 'Sending...' : 'Alert Admin'}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+      )}
+
+      {/* Scheduled Rides Modal (Opened via Scheduled Rides button) */}
+      {showScheduledModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 p-3 sm:p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Scheduled Rides"
+        >
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-4">
+              <div>
+                <h2 className="text-base font-extrabold text-amber-950 flex items-center gap-2">
+                  <Calendar className="h-4 w-4 text-amber-700" />
+                  Scheduled Rides ({scheduledRides.length})
+                </h2>
+                <p className="text-[11px] font-semibold text-amber-900 mt-0.5">
+                  #1 Priority · Auto-redispatches 15 min before pickup
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowScheduledModal(false)}
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-amber-300 bg-white text-slate-700 hover:bg-amber-100 cursor-pointer"
+                aria-label="Close Scheduled Rides"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-3 overflow-y-auto">
+              {scheduledRides.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-5 py-10 text-center space-y-1.5">
+                  <Calendar className="h-8 w-8 mx-auto text-slate-400" />
+                  <div className="text-sm font-bold text-slate-800">
+                    No upcoming scheduled rides right now
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    New scheduled rides and first-priority offers will appear here automatically.
+                  </p>
+                </div>
+              ) : (
+                scheduledRides.map((sr) => {
+                  const minsUntil = sr.scheduledFor
+                    ? Math.round((new Date(sr.scheduledFor).getTime() - nowMs) / 60000)
+                    : 60;
+                  const leadMins = sr.scheduledDispatchLeadMinutes || SCHEDULED_DISPATCH_LEAD_MINUTES;
+                  const openAt = getScheduledDispatchOpenAt(sr.scheduledFor, leadMins);
+                  const dispatchReady = isScheduledRideReadyForDispatch(sr, nowMs);
+                  const in15mRedispatch = isScheduledRideIn15MinRedispatchWindow(sr, nowMs);
+                  const isAssignedToMe = sr.driverId === driver.userId && sr.scheduledAccepted;
+                  const canAcceptNow = sr.status === 'requested' && !sr.driverId;
+                  const canStartPickupEarly =
+                    isAssignedToMe && sr.status === 'requested' && minsUntil <= 45;
+
+                  return (
+                    <div
+                      key={sr.id}
+                      className={`rounded-xl bg-white border p-3.5 text-xs space-y-2 ${
+                        in15mRedispatch
+                          ? 'border-red-400 ring-1 ring-red-200'
+                          : isAssignedToMe
+                            ? 'border-blue-300'
+                            : 'border-amber-300'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`text-[11px] font-extrabold uppercase ${
+                                sr.status === 'queued'
+                                  ? 'text-red-700'
+                                  : isAssignedToMe
+                                    ? 'text-blue-700'
+                                    : 'text-amber-800'
+                              }`}
+                            >
+                              {sr.status === 'queued'
+                                ? '#1 Priority Queued Next'
+                                : isAssignedToMe
+                                  ? 'My Scheduled Ride (#1 Priority)'
+                                  : 'First Priority Offer'}
+                            </span>
+                            {in15mRedispatch && (
+                              <span className="text-[11px] font-extrabold text-red-700">
+                                · 15-Min Redispatch Active
+                              </span>
+                            )}
+                            {sr.scheduledRedispatch15mRiderAckAt && (
+                              <span className="text-[11px] font-extrabold text-emerald-700">
+                                · Rider Confirmed
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-extrabold text-slate-900 text-sm">
+                              {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'TBD'}
+                            </span>
+                            <span className="font-mono text-[11px] font-bold text-blue-700">
+                              ({minsUntil > 0 ? `in ${minsUntil} min` : 'DUE NOW'})
+                            </span>
+                          </div>
+                          <div className="font-bold text-slate-900">
+                            {sr.riderName}
+                            {sr.riderPhone ? ` · ${sr.riderPhone}` : ''} ·{' '}
+                            {sr.paymentMethod === 'cash' ? (
+                              <span className="font-mono text-amber-800 tabular-nums">
+                                Collect Cash: ${sr.totalFare.toFixed(2)}
+                              </span>
+                            ) : (
+                              <span className="font-mono text-emerald-700 tabular-nums">
+                                Card: ${sr.totalFare.toFixed(2)} ($0 Cash)
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-slate-700">
+                            <span className="font-semibold">Pickup:</span> {sr.pickupAddress} →{' '}
+                            <span className="font-semibold">Dropoff:</span> {sr.dropoffAddress}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {isAssignedToMe ? (
+                              <>
+                                Auto-redispatches 15 min before pickup (lead check ~{leadMins} min
+                                prior
+                                {openAt
+                                  ? ` · ${openAt.toLocaleTimeString([], {
+                                      hour: 'numeric',
+                                      minute: '2-digit',
+                                    })}`
+                                  : ''}
+                                ).
+                              </>
+                            ) : sr.requestedDriverId === driver.userId ? (
+                              'Rider requested you — accept to lock onto your schedule.'
+                            ) : (
+                              'Accept to reserve on your schedule.'
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col items-end gap-1.5 shrink-0">
+                          {canAcceptNow &&
+                            driver.status !== 'offline' &&
+                            driver.status !== 'on_break' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const { ok, data } = await callApi(
+                                    `/api/rides/${sr.id}/accept`,
+                                    'POST',
+                                    { driverId: driver.userId },
+                                    'Scheduled ride accepted!'
+                                  );
+                                  if (ok && data?.status === 'accepted') {
+                                    launchFreeGoogleMapsDirections({
+                                      originLat: driverPhoneGps?.lat ?? driver.lat,
+                                      originLng: driverPhoneGps?.lng ?? driver.lng,
+                                      destinationAddress: sr.pickupAddress,
+                                      lat: sr.pickupLat,
+                                      lng: sr.pickupLng,
+                                    });
+                                  }
+                                }}
+                                className="min-h-[40px] rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap cursor-pointer"
+                              >
+                                Accept Scheduled Ride
+                              </button>
+                            )}
+                          {canStartPickupEarly &&
+                            driver.status !== 'offline' &&
+                            driver.status !== 'on_break' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const { ok, data } = await callApi(
+                                    `/api/rides/${sr.id}/accept`,
+                                    'POST',
+                                    { driverId: driver.userId, startPickupNow: true },
+                                    'Scheduled pickup started! Opening Free Google Maps directions.'
+                                  );
+                                  setShowScheduledModal(false);
+                                  setDriverSection('dispatch');
+                                  if (ok && data?.status === 'accepted') {
+                                    launchFreeGoogleMapsDirections({
+                                      originLat: driverPhoneGps?.lat ?? driver.lat,
+                                      originLng: driverPhoneGps?.lng ?? driver.lng,
+                                      destinationAddress: sr.pickupAddress,
+                                      lat: sr.pickupLat,
+                                      lng: sr.pickupLng,
+                                    });
+                                  }
+                                }}
+                                className="min-h-[40px] rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+                              >
+                                Start Pickup Now
+                              </button>
+                            )}
+                          {dispatchReady && sr.status !== 'requested' && (
+                            <span className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-extrabold text-white">
+                              HEAD TO PICKUP NOW
+                            </span>
+                          )}
+                          {isAssignedToMe && !canStartPickupEarly && sr.status === 'requested' && (
+                            <span className="text-[11px] font-bold text-blue-800">
+                              Scheduled &amp; Confirmed
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {isAssignedToMe && (
+                        <div
+                          className={`rounded-lg border px-3 py-2 text-[11px] font-semibold ${
+                            sr.scheduledReminder2hSentAt
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                              : 'border-slate-200 bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          {sr.scheduledReminder2hSentAt ? (
+                            <>
+                              <span className="font-extrabold text-emerald-800">
+                                2-Hour Reminder Sent (
+                                {new Date(sr.scheduledReminder2hSentAt).toLocaleTimeString([], {
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}
+                                ):
+                              </span>{' '}
+                              {sr.scheduledReminder2hMessage ||
+                                'Please log on within 45 minutes of pickup time.'}
+                            </>
+                          ) : (
+                            '2-hour reminder scheduled automatically (log on within 45 min of pickup).'
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Floating Supervisor Chat Icon — Dispatches immediately to available Supervisors (accepted anytime for ASAP advice) */}
       {(() => {

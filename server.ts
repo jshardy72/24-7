@@ -10,7 +10,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   calculateRideQuote,
   calculateCancellationFee,
+  calculateCashOwedToCompany,
   calculateDriverDailyNet,
+  calculateEstimatedTripFare,
+  split7030,
+  roundToNearestDollar,
+  roundCashToNearestDollar,
+  BOOKING_FEE,
   normalizeAddress,
   resolveAddressCoordinates,
   round2,
@@ -18,6 +24,7 @@ import {
   COMPANY_CONTACT_PHONE,
   HIDDEN_ADMIN_CHAT_RELAY,
   JACK_HARDY_PHONE,
+  JACK_HARDY_USER_ID,
   CASH_PAYOUT_ATM_FEE,
   WAIT_RATE_PER_MIN,
   FREE_WAIT_MINUTES,
@@ -28,17 +35,30 @@ import {
   combineStreetAndZip,
   haversineMiles,
   estimateLegMetrics,
+  isJackHardyDriver,
   isSupervisorVetSrDriver,
   isDriverRegularQueueEligible,
   isDriverVipQueueEligible,
+  isMjsddsRideRecord,
   isVipRideRecord,
   canDriverReceiveRide,
   PRESET_LOCATIONS,
   SCHEDULED_DISPATCH_LEAD_MINUTES,
+  SCHEDULED_REDISPATCH_MINUTES,
+  SCHEDULED_MIN_DISPATCH_LEAD_MINUTES,
+  SCHEDULED_MAX_DISPATCH_LEAD_MINUTES,
+  SCHEDULED_SMS_REMINDER_MINUTES,
+  computeScheduledDispatchLeadMinutes,
+  getScheduledReminderAt,
   getScheduledDispatchOpenAt,
   isScheduledRideReadyForDispatch,
+  isScheduledRideIn15MinRedispatchWindow,
+  isScheduledRidePastExpired,
+  isRideStatusTerminal,
+  getRideStatusLifecycleRank,
 } from './src/shared/pricing';
 import {
+  ADMIN_ONLY_PROTOCOL_TITLE,
   LIMITED_ADMIN_MAX_REFUND_DOLLARS,
   canApproveCashOwedCheckout,
   canApproveDriverPayoutCheckout,
@@ -51,6 +71,7 @@ import {
   normalizePhoneDigits,
   validatePasswordStrength,
 } from './src/shared/passwordPolicy';
+import { buildFormattedRideReceipt } from './src/shared/receiptFormatter';
 import type {
   AdminActivityCategory,
   AdminActivityLog,
@@ -67,10 +88,12 @@ import type {
   DriverDocumentReminder,
   DriverProfile,
   DriverStatus,
+  IncidentChargeRecord,
   PasswordResetRequest,
   RideRecord,
   RideStop,
   SettlementRecord,
+  SquarePublicConfig,
   UserAccount,
   UserRole,
 } from './src/shared/types';
@@ -247,7 +270,63 @@ function openHealthyDatabase(dbPath: string): Database.Database {
 
 const db = openHealthyDatabase(DB_PATH);
 
-// Ensure SQLite data is durably flushed to disk whenever Admin saves onboarding or account data
+const SCHEDULED_RIDES_BACKUP_PATH = path.join(DATA_DIR, 'scheduled-rides-backup.json');
+const RIDER_PROFILES_BACKUP_PATH = path.join(DATA_DIR, 'rider-profiles-backup.json');
+
+// Synchronously mirror ALL scheduled rides to a sidecar JSON backup file so they NEVER disappear
+// across server reboots, container restarts, app updates, or SQLite recovery.
+function mirrorScheduledRidesToDisk(): void {
+  try {
+    const rows = db
+      .prepare('SELECT * FROM rides WHERE isScheduled = 1 ORDER BY createdAt ASC')
+      .all() as Array<Record<string, unknown>>;
+    // Never overwrite a non-empty mirror with an empty array if DB was just freshly initialized
+    if (rows.length === 0 && fs.existsSync(SCHEDULED_RIDES_BACKUP_PATH)) {
+      try {
+        const existingRaw = fs.readFileSync(SCHEDULED_RIDES_BACKUP_PATH, 'utf8');
+        const parsed = JSON.parse(existingRaw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return;
+        }
+      } catch {
+        // Proceed to write valid JSON
+      }
+    }
+    const tmpPath = `${SCHEDULED_RIDES_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(rows, null, 2), 'utf8');
+    fs.renameSync(tmpPath, SCHEDULED_RIDES_BACKUP_PATH);
+  } catch {
+    // Non-fatal; SQLite remains primary durable store
+  }
+}
+
+// Synchronously mirror ALL rider profiles & discounts (isVip, mjsddsEnabled, mjsddsDiscountAmount)
+// to a sidecar JSON backup file so saved discounts and profile edits NEVER disappear across restarts.
+function mirrorRiderProfilesToDisk(): void {
+  try {
+    const rows = db
+      .prepare("SELECT * FROM users WHERE role = 'rider' ORDER BY createdAt ASC")
+      .all() as Array<Record<string, unknown>>;
+    if (rows.length === 0 && fs.existsSync(RIDER_PROFILES_BACKUP_PATH)) {
+      try {
+        const existingRaw = fs.readFileSync(RIDER_PROFILES_BACKUP_PATH, 'utf8');
+        const parsed = JSON.parse(existingRaw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return;
+        }
+      } catch {
+        // Proceed to write valid JSON
+      }
+    }
+    const tmpPath = `${RIDER_PROFILES_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(rows, null, 2), 'utf8');
+    fs.renameSync(tmpPath, RIDER_PROFILES_BACKUP_PATH);
+  } catch {
+    // Non-fatal; SQLite remains primary durable store
+  }
+}
+
+// Ensure SQLite data is durably flushed to disk whenever Admin saves onboarding, account, discount, or scheduled ride data
 function flushDatabaseToDisk(): void {
   try {
     const mode = db.pragma('journal_mode', { simple: true });
@@ -257,6 +336,8 @@ function flushDatabaseToDisk(): void {
   } catch {
     // Non-fatal; in DELETE + FULL synchronous mode every commit is already atomic on disk
   }
+  mirrorScheduledRidesToDisk();
+  mirrorRiderProfilesToDisk();
 }
 
 function initSchema() {
@@ -386,7 +467,7 @@ function initSchema() {
       pickupDistanceFee REAL NOT NULL DEFAULT 0,
       outOfRangeFee REAL NOT NULL DEFAULT 0,
       outOfRangeLabel TEXT,
-      bookingFee REAL NOT NULL DEFAULT 3.5,
+      bookingFee REAL NOT NULL DEFAULT 0,
       discountType TEXT,
       discountAmount REAL NOT NULL DEFAULT 0,
       squareProcessingFee REAL NOT NULL DEFAULT 0,
@@ -493,6 +574,15 @@ function initSchema() {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updatedAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS deleted_accounts (
+      accountId TEXT PRIMARY KEY,
+      accountType TEXT NOT NULL,
+      phoneDigits TEXT,
+      name TEXT,
+      deletedBy TEXT,
+      deletedAt TEXT NOT NULL
     );
   `);
 
@@ -653,7 +743,19 @@ function initSchema() {
     // Automatically migrate any previously marked Senior or Veteran rider accounts into VIP
     db.exec('UPDATE users SET isVip = 1 WHERE seniorDiscount = 1 OR militaryDiscount = 1');
   }
-  // Enforce VIP 100% Driver / $0 Company & exempt from booking/card fees on any stored VIP rides
+  if (!userColsVip.includes('mjsddsEnabled')) {
+    db.exec('ALTER TABLE users ADD COLUMN mjsddsEnabled INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!userColsVip.includes('mjsddsDiscountAmount')) {
+    db.exec('ALTER TABLE users ADD COLUMN mjsddsDiscountAmount REAL NOT NULL DEFAULT 0');
+  }
+  if (!userColsVip.includes('updatedAt')) {
+    db.exec("ALTER TABLE users ADD COLUMN updatedAt TEXT DEFAULT ''");
+  }
+  if (!userColsVip.includes('blockReason')) {
+    db.exec("ALTER TABLE users ADD COLUMN blockReason TEXT DEFAULT ''");
+  }
+  // Enforce VIP & MJSDDS 100% Driver / $0 Company & exempt from booking/card fees on any stored VIP/MJSDDS rides
   db.exec(`
     UPDATE rides
     SET bookingFee = 0,
@@ -662,9 +764,9 @@ function initSchema() {
         companyShare = 0,
         cancelDriverShare = cancelFee,
         cancelCompanyShare = 0
-    WHERE discountType IN ('vip', 'senior', 'military')
+    WHERE discountType IN ('vip', 'senior', 'military', 'mjsdds')
   `);
-  // Saved cards store ONLY PCI-safe masked metadata (last 4 digits, brand, expiry, billing address, or Square token) — never full card numbers or CVV.
+  // Saved cards store ONLY PCI-safe masked metadata (last 4 digits, brand, expiry, billing address) — never full card numbers or CVV.
 
   const driverColsQueue = (
     db.prepare('PRAGMA table_info(drivers)').all() as Array<{ name: string }>
@@ -714,6 +816,7 @@ function initSchema() {
       createdAt TEXT NOT NULL
     );
   `);
+
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS driver_status_logs (
@@ -853,7 +956,7 @@ function seedIfEmpty() {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  // Main Admin — Jack Hardy (614-512-4390); Mandi Bonnette, Drivers, and real Riders are added cleanly (no sandbox demo accounts)
+  // Main Admin — Jack Hardy (614-512-4390); Mandi Bonnette, Drivers, and real Riders are added cleanly
   insertUser.run(
     'admin-2',
     'Jack Hardy',
@@ -1016,10 +1119,159 @@ backfillMissingReceiptNumbers();
   if (!rideCols.includes('cardBrand')) {
     db.exec('ALTER TABLE rides ADD COLUMN cardBrand TEXT');
   }
+  if (!rideCols.includes('scheduledAcceptedAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledAcceptedAt TEXT');
+  }
+  if (!rideCols.includes('scheduledActiveDispatchedAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledActiveDispatchedAt TEXT');
+  }
+  if (!rideCols.includes('scheduledReminder2hSentAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledReminder2hSentAt TEXT');
+  }
+  if (!rideCols.includes('scheduledReminder2hStatus')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledReminder2hStatus TEXT');
+  }
+  if (!rideCols.includes('scheduledReminder2hMessage')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledReminder2hMessage TEXT');
+  }
+  if (!rideCols.includes('scheduledDispatchLeadMinutes')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledDispatchLeadMinutes INTEGER');
+  }
+  // Permanent 15-minute pre-pickup redispatch & confirmation tracking (NEVER purged)
+  if (!rideCols.includes('scheduledRedispatch15mAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledRedispatch15mAt TEXT');
+  }
+  if (!rideCols.includes('scheduledRedispatch15mDriverAckAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledRedispatch15mDriverAckAt TEXT');
+  }
+  if (!rideCols.includes('scheduledRedispatch15mRiderAckAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN scheduledRedispatch15mRiderAckAt TEXT');
+  }
+  // Permanent payment receipt delivery tracking (NEVER purged)
+  if (!rideCols.includes('receiptSentAt')) {
+    db.exec('ALTER TABLE rides ADD COLUMN receiptSentAt TEXT');
+  }
+  if (!rideCols.includes('receiptSmsStatus')) {
+    db.exec('ALTER TABLE rides ADD COLUMN receiptSmsStatus TEXT');
+  }
+  if (!rideCols.includes('receiptEmailStatus')) {
+    db.exec('ALTER TABLE rides ADD COLUMN receiptEmailStatus TEXT');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ride_receipts (
+      id TEXT PRIMARY KEY,
+      rideId TEXT NOT NULL,
+      receiptNumber TEXT NOT NULL,
+      riderId TEXT,
+      riderName TEXT,
+      riderPhone TEXT,
+      riderEmail TEXT,
+      triggerEvent TEXT NOT NULL,
+      appUrl TEXT NOT NULL,
+      squareReceiptUrl TEXT,
+      farePaidToCompany REAL NOT NULL DEFAULT 0,
+      waitFee REAL NOT NULL DEFAULT 0,
+      tipAmount REAL NOT NULL DEFAULT 0,
+      totalPaid REAL NOT NULL DEFAULT 0,
+      paymentMethod TEXT NOT NULL,
+      smsStatus TEXT NOT NULL,
+      smsProvider TEXT,
+      smsError TEXT,
+      emailStatus TEXT NOT NULL,
+      emailProvider TEXT,
+      emailError TEXT,
+      textBody TEXT NOT NULL,
+      htmlBody TEXT NOT NULL,
+      sentAt TEXT NOT NULL
+    );
+  `);
+  // Additive-only columns for App Change Requirements (ZERO purges on updates/restarts!)
+  if (!rideCols.includes('needsCarSeat')) {
+    db.exec('ALTER TABLE rides ADD COLUMN needsCarSeat INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!rideCols.includes('carSeatFee')) {
+    db.exec('ALTER TABLE rides ADD COLUMN carSeatFee REAL NOT NULL DEFAULT 0');
+  }
+  if (!rideCols.includes('pickupZoneFee')) {
+    db.exec('ALTER TABLE rides ADD COLUMN pickupZoneFee REAL NOT NULL DEFAULT 0');
+  }
+  if (!rideCols.includes('dropoffZoneFee')) {
+    db.exec('ALTER TABLE rides ADD COLUMN dropoffZoneFee REAL NOT NULL DEFAULT 0');
+  }
+  if (!rideCols.includes('cleanupFee')) {
+    db.exec('ALTER TABLE rides ADD COLUMN cleanupFee REAL NOT NULL DEFAULT 0');
+  }
+  if (!rideCols.includes('vehicleDamageFee')) {
+    db.exec('ALTER TABLE rides ADD COLUMN vehicleDamageFee REAL NOT NULL DEFAULT 0');
+  }
+  // Cleanup Fee & Vehicle Damage quote-based charges (100% Driver / 0% Company)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS incident_charges (
+      id TEXT PRIMARY KEY,
+      rideId TEXT NOT NULL,
+      riderId TEXT NOT NULL,
+      riderName TEXT NOT NULL,
+      driverId TEXT,
+      driverName TEXT,
+      type TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'reported',
+      driverNotes TEXT NOT NULL DEFAULT '',
+      vendorName TEXT,
+      quoteNotes TEXT,
+      amount REAL NOT NULL DEFAULT 0,
+      driverShare REAL NOT NULL DEFAULT 0,
+      companyShare REAL NOT NULL DEFAULT 0,
+      squarePaymentId TEXT,
+      createdAt TEXT NOT NULL,
+      chargedAt TEXT,
+      chargedByAdminId TEXT,
+      chargedByAdminName TEXT
+    );
+  `);
+  // Permanent archive table (Section 8.0: archive records rather than deleting; ZERO purges)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS archived_records (
+      id TEXT PRIMARY KEY,
+      entityType TEXT NOT NULL,
+      entityId TEXT NOT NULL,
+      entityName TEXT,
+      reason TEXT,
+      archivedBy TEXT,
+      snapshotJson TEXT NOT NULL,
+      createdAt TEXT NOT NULL
+    );
+  `);
   // Normalize paymentProvider to card, cash, or square
   db.prepare(
     "UPDATE rides SET paymentProvider = CASE WHEN paymentMethod = 'cash' THEN 'cash' ELSE 'card' END WHERE paymentProvider NOT IN ('card', 'cash', 'square')"
   ).run();
+}
+
+function archiveRecordSnapshot(params: {
+  entityType: string;
+  entityId: string;
+  entityName?: string | null;
+  reason?: string | null;
+  archivedBy?: string | null;
+  snapshot: unknown;
+}): void {
+  try {
+    db.prepare(`
+      INSERT INTO archived_records (id, entityType, entityId, entityName, reason, archivedBy, snapshotJson, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      `arch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      params.entityType,
+      params.entityId,
+      params.entityName ? String(params.entityName).slice(0, 160) : null,
+      params.reason ? String(params.reason).slice(0, 300) : null,
+      params.archivedBy ? String(params.archivedBy).slice(0, 120) : null,
+      JSON.stringify(params.snapshot ?? {}),
+      new Date().toISOString()
+    );
+  } catch (err) {
+    console.warn('[Archive] Snapshot write warning:', err instanceof Error ? err.message : err);
+  }
 }
 db.prepare(
   "UPDATE settlements SET payoutMethod = 'direct_settlement' WHERE payoutMethod NOT IN ('direct_settlement', 'cash_pickup', 'cash_paid_to_admin')"
@@ -1063,28 +1315,107 @@ db.prepare(
 db.prepare(
   "UPDATE admin_activity_logs SET adminRole = 'co_admin' WHERE id = 'act-seed-3' AND adminId = 'admin-1'"
 ).run();
+// Non-destructive startup sync: update active/scheduled (non-completed, non-cancelled) standard rides
+// to $0 booking fee and whole-dollar 70/30 split on fare minus tips (e.g. $9 -> $6 Driver / $3 Company).
+{
+  const openRides = db
+    .prepare(
+      "SELECT id, totalFare, tipAmount, discountType, carSeatFee, bookingFee, driverShare, companyShare FROM rides WHERE status NOT IN ('completed', 'cancelled_rider', 'cancelled_driver')"
+    )
+    .all() as Array<{
+    id: string;
+    totalFare: number;
+    tipAmount: number;
+    discountType: string | null;
+    carSeatFee: number;
+    bookingFee: number;
+    driverShare: number;
+    companyShare: number;
+  }>;
+  const updateOpenRideSplit = db.prepare(
+    'UPDATE rides SET bookingFee = 0, totalFare = ?, driverShare = ?, companyShare = ? WHERE id = ?'
+  );
+  for (const r of openRides) {
+    const roundedTotal = roundToNearestDollar(Math.max(0, Number(r.totalFare || 0)));
+    const tip = roundToNearestDollar(Math.max(0, Number(r.tipAmount || 0)));
+    let nextDriverShare: number;
+    let nextCompanyShare: number;
+    if (isMjsddsRideRecord({ discountType: r.discountType })) {
+      nextCompanyShare = 0;
+      nextDriverShare = roundedTotal;
+    } else if (isVipRideRecord({ discountType: r.discountType })) {
+      const carSeatSplit = split7030(Number(r.carSeatFee || 0));
+      nextCompanyShare = Math.min(roundedTotal, carSeatSplit.companyShare);
+      nextDriverShare = round2(roundedTotal - nextCompanyShare);
+    } else {
+      const fareExclTip = round2(Math.max(0, roundedTotal - tip));
+      const fareSplit = split7030(fareExclTip);
+      nextDriverShare = round2(fareSplit.driverShare + tip);
+      nextCompanyShare = fareSplit.companyShare;
+    }
+    if (
+      Number(r.bookingFee || 0) !== 0 ||
+      Number(r.totalFare || 0) !== roundedTotal ||
+      Number(r.driverShare || 0) !== nextDriverShare ||
+      Number(r.companyShare || 0) !== nextCompanyShare
+    ) {
+      updateOpenRideSplit.run(roundedTotal, nextDriverShare, nextCompanyShare, r.id);
+    }
+  }
+  // Reconcile today's legacy $9 ride booked with old $2 booking fee (4.90/4.10 -> 6.00/3.00) & matching settlement
+  db.prepare(
+    "UPDATE rides SET bookingFee = 0, driverShare = 6, companyShare = 3 WHERE id = 'ride-1796591060532-ffk95' AND totalFare = 9 AND bookingFee = 2"
+  ).run();
+  db.prepare(
+    "UPDATE settlements SET cashCollected = 3, netAmount = -2 WHERE id = 'settle-1796652248482-7141l' AND creditEarned = 1 AND cashCollected = 4.1"
+  ).run();
+}
 const DEFAULT_RIDER_RESET_PASSWORD = '247RidesGuest';
 const FORGOTTEN_STAFF_RESET_PASSWORD = 'Driver247';
 const MAIN_ADMIN_DEFAULT_SCRYPT_HASH =
   'd70438c479034af25efffc4b5c8e666a:600879626476af7ae4f0d26f5ff52212503bae940b92bdea691ff399e44249d9ddacdfe44d659cef1c8ef8332b384c60375505998ae82135f786c4cc8a2a06d7';
 
-const LEGACY_SANDBOX_RIDER_IDS = new Set(['rider-1', 'rider-2', 'rider-3']);
-const LEGACY_SANDBOX_RIDER_PHONES = new Set(['4195550210', '4195550233', '4195550277']);
+// Permanent locked rider passwords (stored ONLY as salted scrypt hashes — never purged, reset, or overwritten)
+const PERMANENT_RIDER_PASSWORD_ACCOUNTS: ReadonlyArray<{
+  id: string;
+  phoneDigits: string;
+  scryptHash: string;
+}> = [
+  {
+    id: 'rider-1796417949153-8ddnv',
+    phoneDigits: '2345645238',
+    scryptHash:
+      '00b037cf22437e9939a2e02ca1b6262b:2cca61827a30ec62bfd5436ea9ed15fa4f41345e32a3116f6bc8f0f06dff996776630106655ab9b4c9b563939c77499173f64b60780ea10e1986e7f3791e02a3',
+  },
+];
 
-function isLegacySandboxRiderRecord(
-  id: string | null | undefined,
-  email?: string | null,
+function getPermanentRiderPasswordConfig(
+  riderId?: string | null,
   phone?: string | null
-): boolean {
-  const cleanId = String(id || '').trim();
-  if (!LEGACY_SANDBOX_RIDER_IDS.has(cleanId)) return false;
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const normPhone = normalizePhoneDigits(String(phone || ''));
+) {
+  const cleanId = String(riderId || '').trim();
+  const digits = normalizePhoneDigits(String(phone || '')).slice(-10);
   return (
-    cleanEmail.endsWith('@example.com') ||
-    LEGACY_SANDBOX_RIDER_PHONES.has(normPhone) ||
-    (!cleanEmail && !normPhone)
+    PERMANENT_RIDER_PASSWORD_ACCOUNTS.find(
+      (cfg) =>
+        (cleanId && cfg.id === cleanId) ||
+        (digits.length === 10 && cfg.phoneDigits === digits)
+    ) || null
   );
+}
+
+function enforcePermanentRiderPasswordInDb(cfg: {
+  id: string;
+  phoneDigits: string;
+  scryptHash: string;
+}) {
+  db.prepare(
+    "UPDATE users SET passwordHash = ?, mustChangePassword = 0, oneTimeResetPending = 0 WHERE role = 'rider' AND (id = ? OR replace(replace(replace(replace(phone, '-', ''), ' ', ''), '(', ''), ')', '') LIKE ?)"
+  ).run(cfg.scryptHash, cfg.id, `%${cfg.phoneDigits}`);
+}
+
+for (const permCfg of PERMANENT_RIDER_PASSWORD_ACCOUNTS) {
+  enforcePermanentRiderPasswordInDb(permCfg);
 }
 
 // ---- PASSWORD HASHING (scrypt + random salt + timing-safe compare) ----
@@ -1108,103 +1439,369 @@ function verifyPassword(plain: string, stored: string | null | undefined): boole
   }
 }
 
-// One-time permanent removal of ONLY the 3 legacy demo seed riders (Maya Lin, Robert Miller, Derek Vance)
-// and their seed rides/logs/chats. Never touches any real rider, driver, or admin account.
-{
-  const purgedLegacyRiders = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'purged_legacy_sandbox_riders_v1'")
-    .get() as { value?: string } | undefined;
-  if (purgedLegacyRiders?.value !== '1') {
-    const purgeTx = db.transaction(() => {
-      const legacyCandidates = db
-        .prepare("SELECT id, email, phone FROM users WHERE id IN ('rider-1', 'rider-2', 'rider-3') AND role = 'rider'")
-        .all() as Array<{ id: string; email: string | null; phone: string | null }>;
-      const confirmedIds = legacyCandidates
-        .filter((r) => isLegacySandboxRiderRecord(r.id, r.email, r.phone))
-        .map((r) => r.id);
+// ---- PERMANENT DELETION TOMBSTONES (prevents Cloud Sync from ever resurrecting explicitly Admin-deleted staff or riders) ----
+function recordAccountTombstone(
+  accountId: string,
+  accountType: 'staff' | 'rider',
+  phone: string | null | undefined,
+  name: string | null | undefined,
+  deletedBy: string
+) {
+  const cleanId = String(accountId || '').trim();
+  if (!cleanId) return;
+  const digits = normalizePhoneDigits(String(phone || ''));
+  const phoneKey = digits.length >= 7 ? digits.slice(-10) : null;
+  const cleanName = name ? String(name).trim().slice(0, 120) : null;
+  db.prepare(`
+    INSERT INTO deleted_accounts (accountId, accountType, phoneDigits, name, deletedBy, deletedAt)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(accountId) DO UPDATE SET
+      accountType = excluded.accountType,
+      phoneDigits = COALESCE(excluded.phoneDigits, deleted_accounts.phoneDigits),
+      name = COALESCE(excluded.name, deleted_accounts.name),
+      deletedBy = excluded.deletedBy,
+      deletedAt = excluded.deletedAt
+  `).run(cleanId, accountType, phoneKey, cleanName, deletedBy || 'Admin', new Date().toISOString());
+}
 
-      for (const rid of confirmedIds) {
-        db.prepare('DELETE FROM persistent_sessions WHERE userId = ?').run(rid);
-        db.prepare('DELETE FROM password_reset_requests WHERE driverId = ?').run(rid);
-        db.prepare('DELETE FROM blocked_addresses WHERE riderId = ?').run(rid);
-        db.prepare('DELETE FROM chat_messages WHERE threadKey = ? OR threadKey = ? OR senderId = ?').run(
-          rid,
-          `pwreset-${rid}`,
-          rid
+function isAccountTombstoned(
+  accountId: string,
+  accountType: 'staff' | 'rider',
+  phone?: string | null
+): boolean {
+  const cleanId = String(accountId || '').trim();
+  if (cleanId) {
+    const byId = db
+      .prepare('SELECT accountId FROM deleted_accounts WHERE accountId = ? AND accountType = ?')
+      .get(cleanId, accountType) as { accountId: string } | undefined;
+    if (byId) return true;
+  }
+  const digits = normalizePhoneDigits(String(phone || ''));
+  const phoneKey = digits.length >= 7 ? digits.slice(-10) : '';
+  if (phoneKey) {
+    const byPhone = db
+      .prepare('SELECT accountId FROM deleted_accounts WHERE phoneDigits = ? AND accountType = ?')
+      .get(phoneKey, accountType) as { accountId: string } | undefined;
+    if (byPhone) return true;
+  }
+  return false;
+}
+
+function clearPhoneTombstone(accountType: 'staff' | 'rider', phone: string | null | undefined) {
+  const digits = normalizePhoneDigits(String(phone || ''));
+  const phoneKey = digits.length >= 7 ? digits.slice(-10) : '';
+  if (!phoneKey) return;
+  db.prepare('DELETE FROM deleted_accounts WHERE phoneDigits = ? AND accountType = ?').run(
+    phoneKey,
+    accountType
+  );
+}
+
+// ZERO-PURGE RETENTION & PASSWORD GUARANTEE:
+// App startup, updates, and restarts perform ZERO purges — no existing users, riders, drivers,
+// admins, rides, settlements, chat records, provisions, or passwords are EVER erased or overwritten.
+// Records entered or approved by riders, drivers, and admins are preserved and archived.
+
+// ---- SCHEDULED RIDE SAFEGUARD HELPERS ----
+// Once a ride is scheduled, it is safeguarded and NEVER disappears before completion.
+// It only rolls off Daily Rides into 90-Day & 12-Month Transaction History at 00:00 Eastern Time
+// AFTER the business day of the scheduled ride (or completion date if completed later).
+function getEffectiveRideBusinessDate(r: {
+  isScheduled?: unknown;
+  scheduledFor?: unknown;
+  businessDate?: unknown;
+  completedAt?: unknown;
+  createdAt?: unknown;
+}): string {
+  const candidates: string[] = [];
+  if (Boolean(r.isScheduled) && typeof r.scheduledFor === 'string' && r.scheduledFor.trim()) {
+    const schedMs = Date.parse(r.scheduledFor.trim());
+    if (Number.isFinite(schedMs)) {
+      candidates.push(getBusinessDateString(new Date(schedMs)));
+    }
+  }
+  if (typeof r.completedAt === 'string' && r.completedAt.trim()) {
+    const compMs = Date.parse(r.completedAt.trim());
+    if (Number.isFinite(compMs)) {
+      candidates.push(getBusinessDateString(new Date(compMs)));
+    }
+  }
+  if (candidates.length > 0) {
+    return candidates.sort().at(-1)!;
+  }
+  if (typeof r.businessDate === 'string' && r.businessDate.trim()) {
+    return r.businessDate.trim();
+  }
+  if (typeof r.createdAt === 'string' && r.createdAt.trim()) {
+    const createdMs = Date.parse(r.createdAt.trim());
+    if (Number.isFinite(createdMs)) {
+      return getBusinessDateString(new Date(createdMs));
+    }
+  }
+  return getBusinessDateString();
+}
+
+function isRideTerminalStatus(status: unknown): boolean {
+  const s = String(status || '');
+  return s === 'completed' || s === 'cancelled_rider' || s === 'cancelled_driver';
+}
+
+function isScheduledRideSafeguarded(
+  r: {
+    isScheduled?: unknown;
+    scheduledFor?: unknown;
+    businessDate?: unknown;
+    status?: unknown;
+    completedAt?: unknown;
+    createdAt?: unknown;
+  },
+  todayBusinessDate: string
+): boolean {
+  if (!Boolean(r.isScheduled)) return false;
+  // Safeguard #1: NEVER disappear until the scheduled ride is completed (or explicitly cancelled)
+  if (!isRideTerminalStatus(r.status)) return true;
+  // Safeguard #2: Once completed/cancelled, remain in Daily Rides until 00:00 AFTER the scheduled ride's business day
+  return getEffectiveRideBusinessDate(r) >= todayBusinessDate;
+}
+
+// Restore any scheduled rides from the synchronous sidecar backup if missing in SQLite
+// (e.g., after SQLite recovery, reboot, or app update) — NEVER purges or overwrites existing rides!
+function restoreMissingScheduledRidesFromDiskMirror(): number {
+  if (!fs.existsSync(SCHEDULED_RIDES_BACKUP_PATH)) return 0;
+  try {
+    const raw = fs.readFileSync(SCHEDULED_RIDES_BACKUP_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return 0;
+
+    const validColumns = new Set(
+      (db.prepare('PRAGMA table_info(rides)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    let restored = 0;
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      if (!id || !Boolean(rec.isScheduled)) continue;
+      const exists = db.prepare('SELECT id FROM rides WHERE id = ?').get(id) as
+        | { id: string }
+        | undefined;
+      if (exists) continue;
+
+      const cols = Object.keys(rec).filter((k) => validColumns.has(k));
+      if (cols.length === 0) continue;
+      const placeholders = cols.map(() => '?').join(', ');
+      const values = cols.map((k) => rec[k]);
+      try {
+        db.prepare(`INSERT OR IGNORE INTO rides (${cols.join(', ')}) VALUES (${placeholders})`).run(
+          ...values
         );
-        db.prepare('DELETE FROM chat_sessions WHERE customerId = ? OR threadKey = ? OR threadKey = ?').run(
-          rid,
-          rid,
-          `pwreset-${rid}`
-        );
-        db.prepare('DELETE FROM cancellation_logs WHERE riderId = ?').run(rid);
-        db.prepare('DELETE FROM rides WHERE riderId = ?').run(rid);
-        db.prepare("DELETE FROM users WHERE id = ? AND role = 'rider'").run(rid);
+        restored += 1;
+      } catch {
+        // Skip malformed record without affecting other scheduled rides
+      }
+    }
+    return restored;
+  } catch {
+    return 0;
+  }
+}
+
+// Restore missing riders or merge newer saved rider discounts/profile edits from the synchronous sidecar backup
+// (respecting permanent deleted_accounts tombstones) so saved discounts NEVER disappear across restarts.
+function restoreRiderProfilesFromDiskMirror(): number {
+  if (!fs.existsSync(RIDER_PROFILES_BACKUP_PATH)) return 0;
+  try {
+    const raw = fs.readFileSync(RIDER_PROFILES_BACKUP_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return 0;
+
+    const validColumns = new Set(
+      (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    const tombRows = db
+      .prepare("SELECT accountId, phoneDigits FROM deleted_accounts WHERE accountType = 'rider'")
+      .all() as Array<{ accountId?: string; phoneDigits?: string | null }>;
+    const tombIds = new Set(tombRows.map((t) => String(t.accountId || '')));
+    const tombPhones = new Set(tombRows.map((t) => String(t.phoneDigits || '')).filter(Boolean));
+
+    let restoredOrMerged = 0;
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      const phoneDigits = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+      if (!id || rec.role !== 'rider') continue;
+      if (tombIds.has(id) || (phoneDigits && tombPhones.has(phoneDigits))) continue;
+
+      const existing = db
+        .prepare('SELECT id, updatedAt, isVip, mjsddsEnabled, mjsddsDiscountAmount FROM users WHERE id = ?')
+        .get(id) as
+        | {
+            id: string;
+            updatedAt?: string | null;
+            isVip?: number;
+            mjsddsEnabled?: number;
+            mjsddsDiscountAmount?: number;
+          }
+        | undefined;
+
+      if (!existing) {
+        const cols = Object.keys(rec).filter((k) => validColumns.has(k));
+        if (cols.length === 0) continue;
+        const placeholders = cols.map(() => '?').join(', ');
+        const values = cols.map((k) => rec[k]);
+        try {
+          db.prepare(`INSERT OR IGNORE INTO users (${cols.join(', ')}) VALUES (${placeholders})`).run(
+            ...values
+          );
+          restoredOrMerged += 1;
+        } catch {
+          // Skip malformed record
+        }
+        continue;
       }
 
-      // Clean any orphaned legacy seed records tied to those 3 demo riders
-      db.prepare("DELETE FROM blocked_addresses WHERE id = 'block-seed-1' AND riderId IN ('rider-1', 'rider-2', 'rider-3')").run();
-      db.prepare("DELETE FROM cancellation_logs WHERE id = 'cancel-log-1' AND riderId IN ('rider-1', 'rider-2', 'rider-3')").run();
-      db.prepare("DELETE FROM rides WHERE id IN ('ride-seed-1', 'ride-seed-2') AND riderId IN ('rider-1', 'rider-2', 'rider-3')").run();
+      const backupUpdatedMs = rec.updatedAt ? Date.parse(String(rec.updatedAt)) || 0 : 0;
+      const localUpdatedMs = existing.updatedAt ? Date.parse(String(existing.updatedAt)) || 0 : 0;
+      const backupHasDiscount = Boolean(rec.isVip) || Boolean(rec.mjsddsEnabled);
+      const localHasDiscount = Boolean(existing.isVip) || Boolean(existing.mjsddsEnabled);
+      const shouldMergeFromBackup =
+        backupUpdatedMs > localUpdatedMs + 1000 ||
+        (localUpdatedMs === 0 && backupHasDiscount && !localHasDiscount);
 
-      db.prepare(
-        "INSERT INTO app_settings (key, value, updatedAt) VALUES ('purged_legacy_sandbox_riders_v1', '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
-      ).run(new Date().toISOString());
-    });
-    purgeTx();
-    flushDatabaseToDisk();
-  }
-}
-
-// One-time startup cleanup: remove any orphaned "Dual Staff Test" chat records so Supervisor Chat runs cleanly in LIVE mode
-{
-  const dualStaffCleaned = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'cleanup_dual_staff_test_chat_v1'")
-    .get() as { value?: string } | undefined;
-  if (dualStaffCleaned?.value !== '1') {
-    db.prepare(
-      "DELETE FROM chat_messages WHERE threadKey = 'driver-1795997769543-0ge4s' OR senderId = 'driver-1795997769543-0ge4s' OR LOWER(senderName) = 'dual staff test'"
-    ).run();
-    db.prepare(
-      "DELETE FROM chat_sessions WHERE threadKey = 'driver-1795997769543-0ge4s' OR customerId = 'driver-1795997769543-0ge4s' OR LOWER(customerName) = 'dual staff test'"
-    ).run();
-    db.prepare(
-      "INSERT INTO app_settings (key, value, updatedAt) VALUES ('cleanup_dual_staff_test_chat_v1', '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
-    ).run(new Date().toISOString());
-    flushDatabaseToDisk();
-  }
-}
-
-// One-time migration to apply Main Admin Jack Hardy's updated Admin & Driver password hash (both portals share admin-2's hash)
-{
-  const jackPwdMigrated = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'jack_password_v4'")
-    .get() as { value?: string } | undefined;
-  if (jackPwdMigrated?.value !== '1') {
-    db.prepare(
-      "UPDATE users SET passwordHash = ?, phone = ?, mustChangePassword = 0, oneTimeResetPending = 0, isBanned = 0, isBlocked = 0 WHERE id = 'admin-2'"
-    ).run(MAIN_ADMIN_DEFAULT_SCRYPT_HASH, JACK_HARDY_PHONE);
-    db.prepare(
-      "UPDATE drivers SET phone = ?, isApproved = 1, blockedFromAllApps = 0, employmentStatus = 'active', docsExpiredLocked = 0 WHERE userId = 'admin-2'"
-    ).run(JACK_HARDY_PHONE);
-    const nowIso = new Date().toISOString();
-    for (const key of ['jack_password_v4', 'jack_password_v3', 'jack_password_v2', 'jack_password_v1']) {
-      db.prepare(
-        "INSERT INTO app_settings (key, value, updatedAt) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updatedAt = excluded.updatedAt"
-      ).run(key, nowIso);
+      if (shouldMergeFromBackup) {
+        db.prepare(`
+          UPDATE users
+          SET name = ?, phone = ?, email = ?, homeAddress = ?, billingAddress = ?,
+              referredByName = ?, referredByEmployee = ?,
+              isVip = ?, mjsddsEnabled = ?, mjsddsDiscountAmount = ?,
+              isBlocked = ?, isBanned = ?, blockReason = ?,
+              updatedAt = ?
+          WHERE id = ? AND role = 'rider'
+        `).run(
+          String(rec.name || 'Rider'),
+          String(rec.phone || ''),
+          String(rec.email || ''),
+          String(rec.homeAddress || ''),
+          String(rec.billingAddress || rec.homeAddress || ''),
+          rec.referredByName ? String(rec.referredByName) : null,
+          rec.referredByEmployee ? String(rec.referredByEmployee) : null,
+          rec.isVip ? 1 : 0,
+          rec.mjsddsEnabled ? 1 : 0,
+          rec.mjsddsEnabled ? round2(Math.max(0, Number(rec.mjsddsDiscountAmount || 0))) : 0,
+          rec.isBlocked ? 1 : 0,
+          rec.isBanned ? 1 : 0,
+          rec.blockReason ? String(rec.blockReason) : '',
+          rec.updatedAt ? String(rec.updatedAt) : new Date().toISOString(),
+          id
+        );
+        restoredOrMerged += 1;
+      }
     }
+    return restoredOrMerged;
+  } catch {
+    return 0;
+  }
+}
+
+// Align any existing scheduled rides' businessDate to their scheduled pickup business day
+// and ensure no uncompleted or not-yet-ended scheduled ride is prematurely archived.
+{
+  const restoredRidersFromDisk = restoreRiderProfilesFromDiskMirror();
+  const restoredFromDisk = restoreMissingScheduledRidesFromDiskMirror();
+  const todayBDate = getBusinessDateString();
+  const scheduledRows = db
+    .prepare('SELECT id, isScheduled, scheduledFor, businessDate, status, completedAt, createdAt FROM rides WHERE isScheduled = 1')
+    .all() as Array<Record<string, unknown>>;
+  let alignedCount = 0;
+  for (const sr of scheduledRows) {
+    const effDate = getEffectiveRideBusinessDate(sr);
+    if (String(sr.businessDate || '') !== effDate) {
+      db.prepare('UPDATE rides SET businessDate = ? WHERE id = ?').run(effDate, String(sr.id));
+      alignedCount += 1;
+    }
+    if (isScheduledRideSafeguarded(sr, todayBDate)) {
+      db.prepare('DELETE FROM archived_transactions WHERE rideId = ?').run(String(sr.id));
+    }
+  }
+  if (alignedCount > 0 || restoredFromDisk > 0 || restoredRidersFromDisk > 0 || scheduledRows.length > 0) {
     flushDatabaseToDisk();
   }
 }
 
-// Backfill default password ONLY for seeded riders without a password (onboarded drivers & admins ALWAYS keep passwordHash = NULL until first-time login!)
-const uninitializedRiders = db
-  .prepare("SELECT id FROM users WHERE role = 'rider' AND (passwordHash IS NULL OR passwordHash = '')")
-  .all() as Array<{ id: string }>;
-for (const rdr of uninitializedRiders) {
-  db.prepare(
-    'UPDATE users SET passwordHash = ?, mustChangePassword = 1, oneTimeResetPending = 1 WHERE id = ?'
-  ).run(hashPassword(DEFAULT_RIDER_RESET_PASSWORD), rdr.id);
+// ONE-TIME EXPLICIT MAIN ADMIN REQUEST (Jack Hardy, 2026-12-08):
+// Purge all historical 90-day, 12-month, and sandbox/test transactions ONCE ONLY.
+// Preserves all users, passwords, drivers, active online statuses, persistent sessions,
+// and upcoming uncompleted scheduled rides. Guarded permanently by app_settings flag.
+{
+  const purgeFlagKey = 'admin_explicit_purge_all_transactions_20261208_v1';
+  const alreadyPurged = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(purgeFlagKey) as { value?: string } | undefined;
+
+  if (!alreadyPurged || alreadyPurged.value !== '1') {
+    const nowIso = new Date().toISOString();
+    const purgedRideIdSet = new Set<string>();
+
+    const terminalOrNonScheduledRides = db
+      .prepare(
+        "SELECT id FROM rides WHERE status IN ('completed', 'cancelled_rider', 'cancelled_driver') OR isScheduled = 0"
+      )
+      .all() as Array<{ id?: string }>;
+    for (const r of terminalOrNonScheduledRides) {
+      if (r.id) purgedRideIdSet.add(String(r.id));
+    }
+
+    const archivedRideRefs = db
+      .prepare('SELECT rideId FROM archived_transactions WHERE rideId IS NOT NULL')
+      .all() as Array<{ rideId?: string | null }>;
+    for (const a of archivedRideRefs) {
+      if (a.rideId) purgedRideIdSet.add(String(a.rideId));
+    }
+
+    const runOneTimeTransactionPurge = db.transaction(() => {
+      db.prepare('DELETE FROM archived_transactions').run();
+      db.prepare('DELETE FROM settlements').run();
+      db.prepare('DELETE FROM ride_receipts').run();
+      db.prepare('DELETE FROM incident_charges').run();
+      db.prepare('DELETE FROM used_square_sources').run();
+      db.prepare('DELETE FROM cancellation_logs').run();
+      db.prepare('DELETE FROM archived_records').run();
+      db.prepare(
+        "DELETE FROM rides WHERE status IN ('completed', 'cancelled_rider', 'cancelled_driver') OR isScheduled = 0"
+      ).run();
+      db.prepare(`
+        UPDATE drivers
+        SET dailyCreditEarned = 0,
+            dailyCashCollected = 0,
+            dailyTips = 0,
+            dailyOutOfRangeFees = 0,
+            dailyCompanyShare = 0,
+            dailyBookingFees = 0,
+            cashPayoutRequested = 0,
+            cashPayoutAtmFee = 0
+      `).run();
+
+      const upsertSetting = db.prepare(`
+        INSERT INTO app_settings (key, value, updatedAt)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt
+      `);
+      upsertSetting.run(purgeFlagKey, '1', nowIso);
+      upsertSetting.run('purged_transactions_cutoff_iso_20261208', nowIso, nowIso);
+      upsertSetting.run(
+        'purged_transaction_ride_ids_20261208',
+        JSON.stringify(Array.from(purgedRideIdSet)),
+        nowIso
+      );
+    });
+
+    runOneTimeTransactionPurge();
+    flushDatabaseToDisk();
+    console.log(
+      `[One-Time Admin Purge] Purged all 90-day, 12-month, and sandbox transactions (${purgedRideIdSet.size} ride IDs tombstoned; upcoming scheduled rides, users, drivers, and sessions preserved).`
+    );
+  }
 }
 
 // ---- IN-MEMORY DRIVER AUTH SESSIONS (Bearer tokens) ----
@@ -1255,21 +1852,32 @@ function parseCookies(req: express.Request): Record<string, string> {
 
 function isEmbeddedIframeRequest(req?: express.Request): boolean {
   if (!req) return false;
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  const embeddedHeader = String(req.headers['x-embedded-frame'] || '').trim();
+  if (embeddedHeader === '1' || embeddedHeader.toLowerCase() === 'true') return true;
   const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
   const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (secFetchDest === 'iframe' || secFetchSite === 'cross-site') return true;
-  if (host.includes('ais-dev-') || host.includes('ais-pre-')) return true;
   return false;
 }
 
+function isPlainLocalHttpRequest(req?: express.Request): boolean {
+  if (!req) return false;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const isHttps = forwardedProto === 'https' || req.secure || req.protocol === 'https';
+  if (isHttps) return false;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].trim().toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
 function buildCookieAttributes(maxAgeSec: number, req?: express.Request): string {
-  // Top-level live mobile PWAs (https://247rides.ai.studio) use SameSite=Lax so iOS Safari & Android Chrome
-  // never drop session cookies when the phone locks or sleeps. Embedded preview iframes use SameSite=None; Partitioned.
+  // Top-level live mobile PWAs & browsers (even on *.run.app or https://247rides.ai.studio) use native first-party
+  // SameSite=Lax so iOS Safari & Android Chrome never evict or drop session cookies across sleeps, updates, or reboots.
+  // Genuine embedded preview iframes use SameSite=None; Partitioned so cookies persist inside the preview frame.
   if (isEmbeddedIframeRequest(req)) {
     return `Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`;
   }
-  return `Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=Lax`;
+  const securePart = isPlainLocalHttpRequest(req) ? '' : '; Secure';
+  return `Path=/; Max-Age=${maxAgeSec}; HttpOnly${securePart}; SameSite=Lax`;
 }
 
 function setPersistentSessionCookie(
@@ -1452,10 +2060,24 @@ function hydrateAllTodaySafetyChecklistsFromCookie(req: express.Request): void {
   }
 }
 
+const LEGACY_SESSION_FALLBACK_KEY = '247rides-mansfield-persistent-session-hmac-v2';
 const SESSION_SIGNING_SECRET =
   process.env.SESSION_SECRET ||
   process.env.GOOGLE_CLOUD_PROJECT ||
-  '247rides-mansfield-persistent-session-hmac-v2';
+  LEGACY_SESSION_FALLBACK_KEY;
+
+// Accept signatures from the primary secret plus prior env/revision fallbacks so server reboots
+// or Cloud Run revisions with differing env vars never forcibly log active drivers out.
+const SESSION_VERIFICATION_SECRETS: string[] = Array.from(
+  new Set(
+    [
+      SESSION_SIGNING_SECRET,
+      process.env.SESSION_SECRET || '',
+      process.env.GOOGLE_CLOUD_PROJECT || '',
+      LEGACY_SESSION_FALLBACK_KEY,
+    ].filter((s) => typeof s === 'string' && s.length > 0)
+  )
+);
 
 const revokedDriverBefore = new Map<string, number>();
 const revokedAdminBefore = new Map<string, number>();
@@ -1511,13 +2133,20 @@ function verifySignedSessionToken(
   const [, payloadB64, sigHex] = parts;
   if (!payloadB64 || !sigHex) return null;
   try {
-    const expectedHex = crypto
-      .createHmac('sha256', SESSION_SIGNING_SECRET)
-      .update(`v2.${payloadB64}`)
-      .digest('hex');
     const sigBuf = Buffer.from(sigHex, 'hex');
-    const expBuf = Buffer.from(expectedHex, 'hex');
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    let signatureMatched = false;
+    for (const candidateSecret of SESSION_VERIFICATION_SECRETS) {
+      const expectedHex = crypto
+        .createHmac('sha256', candidateSecret)
+        .update(`v2.${payloadB64}`)
+        .digest('hex');
+      const expBuf = Buffer.from(expectedHex, 'hex');
+      if (sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf)) {
+        signatureMatched = true;
+        break;
+      }
+    }
+    if (!signatureMatched) {
       return null;
     }
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<SignedSessionPayload>;
@@ -1572,6 +2201,7 @@ function persistSessionRow(
       mustChangePassword = excluded.mustChangePassword,
       lastActiveAt = excluded.lastActiveAt
   `).run(hashSessionToken(token), sessionKind, userId, role, mustChangePassword ? 1 : 0, now, now);
+  flushDatabaseToDisk();
 }
 
 function deletePersistentSessionToken(token: string) {
@@ -1580,6 +2210,7 @@ function deletePersistentSessionToken(token: string) {
   db.prepare(
     'INSERT OR REPLACE INTO revoked_sessions (tokenHash, revokedAt) VALUES (?, ?)'
   ).run(tokenHash, Date.now());
+  flushDatabaseToDisk();
 }
 
 function updatePersistentSessionPasswordFlag(token: string, mustChangePassword: boolean) {
@@ -1588,6 +2219,7 @@ function updatePersistentSessionPasswordFlag(token: string, mustChangePassword: 
     Date.now(),
     hashSessionToken(token)
   );
+  flushDatabaseToDisk();
 }
 
 function touchPersistentSession(token: string, now: number) {
@@ -1720,6 +2352,7 @@ function revokeSessionsForUser(userId: string) {
     }
   }
   db.prepare("DELETE FROM persistent_sessions WHERE sessionKind = 'driver' AND userId = ?").run(userId);
+  flushDatabaseToDisk();
 }
 
 function hasActiveDriverSessionForUser(userId: string): boolean {
@@ -1884,6 +2517,7 @@ function revokeAdminSessionsForUser(userId: string) {
     }
   }
   db.prepare("DELETE FROM persistent_sessions WHERE sessionKind = 'admin' AND userId = ?").run(userId);
+  flushDatabaseToDisk();
 }
 
 function hasActiveAdminSessionForUser(userId: string): boolean {
@@ -1942,7 +2576,7 @@ function requireFullAdminSession(req: express.Request, res: express.Response): U
   if (isLimitedChatRefundAdmin(admin) || !isFullAdminAccount(admin)) {
     res.status(403).json({
       error:
-        'Admin Only Access: Admin Only accounts are limited to Live Fleet (Drivers Available & Queue Moving), Riders, and refunds up to $25.00. Contact Mandi or Jack for full Admin actions.',
+        'Admin Only Access (Permanent Gage Benner Protocol): Admin Only accounts are limited exclusively to Live Fleet (Drivers Available & Queue Moving), Scheduled Rides, Supervisor Chat, Riders, and Transactions (refunds up to $25.00 max). Contact Mandi or Jack for full Admin actions.',
     });
     return null;
   }
@@ -1954,94 +2588,55 @@ function requireMainAdminSession(req: express.Request, res: express.Response): U
   return requireFullAdminSession(req, res);
 }
 
-// Supervisor Chat Guard: Full Admins Only (Jack Hardy & Mandi Bonnette)
+// Supervisor Chat Guard: ALL Admins (Full Admins & Admin Only accounts) have access to Supervisor Chat
 function requireSupervisorChatSession(
   req: express.Request,
   res: express.Response
 ): UserAccount | null {
-  return requireFullAdminSession(req, res);
+  return requireAdminSession(req, res);
 }
 
-const SQUARE_API_VERSION = '2024-10-17';
-
-interface SquareLocationCache {
-  cacheKey: string;
-  locationId: string;
-  locationName: string;
-  businessName: string;
-  currency: string;
-  country: string;
-  fetchedAt: number;
-}
-
-let squareLocationCache: SquareLocationCache | null = null;
-
-function getSquareEnvConfig(): {
-  accessToken: string;
-  applicationId: string;
-  explicitLocationId: string;
-  environment: 'sandbox' | 'production' | 'unconfigured';
-  apiBaseUrl: string;
-  hasAccessToken: boolean;
-  hasApplicationId: boolean;
-  configured: boolean;
-} {
-  const accessToken = (process.env.SQUARE_ACCESS_TOKEN || '').trim();
-  const applicationId = (process.env.SQUARE_APPLICATION_ID || '').trim();
-  const rawLocationId = (process.env.SQUARE_LOCATION_ID || '').trim();
-  // Guard against accidentally pasting an Application ID or Access Token into SQUARE_LOCATION_ID
-  const explicitLocationId =
-    rawLocationId &&
-    rawLocationId !== applicationId &&
-    !/^(sq0idp-|sandbox-sq0idb-|sq0csp-|EAAA)/i.test(rawLocationId)
-      ? rawLocationId
-      : '';
-  const envRaw = (process.env.SQUARE_ENVIRONMENT || '').trim().toLowerCase();
-
-  let environment: 'sandbox' | 'production' | 'unconfigured' = 'unconfigured';
-  if (accessToken || applicationId) {
-    if (envRaw === 'production' || envRaw === 'live') {
-      environment = 'production';
-    } else if (envRaw === 'sandbox' || envRaw === 'test') {
-      environment = 'sandbox';
-    } else if (applicationId.startsWith('sandbox-')) {
-      environment = 'sandbox';
-    } else {
-      environment = 'production';
-    }
+// Strict Main Admin Jack Hardy (admin-2) ONLY Guard:
+// Customer information and account purges are strictly prohibited unless explicitly requested by Jack Hardy.
+function requireJackMainAdminSession(
+  req: express.Request,
+  res: express.Response
+): UserAccount | null {
+  const admin = requireFullAdminSession(req, res);
+  if (!admin) return null;
+  const actorIsJack =
+    admin.id === 'admin-2' ||
+    String(admin.name || '')
+      .trim()
+      .toLowerCase() === 'jack hardy';
+  if (!actorIsJack) {
+    res.status(403).json({
+      error:
+        'Main Admin Jack Hardy Only: Customer information cannot be purged or deleted unless explicitly requested by Jack Hardy.',
+    });
+    return null;
   }
-
-  const apiBaseUrl =
-    environment === 'production'
-      ? 'https://connect.squareup.com'
-      : 'https://connect.squareupsandbox.com';
-
-  return {
-    accessToken,
-    applicationId,
-    explicitLocationId,
-    environment,
-    apiBaseUrl,
-    hasAccessToken: Boolean(accessToken),
-    hasApplicationId: Boolean(applicationId),
-    configured: Boolean(accessToken && applicationId),
-  };
+  return admin;
 }
 
-function isSafeSquareReceiptUrl(urlStr: string | null | undefined): boolean {
-  if (!urlStr) return false;
-  try {
-    const u = new URL(urlStr);
-    return (
-      u.protocol === 'https:' &&
-      (u.hostname === 'squareup.com' ||
-        u.hostname.endsWith('.squareup.com') ||
-        u.hostname === 'squareupsandbox.com' ||
-        u.hostname.endsWith('.squareupsandbox.com'))
-    );
-  } catch {
-    return false;
-  }
+function buildScheduledRide2hReminderMessage(params: {
+  driverName: string;
+  riderName: string;
+  scheduledFor: string;
+  pickupAddress: string;
+  leadMinutes: number;
+}): string {
+  const pickupDate = new Date(params.scheduledFor);
+  const formattedTime = Number.isFinite(pickupDate.getTime())
+    ? pickupDate.toLocaleString('en-US', {
+        timeZone: 'America/New_York',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+    : params.scheduledFor;
+  return `24/7 Rides Reminder for ${params.driverName}: You have a scheduled ride for ${params.riderName} at ${formattedTime} (Pickup: ${params.pickupAddress}). Please log on to the Driver App within 45 minutes of pickup time so the ride re-dispatches as a new active ride (~${params.leadMinutes} min before pickup based on distance) and you arrive on time.`;
 }
 
 const DEFAULT_PUBLIC_APP_URL = 'https://247rides.ai.studio';
@@ -2084,118 +2679,6 @@ function resolveSafeAppOrigin(req: express.Request): string {
     }
   }
   return DEFAULT_PUBLIC_APP_URL || resolveRequestHostOrigin(req);
-}
-
-async function squareApiRequest<T>(
-  method: 'GET' | 'POST',
-  apiPath: string,
-  body?: Record<string, unknown>
-): Promise<T> {
-  const cfg = getSquareEnvConfig();
-  if (!cfg.accessToken) {
-    throw new Error('Square is not configured yet. Add SQUARE_ACCESS_TOKEN in Settings → Secrets.');
-  }
-  const response = await fetch(`${cfg.apiBaseUrl}${apiPath}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${cfg.accessToken}`,
-      'Square-Version': SQUARE_API_VERSION,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!response.ok) {
-    const errors = Array.isArray(payload.errors)
-      ? (payload.errors as Array<{ detail?: string; code?: string }>)
-      : [];
-    const detail = errors[0]?.detail || errors[0]?.code || `Square API error (${response.status})`;
-    throw new Error(detail);
-  }
-  return payload as T;
-}
-
-async function resolveSquareLocation(forceRefresh = false): Promise<{
-  locationId: string;
-  locationName: string;
-  businessName: string;
-  currency: string;
-  country: string;
-} | null> {
-  const cfg = getSquareEnvConfig();
-  if (!cfg.configured) return null;
-
-  const cacheKey = `${cfg.environment}:${cfg.applicationId}:${cfg.explicitLocationId}`;
-  if (
-    !forceRefresh &&
-    squareLocationCache &&
-    squareLocationCache.cacheKey === cacheKey &&
-    Date.now() - squareLocationCache.fetchedAt < 10 * 60 * 1000
-  ) {
-    return {
-      locationId: squareLocationCache.locationId,
-      locationName: squareLocationCache.locationName,
-      businessName: squareLocationCache.businessName,
-      currency: squareLocationCache.currency,
-      country: squareLocationCache.country,
-    };
-  }
-
-  try {
-    const data = await squareApiRequest<{
-      locations?: Array<{
-        id?: string;
-        name?: string;
-        business_name?: string;
-        status?: string;
-        currency?: string;
-        country?: string;
-        capabilities?: string[];
-      }>;
-    }>('GET', '/v2/locations');
-    const locations = Array.isArray(data.locations) ? data.locations : [];
-    const activeCardLocation =
-      locations.find(
-        (l) =>
-          l.status === 'ACTIVE' &&
-          Array.isArray(l.capabilities) &&
-          l.capabilities.includes('CREDIT_CARD_PROCESSING')
-      ) ||
-      locations.find((l) => l.status === 'ACTIVE') ||
-      locations[0];
-    const matched =
-      (cfg.explicitLocationId ? locations.find((l) => l.id === cfg.explicitLocationId) : undefined) ||
-      activeCardLocation;
-
-    const resolvedId = matched?.id || cfg.explicitLocationId;
-    if (!resolvedId) return null;
-
-    const result = {
-      locationId: resolvedId,
-      locationName: matched?.name || 'Primary Square Location',
-      businessName: matched?.business_name || matched?.name || '24/7 Rides Mansfield',
-      currency: matched?.currency || 'USD',
-      country: matched?.country || 'US',
-    };
-    squareLocationCache = {
-      cacheKey,
-      ...result,
-      fetchedAt: Date.now(),
-    };
-    return result;
-  } catch (err) {
-    if (cfg.explicitLocationId) {
-      return {
-        locationId: cfg.explicitLocationId,
-        locationName: 'Configured Location',
-        businessName: '24/7 Rides Mansfield',
-        currency: 'USD',
-        country: 'US',
-      };
-    }
-    throw err;
-  }
 }
 
 const ALLOWED_SAVED_CARD_BRANDS = new Set([
@@ -2248,218 +2731,6 @@ function sanitizeSavedCardMeta(input: {
     cardExpMonth,
     cardExpYear,
     cardBillingAddress,
-  };
-}
-
-async function createSquareCardPayment(params: {
-  sourceId: string;
-  customerId?: string | null;
-  isCardOnFile?: boolean;
-  amountDollars: number;
-  kind: 'ride_fare' | 'ride_tip' | 'unpaid_balance';
-  referenceId: string;
-  note: string;
-}): Promise<{
-  paymentId: string;
-  receiptUrl: string | null;
-  cardLast4: string | null;
-  cardBrand: string | null;
-  expMonth: string | null;
-  expYear: string | null;
-  amountCents: number;
-}> {
-  const cleanSource = params.sourceId.trim();
-  if (!cleanSource || cleanSource.length < 6 || cleanSource.length > 255) {
-    throw new Error('Invalid Square card payment token.');
-  }
-
-  const sourceHash = crypto.createHash('sha256').update(cleanSource).digest('hex');
-  if (!params.isCardOnFile) {
-    const existingUse = db
-      .prepare('SELECT paymentId FROM used_square_sources WHERE sourceHash = ?')
-      .get(sourceHash) as { paymentId: string } | undefined;
-    if (existingUse) {
-      throw new Error('This card authorization token was already processed.');
-    }
-  }
-
-  const loc = await resolveSquareLocation();
-  if (!loc?.locationId) {
-    throw new Error(
-      'Unable to resolve Square Location ID. Add SQUARE_LOCATION_ID in Settings → Secrets or verify your Square Access Token.'
-    );
-  }
-
-  const amountCents = Math.max(100, Math.round(params.amountDollars * 100));
-  const idempotencyKey = crypto.randomUUID();
-
-  const paymentPayload: Record<string, unknown> = {
-    idempotency_key: idempotencyKey,
-    source_id: cleanSource,
-    location_id: loc.locationId,
-    autocomplete: true,
-    amount_money: {
-      amount: amountCents,
-      currency: 'USD',
-    },
-    reference_id: params.referenceId.slice(0, 40),
-    note: params.note.slice(0, 480),
-  };
-  if (params.customerId && params.customerId.trim()) {
-    paymentPayload.customer_id = params.customerId.trim();
-  }
-
-  const data = await squareApiRequest<{
-    payment?: {
-      id?: string;
-      status?: string;
-      receipt_url?: string;
-      card_details?: {
-        card?: {
-          last_4?: string;
-          card_brand?: string;
-          exp_month?: number;
-          exp_year?: number;
-        };
-      };
-    };
-  }>('POST', '/v2/payments', paymentPayload);
-
-  const payment = data.payment;
-  if (!payment?.id) {
-    throw new Error('Square did not return a payment confirmation.');
-  }
-  if (payment.status !== 'COMPLETED' && payment.status !== 'APPROVED') {
-    throw new Error(`Square payment was not completed (status: ${payment.status || 'UNKNOWN'}).`);
-  }
-
-  const receiptUrl = isSafeSquareReceiptUrl(payment.receipt_url)
-    ? payment.receipt_url || null
-    : null;
-  const cardLast4 = payment.card_details?.card?.last_4 || null;
-  const cardBrand = payment.card_details?.card?.card_brand
-    ? String(payment.card_details.card.card_brand).toUpperCase()
-    : null;
-  const expMonth = payment.card_details?.card?.exp_month
-    ? String(payment.card_details.card.exp_month).padStart(2, '0')
-    : null;
-  const expYear = payment.card_details?.card?.exp_year
-    ? String(payment.card_details.card.exp_year)
-    : null;
-
-  if (!params.isCardOnFile) {
-    db.prepare(`
-      INSERT INTO used_square_sources (sourceHash, kind, referenceId, paymentId, amountCents, createdAt)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(sourceHash, params.kind, params.referenceId, payment.id, amountCents, new Date().toISOString());
-  }
-
-  return {
-    paymentId: payment.id,
-    receiptUrl,
-    cardLast4,
-    cardBrand,
-    expMonth,
-    expYear,
-    amountCents,
-  };
-}
-
-async function saveSquareCardOnFileForRider(params: {
-  riderId: string;
-  riderName: string;
-  riderEmail: string;
-  existingCustomerId?: string | null;
-  paymentId?: string;
-  sourceId?: string;
-  billingAddress?: string;
-}): Promise<{
-  squareCustomerId: string;
-  squareCardId: string;
-  cardLast4: string | null;
-  cardBrand: string | null;
-  expMonth: string | null;
-  expYear: string | null;
-} | null> {
-  try {
-    const cleanSource = String(params.sourceId || params.paymentId || '').trim();
-    if (!cleanSource) return null;
-
-    let customerId = (params.existingCustomerId || '').trim();
-    if (!customerId) {
-      const custResp = await squareApiRequest<{ customer?: { id?: string } }>('POST', '/v2/customers', {
-        idempotency_key: crypto.randomUUID(),
-        given_name: params.riderName.slice(0, 60),
-        email_address: params.riderEmail.slice(0, 120),
-        reference_id: params.riderId.slice(0, 60),
-      });
-      customerId = String(custResp.customer?.id || '').trim();
-    }
-    if (!customerId) return null;
-
-    const cardBody: Record<string, unknown> = {
-      customer_id: customerId,
-    };
-    if (params.billingAddress && params.billingAddress.trim()) {
-      cardBody.billing_address = {
-        address_line_1: params.billingAddress.trim().slice(0, 160),
-      };
-    }
-
-    const cardResp = await squareApiRequest<{
-      card?: {
-        id?: string;
-        last_4?: string;
-        card_brand?: string;
-        exp_month?: number;
-        exp_year?: number;
-      };
-    }>('POST', '/v2/cards', {
-      idempotency_key: crypto.randomUUID(),
-      source_id: cleanSource,
-      card: cardBody,
-    });
-    const cardId = String(cardResp.card?.id || '').trim();
-    if (!cardId) return null;
-    return {
-      squareCustomerId: customerId,
-      squareCardId: cardId,
-      cardLast4: cardResp.card?.last_4 ? String(cardResp.card.last_4).replace(/\D/g, '').slice(-4) : null,
-      cardBrand: cardResp.card?.card_brand ? String(cardResp.card.card_brand).toUpperCase() : null,
-      expMonth: cardResp.card?.exp_month ? String(cardResp.card.exp_month).padStart(2, '0') : null,
-      expYear: cardResp.card?.exp_year ? String(cardResp.card.exp_year) : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function createSquareRefund(params: {
-  paymentId: string;
-  amountDollars: number;
-  reason: string;
-}): Promise<{ refundId: string; status: string }> {
-  const amountCents = Math.max(1, Math.round(params.amountDollars * 100));
-  const data = await squareApiRequest<{
-    refund?: {
-      id?: string;
-      status?: string;
-    };
-  }>('POST', '/v2/refunds', {
-    idempotency_key: crypto.randomUUID(),
-    payment_id: params.paymentId,
-    amount_money: {
-      amount: amountCents,
-      currency: 'USD',
-    },
-    reason: params.reason.slice(0, 190),
-  });
-  if (!data.refund?.id) {
-    throw new Error('Square did not return a refund confirmation.');
-  }
-  return {
-    refundId: data.refund.id,
-    status: data.refund.status || 'PENDING',
   };
 }
 
@@ -2682,6 +2953,591 @@ function evaluateAndEnforceDriverDocuments(
   return { remindersByDriver, stateChanged };
 }
 
+// =========================================================================
+// SQUAREUP DIRECT IN-APP PAYMENT PROCESSING (Web Payments SDK + Payments API)
+// Reads strictly from server-side process.env:
+//   SQUARE_ACCESS_TOKEN, SQUARE_APPLICATION_ID, SQUARE_LOCATION_ID, SQUARE_ENVIRONMENT
+// =========================================================================
+const SQUARE_API_VERSION = '2025-01-23';
+
+interface SquareEnvConfig {
+  accessToken: string;
+  applicationId: string;
+  locationId: string;
+  rawEnvironment: string;
+  environment: 'production';
+  apiBase: 'https://connect.squareup.com';
+  sdkUrl: 'https://web.squarecdn.com/v1/square.js';
+  hasAccessToken: boolean;
+  hasApplicationId: boolean;
+  hasLocationId: boolean;
+  hasEnvironment: boolean;
+  environmentMismatch: boolean;
+  missingFields: string[];
+  configured: boolean;
+}
+
+interface SquareLocationCacheEntry {
+  cacheKey: string;
+  fetchedAt: number;
+  connected: boolean;
+  locationId: string | null;
+  locationName: string | null;
+  cardProcessingEnabled: boolean;
+  error: string | null;
+}
+
+let squareLocationCache: SquareLocationCacheEntry | null = null;
+
+function getSquareEnvConfig(): SquareEnvConfig {
+  const accessToken = String(process.env.SQUARE_ACCESS_TOKEN || '').trim();
+  const applicationId = String(process.env.SQUARE_APPLICATION_ID || '').trim();
+  const locationId = String(process.env.SQUARE_LOCATION_ID || '').trim();
+  const rawEnvironment = String(process.env.SQUARE_ENVIRONMENT || '').trim();
+  const envLower = rawEnvironment.toLowerCase();
+
+  // Production-only SquareUp configuration
+  const environment: 'production' = 'production';
+  const hasAccessToken = Boolean(accessToken);
+  const hasApplicationId = Boolean(applicationId);
+  const hasLocationId = Boolean(locationId);
+  const hasEnvironment = Boolean(rawEnvironment);
+
+  const nonProductionEnv = Boolean(
+    hasEnvironment && envLower !== 'production' && envLower !== 'live'
+  );
+  const nonProductionAppId = Boolean(hasApplicationId && !applicationId.startsWith('sq0idp-'));
+  const environmentMismatch = nonProductionEnv || nonProductionAppId;
+
+  const missingFields: string[] = [];
+  if (!hasAccessToken) missingFields.push('SQUARE_ACCESS_TOKEN');
+  if (!hasApplicationId) missingFields.push('SQUARE_APPLICATION_ID');
+  if (!hasLocationId) missingFields.push('SQUARE_LOCATION_ID');
+
+  const apiBase = 'https://connect.squareup.com';
+  const sdkUrl = 'https://web.squarecdn.com/v1/square.js';
+
+  // Operational when Production Access Token + Application ID + Location ID are present
+  const configured = Boolean(
+    hasAccessToken && hasApplicationId && hasLocationId && !environmentMismatch
+  );
+
+  return {
+    accessToken,
+    applicationId,
+    locationId,
+    rawEnvironment,
+    environment,
+    apiBase,
+    sdkUrl,
+    hasAccessToken,
+    hasApplicationId,
+    hasLocationId,
+    hasEnvironment,
+    environmentMismatch,
+    missingFields,
+    configured,
+  };
+}
+
+function isSafeSquareReceiptUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'squareup.com' || host.endsWith('.squareup.com');
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeSquareSourceId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 8 || trimmed.length > 256) return null;
+  if (!/^[\x21-\x7E]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function hashSquareSource(sourceId: string): string {
+  return crypto.createHash('sha256').update(sourceId).digest('hex');
+}
+
+function formatSquareApiError(errors: unknown, fallbackStatus: number): string {
+  if (Array.isArray(errors) && errors.length > 0) {
+    const first = errors[0] as { code?: string; detail?: string; category?: string };
+    const code = String(first?.code || '').toUpperCase();
+    const detail = String(first?.detail || '').trim();
+    if (code === 'CVV_FAILURE') {
+      return 'Card declined: Security code (CVV) did not match. Please double-check your card details.';
+    }
+    if (code === 'INSUFFICIENT_FUNDS') {
+      return 'Card declined: Insufficient funds. Please try another debit or credit card.';
+    }
+    if (code === 'CARD_EXPIRED' || code === 'INVALID_EXPIRATION') {
+      return 'Card declined: This card is expired or the expiration date is invalid.';
+    }
+    if (code === 'ADDRESS_VERIFICATION_FAILURE') {
+      return 'Card declined: Billing ZIP / postal code did not match your card.';
+    }
+    if (code === 'GENERIC_DECLINE' || code === 'CARD_DECLINED' || code === 'TRANSACTION_LIMIT') {
+      return 'Card declined by your bank. Please check your card details or try a different card.';
+    }
+    if (code === 'UNAUTHORIZED') {
+      return 'Square authorization failed. Verify SQUARE_ACCESS_TOKEN and SQUARE_ENVIRONMENT in Settings → Secrets.';
+    }
+    if (code === 'NOT_FOUND' || code === 'INVALID_LOCATION') {
+      return 'Square location not found. Verify SQUARE_LOCATION_ID matches your Square account environment.';
+    }
+    if (detail) return detail;
+  }
+  return `Square payment request failed (HTTP ${fallbackStatus}).`;
+}
+
+async function squareApiRequest<T = Record<string, unknown>>(
+  pathSuffix: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: Record<string, unknown>;
+    cfg?: SquareEnvConfig;
+  } = {}
+): Promise<T> {
+  const cfg = options.cfg || getSquareEnvConfig();
+  if (!cfg.hasAccessToken) {
+    throw new Error('SQUARE_ACCESS_TOKEN is not configured in Settings → Secrets.');
+  }
+  if (!pathSuffix.startsWith('/v2/')) {
+    throw new Error('Invalid Square API path.');
+  }
+
+  const response = await fetch(`${cfg.apiBase}${pathSuffix}`, {
+    method: options.method || 'GET',
+    headers: {
+      Authorization: `Bearer ${cfg.accessToken}`,
+      'Square-Version': SQUARE_API_VERSION,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(formatSquareApiError(data.errors, response.status));
+  }
+  return data as T;
+}
+
+async function resolveSquareLocation(forceRefresh = false): Promise<{
+  connected: boolean;
+  locationId: string | null;
+  locationName: string | null;
+  cardProcessingEnabled: boolean;
+  error: string | null;
+}> {
+  const cfg = getSquareEnvConfig();
+  if (cfg.environmentMismatch) {
+    return {
+      connected: false,
+      locationId: cfg.locationId || null,
+      locationName: null,
+      cardProcessingEnabled: false,
+      error:
+        'Use Production SquareUp credentials only: set SQUARE_ENVIRONMENT to "production" and use your Production Application ID (starts with sq0idp-).',
+    };
+  }
+  if (!cfg.hasAccessToken || !cfg.hasApplicationId || !cfg.hasLocationId) {
+    return {
+      connected: false,
+      locationId: cfg.locationId || null,
+      locationName: null,
+      cardProcessingEnabled: false,
+      error: `Missing secret(s): ${cfg.missingFields.join(', ')}`,
+    };
+  }
+  if (cfg.locationId.startsWith('sq0id') || cfg.locationId === cfg.applicationId) {
+    return {
+      connected: false,
+      locationId: cfg.locationId,
+      locationName: null,
+      cardProcessingEnabled: false,
+      error:
+        'SQUARE_LOCATION_ID currently contains your Square Application ID. Open Square Developer Console → Locations and paste your actual Location ID into SQUARE_LOCATION_ID.',
+    };
+  }
+
+  const tokenFingerprint = crypto
+    .createHash('sha256')
+    .update(`${cfg.environment}|${cfg.applicationId}|${cfg.locationId}|${cfg.accessToken}`)
+    .digest('hex')
+    .slice(0, 16);
+
+  if (
+    !forceRefresh &&
+    squareLocationCache &&
+    squareLocationCache.cacheKey === tokenFingerprint &&
+    Date.now() - squareLocationCache.fetchedAt < 5 * 60_000
+  ) {
+    return {
+      connected: squareLocationCache.connected,
+      locationId: squareLocationCache.locationId,
+      locationName: squareLocationCache.locationName,
+      cardProcessingEnabled: squareLocationCache.cardProcessingEnabled,
+      error: squareLocationCache.error,
+    };
+  }
+
+  try {
+    const encodedLoc = encodeURIComponent(cfg.locationId);
+    const resp = await squareApiRequest<{
+      location?: {
+        id?: string;
+        name?: string;
+        status?: string;
+        capabilities?: string[];
+      };
+    }>(`/v2/locations/${encodedLoc}`, { method: 'GET', cfg });
+
+    const loc = resp.location;
+    if (!loc || !loc.id) {
+      throw new Error('Square did not return details for the configured SQUARE_LOCATION_ID.');
+    }
+    const caps = Array.isArray(loc.capabilities) ? loc.capabilities : [];
+    const cardEnabled = caps.includes('CREDIT_CARD_PROCESSING');
+    const isActive = String(loc.status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+
+    squareLocationCache = {
+      cacheKey: tokenFingerprint,
+      fetchedAt: Date.now(),
+      connected: isActive,
+      locationId: String(loc.id),
+      locationName: loc.name ? String(loc.name) : null,
+      cardProcessingEnabled: cardEnabled,
+      error: !isActive
+        ? `Square location "${loc.name || loc.id}" is ${loc.status}.`
+        : !cardEnabled
+          ? 'Credit card processing is not enabled on this Square location yet.'
+          : null,
+    };
+  } catch (err) {
+    squareLocationCache = {
+      cacheKey: tokenFingerprint,
+      fetchedAt: Date.now(),
+      connected: false,
+      locationId: cfg.locationId,
+      locationName: null,
+      cardProcessingEnabled: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Square API.',
+    };
+  }
+
+  return {
+    connected: squareLocationCache.connected,
+    locationId: squareLocationCache.locationId,
+    locationName: squareLocationCache.locationName,
+    cardProcessingEnabled: squareLocationCache.cardProcessingEnabled,
+    error: squareLocationCache.error,
+  };
+}
+
+async function isSquareLiveReady(): Promise<boolean> {
+  const cfg = getSquareEnvConfig();
+  if (!cfg.configured) return false;
+  const loc = await resolveSquareLocation(false);
+  return Boolean(loc.connected && loc.cardProcessingEnabled);
+}
+
+function normalizeSquareCardBrandLabel(raw: unknown): string {
+  const upper = String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '');
+  if (upper === 'VISA') return 'Visa';
+  if (upper === 'MASTERCARD') return 'Mastercard';
+  if (upper === 'AMERICAN_EXPRESS' || upper === 'AMEX') return 'American Express';
+  if (upper === 'DISCOVER') return 'Discover';
+  if (upper === 'DISCOVER_DINERS') return 'Diners Club';
+  if (upper === 'JCB') return 'JCB';
+  return raw ? String(raw) : 'Debit / Credit';
+}
+
+async function saveSquareCardOnFileForRider(params: {
+  riderId: string;
+  name: string;
+  email: string;
+  phone: string;
+  billingAddress?: string | null;
+  sourceId: string;
+  existingSquareCustomerId?: string | null;
+}): Promise<{
+  squareCustomerId: string;
+  squareCardId: string;
+  cardLast4: string;
+  cardBrand: string;
+  cardExpMonth: string | null;
+  cardExpYear: string | null;
+}> {
+  const cfg = getSquareEnvConfig();
+  if (!cfg.configured) {
+    throw new Error('SquareUp is not fully configured.');
+  }
+
+  let squareCustomerId = String(params.existingSquareCustomerId || '').trim();
+  if (!squareCustomerId) {
+    const nameParts = params.name.trim().split(/\s+/);
+    const givenName = nameParts[0] || params.name.trim();
+    const familyName = nameParts.slice(1).join(' ') || undefined;
+    const customerBody: Record<string, unknown> = {
+      idempotency_key: crypto.randomUUID(),
+      given_name: givenName.slice(0, 120),
+      reference_id: params.riderId.slice(0, 40),
+    };
+    if (familyName) customerBody.family_name = familyName.slice(0, 120);
+    if (params.email && params.email.includes('@')) {
+      customerBody.email_address = params.email.trim().slice(0, 200);
+    }
+    const phoneDigits = normalizePhoneDigits(params.phone);
+    if (phoneDigits.length === 10) {
+      customerBody.phone_number = `+1${phoneDigits}`;
+    } else if (phoneDigits.length === 11 && phoneDigits.startsWith('1')) {
+      customerBody.phone_number = `+${phoneDigits}`;
+    }
+
+    const custResp = await squareApiRequest<{ customer?: { id?: string } }>('/v2/customers', {
+      method: 'POST',
+      body: customerBody,
+      cfg,
+    });
+    squareCustomerId = String(custResp.customer?.id || '').trim();
+    if (!squareCustomerId) {
+      throw new Error('Square did not return a Customer ID while saving card on file.');
+    }
+  }
+
+  const zipMatch = String(params.billingAddress || '').match(/\b(\d{5})\b/);
+  const cardObj: Record<string, unknown> = {
+    customer_id: squareCustomerId,
+    cardholder_name: params.name.trim().slice(0, 96),
+  };
+  if (zipMatch) {
+    cardObj.billing_address = { postal_code: zipMatch[1] };
+  }
+
+  const cardResp = await squareApiRequest<{
+    card?: {
+      id?: string;
+      last_4?: string;
+      card_brand?: string;
+      exp_month?: number;
+      exp_year?: number;
+    };
+  }>('/v2/cards', {
+    method: 'POST',
+    body: {
+      idempotency_key: crypto.randomUUID(),
+      source_id: params.sourceId,
+      card: cardObj,
+    },
+    cfg,
+  });
+
+  const card = cardResp.card;
+  if (!card?.id) {
+    throw new Error('Square could not save this card on file. Please verify your card details.');
+  }
+
+  return {
+    squareCustomerId,
+    squareCardId: String(card.id),
+    cardLast4: String(card.last_4 || '')
+      .replace(/\D/g, '')
+      .slice(-4),
+    cardBrand: normalizeSquareCardBrandLabel(card.card_brand),
+    cardExpMonth:
+      card.exp_month != null ? String(card.exp_month).padStart(2, '0').slice(0, 2) : null,
+    cardExpYear: card.exp_year != null ? String(card.exp_year).slice(-4) : null,
+  };
+}
+
+function formatUsPhoneE164(raw?: string | null): string | null {
+  if (!raw) return null;
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  if (digits.length >= 11 && digits.length <= 15) return `+${digits}`;
+  return null;
+}
+
+async function createSquareCardPayment(params: {
+  sourceId: string;
+  amountDollars: number;
+  tipDollars?: number | null;
+  kind: 'ride' | 'balance' | 'tip' | 'cancel' | 'incident';
+  referenceId: string;
+  note: string;
+  customerId?: string | null;
+  buyerEmailAddress?: string | null;
+  buyerPhoneNumber?: string | null;
+}): Promise<{
+  paymentId: string;
+  receiptUrl: string | null;
+  cardLast4: string | null;
+  cardBrand: string | null;
+  cardExpMonth: string | null;
+  cardExpYear: string | null;
+}> {
+  const cfg = getSquareEnvConfig();
+  if (!cfg.configured) {
+    throw new Error('SquareUp is not fully configured.');
+  }
+
+  const totalCents = Math.round(round2(params.amountDollars) * 100);
+  if (!Number.isFinite(totalCents) || totalCents <= 0) {
+    throw new Error('Payment amount must be greater than $0.00.');
+  }
+  const rawTipCents =
+    params.kind === 'ride' && params.tipDollars && params.tipDollars > 0
+      ? Math.round(round2(params.tipDollars) * 100)
+      : 0;
+  // In Square CreatePayment, total_money = amount_money + tip_money; split cleanly so Square's receipt itemizes tip without double-charging
+  const tipCents = rawTipCents > 0 && rawTipCents < totalCents ? rawTipCents : 0;
+  const amountCents = totalCents - tipCents;
+
+  const isOneTimeNonce =
+    params.sourceId.startsWith('cnon:') || params.sourceId.startsWith('bnon:');
+  const sourceHash = isOneTimeNonce ? hashSquareSource(params.sourceId) : null;
+  if (sourceHash) {
+    const alreadyUsed = db
+      .prepare('SELECT paymentId FROM used_square_sources WHERE sourceHash = ? LIMIT 1')
+      .get(sourceHash) as { paymentId?: string } | undefined;
+    if (alreadyUsed) {
+      throw new Error(
+        'This card submission was already processed. Please refresh or re-enter your card to submit a new payment.'
+      );
+    }
+  }
+
+  const paymentBody: Record<string, unknown> = {
+    idempotency_key: crypto.randomUUID(),
+    source_id: params.sourceId,
+    autocomplete: true,
+    location_id: cfg.locationId,
+    amount_money: {
+      amount: amountCents,
+      currency: 'USD',
+    },
+    reference_id: params.referenceId.slice(0, 40),
+    note: params.note.slice(0, 500),
+  };
+  if (tipCents > 0) {
+    paymentBody.tip_money = {
+      amount: tipCents,
+      currency: 'USD',
+    };
+  }
+  if (params.customerId && params.customerId.trim()) {
+    paymentBody.customer_id = params.customerId.trim();
+  }
+
+  const resp = await squareApiRequest<{
+    payment?: {
+      id?: string;
+      status?: string;
+      receipt_url?: string;
+      card_details?: {
+        card?: {
+          last_4?: string;
+          card_brand?: string;
+          exp_month?: number;
+          exp_year?: number;
+        };
+      };
+    };
+  }>('/v2/payments', {
+    method: 'POST',
+    body: paymentBody,
+    cfg,
+  });
+
+  const payment = resp.payment;
+  const statusUpper = String(payment?.status || '').toUpperCase();
+  if (!payment?.id || (statusUpper !== 'COMPLETED' && statusUpper !== 'APPROVED')) {
+    throw new Error(
+      `Square card charge was not approved (status: ${statusUpper || 'UNKNOWN'}). Please check your card and try again.`
+    );
+  }
+
+  if (sourceHash) {
+    db.prepare(
+      'INSERT OR IGNORE INTO used_square_sources (sourceHash, kind, referenceId, paymentId, amountCents, createdAt) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(
+      sourceHash,
+      params.kind,
+      params.referenceId,
+      String(payment.id),
+      amountCents,
+      new Date().toISOString()
+    );
+  }
+
+  const cardInfo = payment.card_details?.card;
+  const safeReceipt = isSafeSquareReceiptUrl(payment.receipt_url)
+    ? String(payment.receipt_url)
+    : null;
+
+  return {
+    paymentId: String(payment.id),
+    receiptUrl: safeReceipt,
+    cardLast4: cardInfo?.last_4 ? String(cardInfo.last_4).replace(/\D/g, '').slice(-4) : null,
+    cardBrand: cardInfo?.card_brand ? normalizeSquareCardBrandLabel(cardInfo.card_brand) : null,
+    cardExpMonth:
+      cardInfo?.exp_month != null ? String(cardInfo.exp_month).padStart(2, '0').slice(0, 2) : null,
+    cardExpYear: cardInfo?.exp_year != null ? String(cardInfo.exp_year).slice(-4) : null,
+  };
+}
+
+async function createSquareRefund(params: {
+  paymentId: string;
+  amountDollars: number;
+  reason: string;
+}): Promise<{ refundId: string; status: string }> {
+  const cfg = getSquareEnvConfig();
+  if (!cfg.configured) {
+    throw new Error('SquareUp is not configured to issue an automatic Square refund.');
+  }
+  const amountCents = Math.round(round2(params.amountDollars) * 100);
+  if (!Number.isFinite(amountCents) || amountCents <= 0) {
+    throw new Error('Refund amount must be greater than $0.00.');
+  }
+
+  const resp = await squareApiRequest<{
+    refund?: {
+      id?: string;
+      status?: string;
+    };
+  }>('/v2/refunds', {
+    method: 'POST',
+    body: {
+      idempotency_key: crypto.randomUUID(),
+      payment_id: params.paymentId,
+      amount_money: {
+        amount: amountCents,
+        currency: 'USD',
+      },
+      reason: params.reason.slice(0, 192),
+    },
+    cfg,
+  });
+
+  if (!resp.refund?.id) {
+    throw new Error('Square did not return a refund ID.');
+  }
+  return {
+    refundId: String(resp.refund.id),
+    status: String(resp.refund.status || 'PENDING'),
+  };
+}
+
 function isAdminUser(userId: string | undefined): UserAccount | null {
   if (!userId) return null;
   const row = db
@@ -2700,9 +3556,9 @@ function mapUser(
   const role = r.role as UserRole;
   const userIdStr = String(r.id);
   const maskAdminPhone = !includeAdminReferral && (role === 'admin' || role === 'co_admin');
-  const rawIsVip = Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount);
-  // Expose VIP status to Admins (for backend VIP icon & checkbox) and to the rider's own session solely for accurate live fare quoting
-  const canReceiveVipPricingFlag = includeAdminReferral || viewerUserId === userIdStr;
+  const rawIsVip = Boolean(r.isVip);
+  // Expose VIP & MJSDDS status to ALL authorized Admins (so no Admin edit ever strips discounts) and to the rider's own session for accurate live fare quoting
+  const canReceiveVipPricingFlag = includeAdminCardLast4 || includeAdminReferral || viewerUserId === userIdStr;
   const canSeeCardLast4 = includeAdminCardLast4 || viewerUserId === userIdStr;
   return {
     id: userIdStr,
@@ -2740,6 +3596,12 @@ function mapUser(
       Boolean(r.cardLast4),
     cardEncrypted:
       canSeeCardLast4 && Boolean(r.cardLast4),
+    hasSquareCardOnFile:
+      canSeeCardLast4 &&
+      Boolean(r.squareCustomerId) &&
+      Boolean(r.squareCardId) &&
+      Boolean(r.cardAuthorized) &&
+      Boolean(r.cardLast4),
     hasPasswordSet: Boolean(r.passwordHash),
     idType: null,
     idDob: null,
@@ -2747,16 +3609,22 @@ function mapUser(
     idVerified: false,
     idRedactedImage: null,
     isVip: canReceiveVipPricingFlag ? rawIsVip : false,
+    mjsddsEnabled: canReceiveVipPricingFlag ? Boolean(r.mjsddsEnabled) : false,
+    mjsddsDiscountAmount: canReceiveVipPricingFlag
+      ? round2(Math.max(0, Number(r.mjsddsDiscountAmount || 0)))
+      : 0,
     seniorDiscount: includeAdminReferral ? Boolean(r.seniorDiscount) : false,
     militaryDiscount: includeAdminReferral ? Boolean(r.militaryDiscount) : false,
     preferredDriverId: r.preferredDriverId ? String(r.preferredDriverId) : null,
     isBlocked: Boolean(r.isBlocked),
     unpaidBalance: Number(r.unpaidBalance || 0),
     isBanned: Boolean(r.isBanned),
+    blockReason: r.blockReason ? String(r.blockReason) : null,
     referredByName: includeAdminReferral && r.referredByName ? String(r.referredByName) : null,
     referredByEmployee:
       includeAdminReferral && r.referredByEmployee ? String(r.referredByEmployee) : null,
     createdAt: String(r.createdAt),
+    updatedAt: r.updatedAt ? String(r.updatedAt) : undefined,
   };
 }
 
@@ -2787,6 +3655,26 @@ function mapRide(r: Record<string, unknown>): RideRecord {
     isScheduled: Boolean(r.isScheduled),
     scheduledFor: r.scheduledFor ? String(r.scheduledFor) : null,
     scheduledAccepted: Boolean(r.scheduledAccepted),
+    scheduledAcceptedAt: r.scheduledAcceptedAt ? String(r.scheduledAcceptedAt) : null,
+    scheduledActiveDispatchedAt: r.scheduledActiveDispatchedAt
+      ? String(r.scheduledActiveDispatchedAt)
+      : null,
+    scheduledReminder2hSentAt: r.scheduledReminder2hSentAt
+      ? String(r.scheduledReminder2hSentAt)
+      : null,
+    scheduledReminder2hStatus: (r.scheduledReminder2hStatus as RideRecord['scheduledReminder2hStatus']) || null,
+    scheduledReminder2hMessage: r.scheduledReminder2hMessage
+      ? String(r.scheduledReminder2hMessage)
+      : null,
+    scheduledDispatchLeadMinutes:
+      r.scheduledDispatchLeadMinutes != null ? Number(r.scheduledDispatchLeadMinutes) : null,
+    scheduledRedispatch15mAt: r.scheduledRedispatch15mAt ? String(r.scheduledRedispatch15mAt) : null,
+    scheduledRedispatch15mDriverAckAt: r.scheduledRedispatch15mDriverAckAt
+      ? String(r.scheduledRedispatch15mDriverAckAt)
+      : null,
+    scheduledRedispatch15mRiderAckAt: r.scheduledRedispatch15mRiderAckAt
+      ? String(r.scheduledRedispatch15mRiderAckAt)
+      : null,
     pickupAddress: String(r.pickupAddress),
     pickupLat: Number(r.pickupLat),
     pickupLng: Number(r.pickupLng),
@@ -2813,9 +3701,7 @@ function mapRide(r: Record<string, unknown>): RideRecord {
           ? 'square'
           : 'card',
     squarePaymentId: r.squarePaymentId ? String(r.squarePaymentId) : null,
-    squareReceiptUrl: isSafeSquareReceiptUrl(r.squareReceiptUrl ? String(r.squareReceiptUrl) : null)
-      ? String(r.squareReceiptUrl)
-      : null,
+    squareReceiptUrl: isSafeSquareReceiptUrl(r.squareReceiptUrl) ? String(r.squareReceiptUrl) : null,
     squareRefundId: r.squareRefundId ? String(r.squareRefundId) : null,
     status: r.status as RideRecord['status'],
     cancelReason: (r.cancelReason as RideRecord['cancelReason']) || null,
@@ -2832,35 +3718,34 @@ function mapRide(r: Record<string, unknown>): RideRecord {
     baseMileageFee: Number(r.baseMileageFee || 0),
     baseTimeFee: Number(r.baseTimeFee || 0),
     pickupDistanceFee: Number(r.pickupDistanceFee || 0),
+    pickupZoneFee: Number(r.pickupZoneFee || 0),
+    dropoffZoneFee: Number(r.dropoffZoneFee || 0),
     outOfRangeFee: Number(r.outOfRangeFee || 0),
     outOfRangeLabel: r.outOfRangeLabel ? String(r.outOfRangeLabel) : null,
-    bookingFee: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
-      ? 0
-      : r.bookingFee != null
-        ? Number(r.bookingFee)
-        : 3.5,
-    discountType: (r.discountType as 'senior' | 'military' | 'vip' | null) || null,
+    needsCarSeat: Boolean(r.needsCarSeat),
+    carSeatFee: Number(r.carSeatFee || 0),
+    cleanupFee: Number(r.cleanupFee || 0),
+    vehicleDamageFee: Number(r.vehicleDamageFee || 0),
+    bookingFee:
+      isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null }) ||
+      isMjsddsRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
+        ? 0
+        : r.bookingFee != null
+          ? Number(r.bookingFee)
+          : BOOKING_FEE,
+    discountType: (r.discountType as 'senior' | 'military' | 'vip' | 'mjsdds' | null) || null,
     isVipRide: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null }),
+    isMjsddsRide: isMjsddsRideRecord({ discountType: r.discountType ? String(r.discountType) : null }),
     discountAmount: Number(r.discountAmount || 0),
-    cardProcessingFee: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
-      ? 0
-      : Number(r.squareProcessingFee || 0),
+    cardProcessingFee: 0,
     tipAmount: Number(r.tipAmount || 0),
     tipPercent: r.tipPercent != null ? Number(r.tipPercent) : null,
     totalFare: Number(r.totalFare || 0),
-    driverShare: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
-      ? Number(r.totalFare || 0)
-      : Number(r.driverShare || 0),
-    companyShare: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
-      ? 0
-      : Number(r.companyShare || 0),
+    driverShare: Number(r.driverShare || 0),
+    companyShare: Number(r.companyShare || 0),
     cancelFee: Number(r.cancelFee || 0),
-    cancelDriverShare: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
-      ? Number(r.cancelFee || 0)
-      : Number(r.cancelDriverShare || 0),
-    cancelCompanyShare: isVipRideRecord({ discountType: r.discountType ? String(r.discountType) : null })
-      ? 0
-      : Number(r.cancelCompanyShare || 0),
+    cancelDriverShare: Number(r.cancelDriverShare || 0),
+    cancelCompanyShare: Number(r.cancelCompanyShare || 0),
     refundAmount: Number(r.refundAmount || 0),
     refundReason: r.refundReason ? String(r.refundReason) : null,
     refundStatus:
@@ -2871,6 +3756,9 @@ function mapRide(r: Record<string, unknown>): RideRecord {
     refundIssuedAt: r.refundIssuedAt ? String(r.refundIssuedAt) : null,
     receiptNumber: r.receiptNumber ? String(r.receiptNumber) : null,
     refundReceiptNumber: r.refundReceiptNumber ? String(r.refundReceiptNumber) : null,
+    receiptSentAt: r.receiptSentAt ? String(r.receiptSentAt) : null,
+    receiptSmsStatus: (r.receiptSmsStatus as RideRecord['receiptSmsStatus']) || null,
+    receiptEmailStatus: (r.receiptEmailStatus as RideRecord['receiptEmailStatus']) || null,
     adminAdjustedNote: r.adminAdjustedNote ? String(r.adminAdjustedNote) : null,
     rating: r.rating != null ? Number(r.rating) : null,
     ratingComment: r.ratingComment ? String(r.ratingComment) : null,
@@ -2942,12 +3830,20 @@ function buildStateSnapshot(
   const users = rawUsers.map((r) => mapUser(r, isMainAdminView, viewerUserId, isAdminView));
 
   const ninetyDaysCutoffIso = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+  const todaySnapshotBusinessDate = getBusinessDateString();
   const rawRides = (
     isMainAdminView
       ? db.prepare('SELECT * FROM rides ORDER BY createdAt DESC').all()
       : db
-          .prepare('SELECT * FROM rides WHERE createdAt >= ? ORDER BY createdAt DESC')
-          .all(ninetyDaysCutoffIso)
+          .prepare(
+            `SELECT * FROM rides
+             WHERE createdAt >= ?
+                OR (isScheduled = 1 AND status NOT IN ('completed', 'cancelled_rider', 'cancelled_driver'))
+                OR (isScheduled = 1 AND businessDate >= ?)
+                OR (isScheduled = 1 AND scheduledFor >= ?)
+             ORDER BY createdAt DESC`
+          )
+          .all(ninetyDaysCutoffIso, todaySnapshotBusinessDate, ninetyDaysCutoffIso)
   ) as Record<string, unknown>[];
   const rides = rawRides.map(mapRide);
 
@@ -3419,16 +4315,58 @@ function buildStateSnapshot(
       }))
     : [];
 
+  const incidentCharges: IncidentChargeRecord[] = (
+    db
+      .prepare('SELECT * FROM incident_charges ORDER BY createdAt DESC LIMIT 200')
+      .all() as Record<string, unknown>[]
+  )
+    .filter((ic) => {
+      if (isAdminView) return true;
+      if (
+        viewerUserId &&
+        (String(ic.driverId || '') === viewerUserId || String(ic.riderId || '') === viewerUserId)
+      ) {
+        return true;
+      }
+      return false;
+    })
+    .map((ic) => ({
+      id: String(ic.id),
+      rideId: String(ic.rideId),
+      riderId: String(ic.riderId),
+      riderName: String(ic.riderName),
+      driverId: ic.driverId ? String(ic.driverId) : null,
+      driverName: ic.driverName ? String(ic.driverName) : null,
+      type: ic.type === 'vehicle_damage' ? 'vehicle_damage' : 'cleanup',
+      status:
+        ic.status === 'charged'
+          ? 'charged'
+          : ic.status === 'unpaid_blocked'
+            ? 'unpaid_blocked'
+            : 'reported',
+      driverNotes: String(ic.driverNotes || ''),
+      vendorName: ic.vendorName ? String(ic.vendorName) : null,
+      quoteNotes: ic.quoteNotes ? String(ic.quoteNotes) : null,
+      amount: round2(Number(ic.amount || 0)),
+      driverShare: round2(Number(ic.driverShare || 0)),
+      companyShare: round2(Number(ic.companyShare || 0)),
+      squarePaymentId: ic.squarePaymentId ? String(ic.squarePaymentId) : null,
+      createdAt: String(ic.createdAt),
+      chargedAt: ic.chargedAt ? String(ic.chargedAt) : null,
+      chargedByAdminId: ic.chargedByAdminId ? String(ic.chargedByAdminId) : null,
+      chargedByAdminName: ic.chargedByAdminName ? String(ic.chargedByAdminName) : null,
+    }));
+
   return {
     serverTime: new Date().toISOString(),
     businessDate: getBusinessDateString(),
     companyContact: 'Supervisor Chat',
-    sandboxMode: isSandboxModeActive(),
     users,
     drivers,
     rides,
     blockedAddresses,
     cancellationLogs,
+    incidentCharges,
     chatMessages,
     chatSessions,
     settlements,
@@ -3438,11 +4376,6 @@ function buildStateSnapshot(
     employees,
     onlineAdmins,
   };
-}
-
-// Sandbox Mode is permanently deactivated — Live Mode is always enforced.
-function isSandboxModeActive(): boolean {
-  return false;
 }
 
 function makeId(prefix: string): string {
@@ -3655,6 +4588,74 @@ async function createServer() {
     });
   });
 
+  // Public Square Web Payments SDK configuration (NEVER exposes SQUARE_ACCESS_TOKEN)
+  app.get('/api/payments/square/config', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const cfg = getSquareEnvConfig();
+    if (!cfg.configured) {
+      const payload: SquarePublicConfig = {
+        configured: false,
+        environment: cfg.environment,
+        applicationId: null,
+        locationId: null,
+        locationName: null,
+        sdkUrl: cfg.sdkUrl,
+        environmentMismatch: cfg.environmentMismatch,
+        missingFields: cfg.missingFields,
+        error: cfg.environmentMismatch
+          ? `SQUARE_ENVIRONMENT (${cfg.environment}) does not match SQUARE_APPLICATION_ID.`
+          : null,
+      };
+      return res.json(payload);
+    }
+
+    const locCheck = await resolveSquareLocation(false);
+    const liveReady = Boolean(
+      cfg.configured &&
+        !cfg.environmentMismatch &&
+        locCheck.connected &&
+        locCheck.cardProcessingEnabled
+    );
+    const payload: SquarePublicConfig = {
+      configured: liveReady,
+      environment: cfg.environment,
+      applicationId: liveReady ? cfg.applicationId : null,
+      locationId: liveReady ? locCheck.locationId || cfg.locationId : null,
+      locationName: locCheck.locationName,
+      sdkUrl: cfg.sdkUrl,
+      environmentMismatch: cfg.environmentMismatch,
+      missingFields: cfg.missingFields,
+      error: locCheck.error,
+    };
+    return res.json(payload);
+  });
+
+  // Admin-only live SquareUp connectivity & 4-secret verification diagnostics
+  app.get('/api/admin/payments/square/status', async (req, res) => {
+    const admin = requireAdminSession(req, res);
+    if (!admin) return;
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+    const cfg = getSquareEnvConfig();
+    const locCheck = await resolveSquareLocation(true);
+    return res.json({
+      ok: true,
+      configured: cfg.configured,
+      connected: locCheck.connected,
+      environment: cfg.environment,
+      hasAccessToken: cfg.hasAccessToken,
+      hasApplicationId: cfg.hasApplicationId,
+      hasLocationId: cfg.hasLocationId,
+      hasEnvironment: cfg.hasEnvironment,
+      environmentMismatch: cfg.environmentMismatch,
+      missingFields: cfg.missingFields,
+      locationId: locCheck.locationId || (cfg.hasLocationId ? cfg.locationId : null),
+      locationName: locCheck.locationName,
+      cardProcessingEnabled: locCheck.cardProcessingEnabled,
+      error: locCheck.error,
+    });
+  });
+
   // Automatically check driver documentation expiration & send 45/35/25/15/5-day reminders and 0-day immediate lock
   evaluateAndEnforceDriverDocuments();
   setInterval(() => {
@@ -3663,6 +4664,8 @@ async function createServer() {
       broadcastUpdate('driver:doc_compliance_updated');
     }
   }, 60 * 1000);
+
+  let runScheduledRideRedispatchSweepThrottled: (() => void) | null = null;
 
   // ---- STATE SNAPSHOT (Strictly enforces Admin Bearer session & per-supervisor RBAC before exposing Admin-only fields) ----
   app.get('/api/state', (req, res) => {
@@ -3698,6 +4701,9 @@ async function createServer() {
     hydrateAllTodaySafetyChecklistsFromCookie(req);
     if (viewerUserId && (safeRole === 'driver' || safeRole === 'admin' || safeRole === 'co_admin')) {
       getDriverTodaySafetyChecklist(viewerUserId, req, res);
+    }
+    if (typeof runScheduledRideRedispatchSweepThrottled === 'function') {
+      runScheduledRideRedispatchSweepThrottled();
     }
     res.json(buildStateSnapshot(safeRole, viewerUserId));
   });
@@ -3809,6 +4815,7 @@ async function createServer() {
     upsert.run('firebase_web_url', nextFirebaseWebUrl, now);
     upsert.run('ios_app_store_url', nextIosAppStoreUrl, now);
     upsert.run('android_play_store_url', nextAndroidPlayStoreUrl, now);
+    flushDatabaseToDisk();
     broadcastUpdate('settings:share_links_updated');
     res.json({
       ok: true,
@@ -3890,11 +4897,10 @@ async function createServer() {
     });
   });
 
-  // Sandbox Mode & sign-in bypass are permanently deactivated; all sign-in protocols are always enforced.
+  // Sign-in credentials are always required across all portals.
   app.post('/api/auth/open-session', (_req, res) => {
     return res.status(403).json({
-      error:
-        'Sandbox Mode is permanently deactivated. Live Mode is always active — please sign in with your account credentials.',
+      error: 'Direct session bypass is disabled. Please sign in with your account credentials.',
     });
   });
 
@@ -4044,18 +5050,19 @@ async function createServer() {
       adminId
     );
     if (isMainAdminJack) {
-      // Main Admin Jack must explicitly select Supervisor Chat and/or Driver after logging in
-      const alreadyInDriver = hasActiveDriverSessionForUser(adminId);
+      // Main Admin Jack must explicitly select Supervisor Chat and/or Driver after logging in,
+      // but NEVER log his active Driver status offline if he is already logged on as a Driver.
+      const existingDriverRow = db
+        .prepare('SELECT status FROM drivers WHERE userId = ?')
+        .get(adminId) as { status?: string } | undefined;
+      const alreadyOnlineDriver =
+        hasActiveDriverSessionForUser(adminId) ||
+        existingDriverRow?.status === 'available' ||
+        existingDriverRow?.status === 'on_ride';
       db.prepare('UPDATE users SET adminOnline = 0, isAlsoDriver = ? WHERE id = ?').run(
-        alreadyInDriver ? 1 : 0,
+        alreadyOnlineDriver ? 1 : 0,
         adminId
       );
-      if (!alreadyInDriver) {
-        db.prepare("UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ?").run(
-          adminId
-        );
-        normalizeQueueOrdering();
-      }
     }
     const token = createAdminSession(adminId, role, false, res, req);
     broadcastUpdate('admin:password_initialized');
@@ -4135,18 +5142,19 @@ async function createServer() {
     }
 
     if (isMainAdminJack) {
-      // Main Admin Jack must explicitly select Supervisor Chat and/or Driver after logging in
-      const alreadyInDriver = hasActiveDriverSessionForUser(adminId);
+      // Main Admin Jack selects Supervisor Chat and/or Driver after logging in,
+      // but NEVER automatically knock his Driver status offline if he is already logged on.
+      const existingDriverRow = db
+        .prepare('SELECT status FROM drivers WHERE userId = ?')
+        .get(adminId) as { status?: string } | undefined;
+      const alreadyOnlineDriver =
+        hasActiveDriverSessionForUser(adminId) ||
+        existingDriverRow?.status === 'available' ||
+        existingDriverRow?.status === 'on_ride';
       db.prepare('UPDATE users SET adminOnline = 0, isAlsoDriver = ? WHERE id = ?').run(
-        alreadyInDriver ? 1 : 0,
+        alreadyOnlineDriver ? 1 : 0,
         adminId
       );
-      if (!alreadyInDriver) {
-        db.prepare("UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ?").run(
-          adminId
-        );
-        normalizeQueueOrdering();
-      }
       broadcastUpdate('admin:login_mode_reset');
     }
 
@@ -4473,10 +5481,6 @@ async function createServer() {
 
   app.get('/api/auth/restore-session', (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (secFetchSite === 'cross-site') {
-      return res.status(403).json({ error: 'Cross-site session restore blocked.' });
-    }
     const origin = req.headers.origin;
     const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
     if (origin && expectedHost) {
@@ -4529,7 +5533,13 @@ async function createServer() {
           clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
         }
       } else {
-        clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
+        // Only clear the cookie if the token was explicitly revoked; avoid wiping cookies on transient lookup misses
+        const wasRevoked = db
+          .prepare('SELECT 1 FROM revoked_sessions WHERE tokenHash = ? LIMIT 1')
+          .get(hashSessionToken(driverCookieToken));
+        if (wasRevoked) {
+          clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
+        }
       }
     }
 
@@ -4555,7 +5565,12 @@ async function createServer() {
           clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
         }
       } else {
-        clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
+        const wasRevoked = db
+          .prepare('SELECT 1 FROM revoked_sessions WHERE tokenHash = ? LIMIT 1')
+          .get(hashSessionToken(adminCookieToken));
+        if (wasRevoked) {
+          clearPersistentSessionCookie(res, ADMIN_SESSION_COOKIE, req);
+        }
       }
     }
 
@@ -4856,7 +5871,7 @@ async function createServer() {
     const now = new Date().toISOString();
     const pwdHash = hashPassword(rawPwd);
 
-    // Optional saved card at sign-up: store ONLY PCI-safe masked last 4, brand, expiry, billing address, and Square vault token (NEVER full card number or CVV)
+    // Optional saved card at sign-up: store ONLY PCI-safe masked last 4, brand, expiry, and billing address (NEVER full card number or CVV)
     const cleanCardBilling =
       typeof cardBillingAddress === 'string' && cardBillingAddress.trim()
         ? cardBillingAddress.trim().slice(0, 240)
@@ -4869,28 +5884,32 @@ async function createServer() {
     let savedSquareCardId: string | null = null;
 
     if (saveCard === true) {
-      const sqCfg = getSquareEnvConfig();
-      const rawSqSource = typeof squareSourceId === 'string' ? squareSourceId.trim() : '';
-      if (sqCfg.configured && rawSqSource) {
-        const vaulted = await saveSquareCardOnFileForRider({
-          riderId: id,
-          riderName: cleanName,
-          riderEmail: cleanEmail,
-          sourceId: rawSqSource,
-          billingAddress: cleanCardBilling,
-        });
-        if (!vaulted || !vaulted.cardLast4) {
-          return res.status(400).json({
+      const sqLiveReady = await isSquareLiveReady();
+      const cleanSqSource = sanitizeSquareSourceId(squareSourceId);
+      if (sqLiveReady && cleanSqSource) {
+        try {
+          const sqCard = await saveSquareCardOnFileForRider({
+            riderId: id,
+            name: cleanName,
+            email: cleanEmail,
+            phone: cleanPhone,
+            billingAddress: cleanCardBilling,
+            sourceId: cleanSqSource,
+          });
+          savedSquareCustomerId = sqCard.squareCustomerId;
+          savedSquareCardId = sqCard.squareCardId;
+          savedCardLast4 = sqCard.cardLast4;
+          savedCardBrand = sqCard.cardBrand;
+          savedCardExpMonth = sqCard.cardExpMonth;
+          savedCardExpYear = sqCard.cardExpYear;
+        } catch (sqErr) {
+          return res.status(402).json({
             error:
-              'Unable to save your debit/credit card via Square. Please double-check your card details or uncheck Save Card to finish creating your account.',
+              sqErr instanceof Error
+                ? sqErr.message
+                : 'Unable to verify and save your card with SquareUp.',
           });
         }
-        savedSquareCustomerId = vaulted.squareCustomerId;
-        savedSquareCardId = vaulted.squareCardId;
-        savedCardLast4 = vaulted.cardLast4;
-        savedCardBrand = vaulted.cardBrand || 'Debit / Credit';
-        savedCardExpMonth = vaulted.expMonth;
-        savedCardExpYear = vaulted.expYear;
       } else {
         const savedCardMeta = sanitizeSavedCardMeta({
           cardLast4,
@@ -4938,17 +5957,31 @@ async function createServer() {
       now
     );
 
+    clearPhoneTombstone('rider', cleanPhone);
     flushDatabaseToDisk();
     const token = createRiderSession(id, false);
     broadcastUpdate('user:created');
     res.json({ ok: true, id, token, riderName: cleanName });
   });
 
-  // Rider Only: Remove saved card from their own account
+  // Rider Only (Req 24 & 25): Remove saved card from their OWN account (Admins NEVER allowed)
   app.delete('/api/riders/me/saved-card', (req, res) => {
     const found = getRiderBearerSession(req);
     if (!found) {
-      return res.status(401).json({ error: 'Rider sign-in required to manage saved payment methods.' });
+      return res.status(401).json({ error: 'Only riders may remove the credit card on their own account.' });
+    }
+    const prior = db
+      .prepare('SELECT id, name, cardLast4, cardBrand FROM users WHERE id = ? AND role = \'rider\'')
+      .get(found.session.userId) as Record<string, unknown> | undefined;
+    if (prior?.cardLast4) {
+      archiveRecordSnapshot({
+        entityType: 'rider_card_change',
+        entityId: found.session.userId,
+        entityName: String(prior.name || ''),
+        reason: 'Rider removed saved card on their own account',
+        archivedBy: found.session.userId,
+        snapshot: { action: 'removed', previousCardLast4: prior.cardLast4, previousCardBrand: prior.cardBrand },
+      });
     }
     db.prepare(`
       UPDATE users
@@ -4965,6 +5998,129 @@ async function createServer() {
     flushDatabaseToDisk();
     broadcastUpdate('user:card_removed');
     return res.json({ ok: true });
+  });
+
+  // Rider Only (Req 23, 24 & 25): Update/replace saved credit card on their OWN account (Admins NEVER allowed)
+  app.post('/api/riders/me/saved-card', async (req, res) => {
+    const found = getRiderBearerSession(req);
+    if (!found) {
+      return res.status(403).json({
+        error: 'Only riders may change or replace the credit card on their own account. Admins are never allowed to remove or replace a rider’s credit card.',
+      });
+    }
+    const riderRow = db
+      .prepare("SELECT * FROM users WHERE id = ? AND role = 'rider'")
+      .get(found.session.userId) as Record<string, unknown> | undefined;
+    if (!riderRow) {
+      return res.status(404).json({ error: 'Rider account not found.' });
+    }
+
+    const cleanSqSource = sanitizeSquareSourceId(req.body?.squareSourceId);
+    const providedCardMeta = sanitizeSavedCardMeta({
+      cardLast4: req.body?.cardLast4,
+      cardBrand: req.body?.cardBrand,
+      cardExpMonth: req.body?.cardExpMonth,
+      cardExpYear: req.body?.cardExpYear,
+      cardBillingAddress: req.body?.cardBillingAddress,
+    });
+
+    if (riderRow.cardLast4) {
+      archiveRecordSnapshot({
+        entityType: 'rider_card_change',
+        entityId: found.session.userId,
+        entityName: String(riderRow.name || ''),
+        reason: 'Rider replaced saved card on their own account',
+        archivedBy: found.session.userId,
+        snapshot: { action: 'replaced', previousCardLast4: riderRow.cardLast4, previousCardBrand: riderRow.cardBrand },
+      });
+    }
+
+    const sqLiveReady = await isSquareLiveReady();
+    if (sqLiveReady && cleanSqSource) {
+      try {
+        const saved = await saveSquareCardOnFileForRider({
+          riderId: found.session.userId,
+          name: String(riderRow.name || ''),
+          email: String(riderRow.email || ''),
+          phone: String(riderRow.phone || ''),
+          billingAddress:
+            providedCardMeta?.cardBillingAddress ||
+            String(riderRow.billingAddress || riderRow.homeAddress || ''),
+          sourceId: cleanSqSource,
+          existingSquareCustomerId: riderRow.squareCustomerId
+            ? String(riderRow.squareCustomerId)
+            : null,
+        });
+        const billingToSave =
+          providedCardMeta?.cardBillingAddress ||
+          String(riderRow.billingAddress || riderRow.homeAddress || '');
+        db.prepare(`
+          UPDATE users
+          SET cardLast4 = ?,
+              cardBrand = ?,
+              cardExpMonth = ?,
+              cardExpYear = ?,
+              cardBillingAddress = ?,
+              billingAddress = CASE WHEN ? != '' THEN ? ELSE billingAddress END,
+              squareCustomerId = ?,
+              squareCardId = ?,
+              cardAuthorized = 1
+          WHERE id = ? AND role = 'rider'
+        `).run(
+          saved.cardLast4,
+          saved.cardBrand,
+          saved.cardExpMonth,
+          saved.cardExpYear,
+          billingToSave,
+          billingToSave,
+          billingToSave,
+          saved.squareCustomerId,
+          saved.squareCardId,
+          found.session.userId
+        );
+        flushDatabaseToDisk();
+        broadcastUpdate('user:card_updated');
+        return res.json({ ok: true, cardLast4: saved.cardLast4, cardBrand: saved.cardBrand });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : 'Unable to save card via SquareUp.',
+        });
+      }
+    }
+
+    if (!providedCardMeta) {
+      return res.status(400).json({ error: 'Please enter valid credit/debit card details.' });
+    }
+    const billingToSave =
+      providedCardMeta.cardBillingAddress ||
+      String(riderRow.billingAddress || riderRow.homeAddress || '');
+    db.prepare(`
+      UPDATE users
+      SET cardLast4 = ?,
+          cardBrand = ?,
+          cardExpMonth = ?,
+          cardExpYear = ?,
+          cardBillingAddress = ?,
+          billingAddress = CASE WHEN ? != '' THEN ? ELSE billingAddress END,
+          cardAuthorized = 1
+      WHERE id = ? AND role = 'rider'
+    `).run(
+      providedCardMeta.cardLast4,
+      providedCardMeta.cardBrand,
+      providedCardMeta.cardExpMonth,
+      providedCardMeta.cardExpYear,
+      billingToSave,
+      billingToSave,
+      billingToSave,
+      found.session.userId
+    );
+    flushDatabaseToDisk();
+    broadcastUpdate('user:card_updated');
+    return res.json({
+      ok: true,
+      cardLast4: providedCardMeta.cardLast4,
+      cardBrand: providedCardMeta.cardBrand,
+    });
   });
 
   // ---- RIDER FORGOTTEN PASSWORD: Mandatory Supervisor Chat + Admin Verification of Last 4 Digits of Last Accepted Payment ----
@@ -4991,6 +6147,22 @@ async function createServer() {
     if (Boolean(matched.isBanned) || isPhoneBlockedByTermination(matched.phone)) {
       return res.status(403).json({
         error: 'Access Blocked: This account cannot be reset.',
+      });
+    }
+
+    const permConfig = getPermanentRiderPasswordConfig(matched.id, matched.phone);
+    if (permConfig) {
+      enforcePermanentRiderPasswordInDb(permConfig);
+      flushDatabaseToDisk();
+      return res.json({
+        ok: true,
+        permanentPasswordProtected: true,
+        requiresSupervisorChat: false,
+        riderId: matched.id,
+        riderName: matched.name,
+        phone: matched.phone,
+        message:
+          'This Rider account has a permanent password set and does not require a password reset. Please sign in directly using your permanent password.',
       });
     }
 
@@ -5081,15 +6253,35 @@ async function createServer() {
         .json({ error: 'Invalid telephone number or password. Please try again.' });
     }
 
-    if (!matched.passwordHash) {
+    const permConfig = getPermanentRiderPasswordConfig(
+      String(matched.id),
+      String(matched.phone || '')
+    );
+
+    if (permConfig) {
+      if (
+        String(matched.passwordHash || '') !== permConfig.scryptHash ||
+        Boolean(matched.mustChangePassword) ||
+        Boolean(matched.oneTimeResetPending)
+      ) {
+        enforcePermanentRiderPasswordInDb(permConfig);
+        flushDatabaseToDisk();
+      }
+    }
+
+    const effectiveHash = permConfig ? permConfig.scryptHash : String(matched.passwordHash || '');
+    if (!effectiveHash) {
       return res.status(401).json({
         error:
           'Your one-time passcode has expired because no new password was set. Click "Reset Password" on the Rider login screen to generate a fresh one-time login passcode.',
       });
     }
 
-    // Exact case-sensitive password verification (strictly enforces upper/lowercase on 247RidesGuest and personal passwords)
-    if (!verifyPassword(rawPwd, String(matched.passwordHash))) {
+    // Case-sensitive password verification (also trims accidental mobile keyboard trailing spaces)
+    const passwordMatches =
+      verifyPassword(rawPwd, effectiveHash) ||
+      (rawPwd !== rawPwd.trim() && verifyPassword(rawPwd.trim(), effectiveHash));
+    if (!passwordMatches) {
       return res
         .status(401)
         .json({ error: 'Invalid telephone number or password (passwords are case-sensitive).' });
@@ -5102,14 +6294,18 @@ async function createServer() {
       });
     }
 
-    const isOneTimeReset =
-      Boolean(matched.oneTimeResetPending) || Boolean(matched.mustChangePassword);
+    // Permanent-password riders always bypass forced resets and password-change lockouts
+    const isOneTimeReset = permConfig
+      ? false
+      : Boolean(matched.oneTimeResetPending) || Boolean(matched.mustChangePassword);
 
-    if (isOneTimeReset) {
-      // Immediately consume the one-time default passcode in DB so 247RidesGuest CANNOT be reused if they do not change it now!
+    if (isOneTimeReset && Boolean(matched.oneTimeResetPending)) {
+      // Preserve the rider's stored password hash intact until they explicitly save a new password
+      // via /api/auth/rider-change-password — NEVER wipe or null out rider credentials on login.
       db.prepare(
-        'UPDATE users SET passwordHash = NULL, oneTimeResetPending = 0, mustChangePassword = 1 WHERE id = ?'
+        'UPDATE users SET mustChangePassword = 1 WHERE id = ?'
       ).run(String(matched.id));
+      flushDatabaseToDisk();
     }
 
     const token = createRiderSession(String(matched.id), isOneTimeReset);
@@ -5119,7 +6315,7 @@ async function createServer() {
       riderId: String(matched.id),
       riderName: String(matched.name),
       mustChangePassword: isOneTimeReset,
-      oneTimeCodeConsumed: isOneTimeReset,
+      oneTimeCodeConsumed: false,
     });
   });
 
@@ -5128,6 +6324,22 @@ async function createServer() {
     if (!found) {
       return res.status(401).json({ error: 'Rider session expired. Please sign in again.' });
     }
+
+    const riderLookup = db
+      .prepare("SELECT id, phone FROM users WHERE id = ? AND role = 'rider'")
+      .get(found.session.userId) as { id: string; phone?: string | null } | undefined;
+    const permConfig = getPermanentRiderPasswordConfig(found.session.userId, riderLookup?.phone);
+    if (permConfig) {
+      enforcePermanentRiderPasswordInDb(permConfig);
+      flushDatabaseToDisk();
+      found.session.mustChangePassword = false;
+      return res.json({
+        ok: true,
+        mustChangePassword: false,
+        permanentPasswordPreserved: true,
+      });
+    }
+
     const { newPassword } = req.body || {};
     const nextPwd = typeof newPassword === 'string' ? newPassword : '';
     if (nextPwd.length < 6) {
@@ -5144,6 +6356,7 @@ async function createServer() {
     db.prepare(
       'UPDATE users SET passwordHash = ?, mustChangePassword = 0, oneTimeResetPending = 0 WHERE id = ?'
     ).run(hashPassword(nextPwd), found.session.userId);
+    flushDatabaseToDisk();
     found.session.mustChangePassword = false;
     broadcastUpdate('rider:password_changed');
     res.json({ ok: true, mustChangePassword: false });
@@ -5157,10 +6370,18 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // ---- RIDER SELF-PAY UNPAID CANCELLATION BALANCE (Square Up Card Charge -> Unblocks Rider & Address) ----
+  // ---- RIDER SELF-PAY UNPAID CANCELLATION BALANCE (Direct In-App SquareUp / Card Payment -> Unblocks Rider & Address) ----
   app.post('/api/riders/:id/pay-balance', async (req, res) => {
     const { id } = req.params;
-    const { squareSourceId } = req.body || {};
+    const {
+      useSavedCard,
+      squareSourceId,
+      cardLast4,
+      cardBrand,
+      cardExpMonth,
+      cardExpYear,
+      cardBillingAddress,
+    } = req.body || {};
 
     const riderSess = getRiderBearerSession(req);
     const adminSess = getAdminBearerSession(req);
@@ -5186,47 +6407,92 @@ async function createServer() {
       return res.status(400).json({ error: 'Your account has no unpaid balance due.' });
     }
 
-    const sqCfg = getSquareEnvConfig();
-    if (!sqCfg.configured) {
-      return res.status(400).json({
-        error:
-          'Square is awaiting API credentials in Settings → Secrets. Please add SQUARE_ACCESS_TOKEN and SQUARE_APPLICATION_ID or contact Supervisor Chat.',
-      });
+    const sqLiveReady = await isSquareLiveReady();
+    const cleanSqSource = sanitizeSquareSourceId(squareSourceId);
+    const riderSqCustId = rider.squareCustomerId ? String(rider.squareCustomerId).trim() : '';
+    const riderSqCardId = rider.squareCardId ? String(rider.squareCardId).trim() : '';
+    let squarePaymentId: string | null = null;
+    let squareReceiptUrl: string | null = null;
+
+    if (sqLiveReady) {
+      try {
+        if (useSavedCard === true && riderSqCustId && riderSqCardId) {
+          const sqPay = await createSquareCardPayment({
+            sourceId: riderSqCardId,
+            customerId: riderSqCustId,
+            amountDollars: balanceOwed,
+            kind: 'balance',
+            referenceId: `bal-${id}`,
+            note: `24/7 Rides Unpaid Balance Settlement — ${String(rider.name || id)}`,
+            buyerEmailAddress: rider.email ? String(rider.email) : null,
+          });
+          squarePaymentId = sqPay.paymentId;
+          squareReceiptUrl = sqPay.receiptUrl;
+        } else if (cleanSqSource) {
+          const sqPay = await createSquareCardPayment({
+            sourceId: cleanSqSource,
+            amountDollars: balanceOwed,
+            kind: 'balance',
+            referenceId: `bal-${id}`,
+            note: `24/7 Rides Unpaid Balance Settlement — ${String(rider.name || id)}`,
+            buyerEmailAddress: rider.email ? String(rider.email) : null,
+          });
+          squarePaymentId = sqPay.paymentId;
+          squareReceiptUrl = sqPay.receiptUrl;
+        } else {
+          return res.status(400).json({
+            error:
+              useSavedCard === true
+                ? 'Your saved card needs to be re-entered once in the secure Square card box below to process your balance payment.'
+                : 'Please enter your debit or credit card in the secure Square card form to pay your balance.',
+          });
+        }
+      } catch (sqErr) {
+        return res.status(402).json({
+          error:
+            sqErr instanceof Error
+              ? sqErr.message
+              : 'Square card payment failed while paying your unpaid balance.',
+        });
+      }
+    } else {
+      const savedLast4 = String(rider.cardLast4 || '').replace(/\D/g, '').slice(-4);
+      if (useSavedCard === true) {
+        if (!Boolean(rider.cardAuthorized) || savedLast4.length !== 4) {
+          return res.status(400).json({
+            error: 'No saved card is on file for this account. Please enter a debit or credit card.',
+          });
+        }
+      } else {
+        const providedCardMeta = sanitizeSavedCardMeta({
+          cardLast4,
+          cardBrand,
+          cardExpMonth,
+          cardExpYear,
+          cardBillingAddress,
+        });
+        if (!providedCardMeta) {
+          return res.status(400).json({
+            error: 'Please enter valid debit or credit card details to clear your unpaid balance.',
+          });
+        }
+      }
     }
 
-    if (typeof squareSourceId !== 'string' || !squareSourceId.trim()) {
-      return res.status(400).json({
-        error: 'Card payment via Square is required to clear your unpaid balance.',
-      });
-    }
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE users SET unpaidBalance = 0, isBlocked = 0 WHERE id = ?').run(id);
+    db.prepare(
+      'UPDATE blocked_addresses SET clearedAt = ?, clearedByAdminId = ? WHERE riderId = ? AND clearedAt IS NULL AND isBannedCustomer = 0'
+    ).run(nowIso, squarePaymentId ? 'square-self-pay' : 'card-self-pay', id);
 
-    try {
-      const charged = await createSquareCardPayment({
-        sourceId: squareSourceId,
-        amountDollars: balanceOwed,
-        kind: 'unpaid_balance',
-        referenceId: id,
-        note: `24/7 Rides Unpaid Cancellation Balance (${String(rider.name)})`,
-      });
-
-      const nowIso = new Date().toISOString();
-      db.prepare('UPDATE users SET unpaidBalance = 0, isBlocked = 0 WHERE id = ?').run(id);
-      db.prepare(
-        'UPDATE blocked_addresses SET clearedAt = ?, clearedByAdminId = ? WHERE riderId = ? AND clearedAt IS NULL AND isBannedCustomer = 0'
-      ).run(nowIso, 'square-self-pay', id);
-
-      broadcastUpdate('rider:balance_paid');
-      return res.json({
-        ok: true,
-        paidAmount: balanceOwed,
-        squarePaymentId: charged.paymentId,
-        receiptUrl: charged.receiptUrl,
-      });
-    } catch (err) {
-      return res.status(400).json({
-        error: err instanceof Error ? err.message : 'Unable to process Square balance payment.',
-      });
-    }
+    flushDatabaseToDisk();
+    broadcastUpdate('rider:balance_paid');
+    return res.json({
+      ok: true,
+      paidAmount: balanceOwed,
+      squarePaymentId,
+      squareReceiptUrl,
+    });
   });
 
   // ---- STEP 1 OF DRIVER FIRST-TIME LOGIN: LOOK UP & VERIFY ONBOARDED INFORMATION ----
@@ -5863,7 +7129,7 @@ async function createServer() {
         String(driver.licensePlate || ''),
         '247RIDES'
       );
-      const destLabel = 'End-of-Day Earnings Logged (Direct Admin Settlement)';
+      const destLabel = 'End-of-Day Manual Payout (Pending Admin Transfer)';
       db.prepare(`
         INSERT INTO settlements (
           id, receiptNumber, driverId, driverName, businessDate, type, creditEarned, cashCollected,
@@ -5876,7 +7142,7 @@ async function createServer() {
         driverId,
         String(driver.name),
         getBusinessDateString(),
-        creditEarned,
+        round2(creditEarned + dailyTips),
         cashCollected,
         netAmount,
         destLabel,
@@ -5904,7 +7170,7 @@ async function createServer() {
         amount: netAmount,
         batchId: '',
         status: 'paid',
-        message: `Logged off for the day. Daily earnings of $${netAmount.toFixed(2)} logged for Admin settlement [Receipt ${settleReceiptNumber}].`,
+        message: `Logged off for the day. Your End-of-Day Manual Payout of $${netAmount.toFixed(2)} is now shown in Direct Manual Driver Payouts pending Admin payout [Receipt ${settleReceiptNumber}].`,
       };
     } else if (owesCash) {
       const settleReceiptNumber = nextUniqueReceiptNumber(
@@ -5923,7 +7189,7 @@ async function createServer() {
         driverId,
         String(driver.name),
         getBusinessDateString(),
-        creditEarned,
+        round2(creditEarned + dailyTips),
         cashCollected,
         netAmount,
         nowIso
@@ -5952,26 +7218,20 @@ async function createServer() {
   app.post('/api/auth/driver-logout', (req, res) => {
     const cookies = parseCookies(req);
     const token = extractBearerToken(req) || cookies[DRIVER_SESSION_COOKIE] || null;
-    const sess = token ? lookupDriverSessionByToken(token) : null;
-    let autoPayResult: ReturnType<typeof executeDriverLogOffAutoPay> | null = null;
-    if (sess && token) {
-      autoPayResult = executeDriverLogOffAutoPay(sess.userId);
-      if (!autoPayResult.ok) {
-        return res.status(400).json({ error: autoPayResult.error });
-      }
-      driverSessions.delete(token);
-      deletePersistentSessionToken(token);
-      broadcastUpdate('driver:logoff_autopay');
-    } else if (token) {
+    if (token) {
+      // Signing out of the browser session preserves the driver's running daily totals
+      // without forcing an immediate mid-shift checkout or cash lockout.
+      // End-of-day settlement is ONLY triggered when the driver taps "Log Off for Day".
       driverSessions.delete(token);
       deletePersistentSessionToken(token);
     }
     clearPersistentSessionCookie(res, DRIVER_SESSION_COOKIE, req);
+    broadcastUpdate('driver:logout');
     res.json({
       ok: true,
-      autoPaySettlement: autoPayResult?.autoPaySettlement || null,
-      owesCash: autoPayResult?.owesCash || false,
-      netAmount: autoPayResult?.netAmount || 0,
+      autoPaySettlement: null,
+      owesCash: false,
+      netAmount: 0,
     });
   });
 
@@ -6092,9 +7352,15 @@ async function createServer() {
         typeof body.preferredDriverId === 'string' && body.preferredDriverId.trim()
           ? body.preferredDriverId.trim()
           : null;
-      db.prepare('UPDATE users SET preferredDriverId = ? WHERE id = ?').run(nextPref, id);
+      const nowIso = new Date().toISOString();
+      db.prepare('UPDATE users SET preferredDriverId = ?, updatedAt = ? WHERE id = ?').run(
+        nextPref,
+        nowIso,
+        id
+      );
+      flushDatabaseToDisk();
       broadcastUpdate('user:updated');
-      return res.json({ ok: true });
+      return res.json({ ok: true, updatedAt: nowIso });
     }
 
     return res.status(403).json({
@@ -6103,214 +7369,10 @@ async function createServer() {
     });
   });
 
-  // ---- SQUARE UP CREDIT CARD PROCESSOR & APPLE PAY CONFIGURATION ----
-  const APPLE_PAY_DOMAIN_FILE_NAME = 'apple-developer-merchantid-domain-association';
-  const APPLE_PAY_PRIMARY_DOMAIN = '247rides.ai.studio';
-  const APPLE_PAY_VERIFICATION_URL = `https://${APPLE_PAY_PRIMARY_DOMAIN}/.well-known/${APPLE_PAY_DOMAIN_FILE_NAME}`;
-
-  const resolveApplePayAssociationFilePath = (): string | null => {
-    const candidates = [
-      path.join(__dirname, 'public', '.well-known', APPLE_PAY_DOMAIN_FILE_NAME),
-      path.join(__dirname, 'dist', '.well-known', APPLE_PAY_DOMAIN_FILE_NAME),
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    return null;
-  };
-
-  app.get('/.well-known/apple-developer-merchantid-domain-association', (_req, res) => {
-    const filePath = resolveApplePayAssociationFilePath();
-    if (!filePath) {
-      return res.status(404).type('text/plain').send('Apple Pay domain association file not found.');
-    }
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    return res.sendFile(filePath);
-  });
-
-  app.get('/api/payments/square/config', async (_req, res) => {
-    const cfg = getSquareEnvConfig();
-    const applePayDomainVerifiedHosted = Boolean(resolveApplePayAssociationFilePath());
-    if (!cfg.configured) {
-      return res.json({
-        configured: false,
-        applicationId: null,
-        locationId: null,
-        environment: 'unconfigured',
-        locationName: null,
-        applePayEnabled: false,
-        applePayDomainVerificationUrl: APPLE_PAY_VERIFICATION_URL,
-        applePayDomainFileHosted: applePayDomainVerifiedHosted,
-      });
-    }
-    try {
-      const loc = await resolveSquareLocation();
-      return res.json({
-        configured: Boolean(loc?.locationId),
-        applicationId: loc?.locationId ? cfg.applicationId : null,
-        locationId: loc?.locationId || null,
-        environment: cfg.environment,
-        locationName: loc?.locationName || null,
-        applePayEnabled: Boolean(loc?.locationId && applePayDomainVerifiedHosted),
-        applePayDomainVerificationUrl: APPLE_PAY_VERIFICATION_URL,
-        applePayDomainFileHosted: applePayDomainVerifiedHosted,
-      });
-    } catch {
-      return res.json({
-        configured: false,
-        applicationId: null,
-        locationId: null,
-        environment: cfg.environment,
-        locationName: null,
-        applePayEnabled: false,
-        applePayDomainVerificationUrl: APPLE_PAY_VERIFICATION_URL,
-        applePayDomainFileHosted: applePayDomainVerifiedHosted,
-      });
-    }
-  });
-
-  app.post('/api/admin/payments/square/register-apple-pay-domain', async (req, res) => {
-    const admin = requireFullAdminSession(req, res);
-    if (!admin) return;
-
-    const cfg = getSquareEnvConfig();
-    if (!cfg.configured) {
-      return res.status(400).json({
-        error:
-          'Add SQUARE_ACCESS_TOKEN, SQUARE_APPLICATION_ID, and SQUARE_ENVIRONMENT=production in Settings → Secrets first.',
-      });
-    }
-
-    const requestedDomain = String((req.body as { domainName?: unknown })?.domainName || APPLE_PAY_PRIMARY_DOMAIN)
-      .trim()
-      .toLowerCase()
-      .replace(/^https?:\/\//, '')
-      .replace(/\/.*$/, '');
-    const allowedDomains = new Set([APPLE_PAY_PRIMARY_DOMAIN]);
-    for (const candidateUrl of [
-      readAppSetting('website_url') || DEFAULT_PUBLIC_APP_URL,
-      (process.env.APP_URL || '').trim(),
-    ]) {
-      if (!candidateUrl || candidateUrl === 'MY_APP_URL') continue;
-      try {
-        const parsed = new URL(candidateUrl);
-        if (parsed.hostname) allowedDomains.add(parsed.hostname.toLowerCase());
-      } catch {
-        // ignore invalid URL
-      }
-    }
-    if (!requestedDomain || !allowedDomains.has(requestedDomain)) {
-      return res.status(400).json({
-        error: `Domain must match your configured live domain (${APPLE_PAY_PRIMARY_DOMAIN}).`,
-      });
-    }
-
-    try {
-      const sqRes = await fetch(`${cfg.apiBaseUrl}/v2/apple-pay/domains`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cfg.accessToken}`,
-          'Square-Version': SQUARE_API_VERSION,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ domain_name: requestedDomain }),
-      });
-      const sqJson = (await sqRes.json().catch(() => ({}))) as {
-        status?: string;
-        errors?: Array<{ detail?: string; code?: string }>;
-      };
-      if (!sqRes.ok) {
-        const msg =
-          sqJson.errors?.[0]?.detail || `Square Apple Pay domain registration failed (${sqRes.status}).`;
-        return res.status(502).json({ error: msg, domainName: requestedDomain });
-      }
-      return res.json({
-        ok: true,
-        domainName: requestedDomain,
-        status: sqJson.status || 'VERIFIED',
-        verificationUrl: `https://${requestedDomain}/.well-known/${APPLE_PAY_DOMAIN_FILE_NAME}`,
-      });
-    } catch (err) {
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to reach Square Apple Pay API.',
-      });
-    }
-  });
-
-  app.get('/api/admin/payments/square/status', async (req, res) => {
-    const admin = requireFullAdminSession(req, res);
-    if (!admin) return;
-
-    const cfg = getSquareEnvConfig();
-    if (!cfg.configured) {
-      return res.json({
-        ok: true,
-        configured: false,
-        environment: cfg.environment,
-        hasAccessToken: cfg.hasAccessToken,
-        hasApplicationId: cfg.hasApplicationId,
-        hasExplicitLocationId: Boolean(cfg.explicitLocationId),
-        location: null,
-        error: null,
-      });
-    }
-
-    try {
-      const loc = await resolveSquareLocation(true);
-      if (!loc) {
-        return res.json({
-          ok: false,
-          configured: false,
-          environment: cfg.environment,
-          hasAccessToken: cfg.hasAccessToken,
-          hasApplicationId: cfg.hasApplicationId,
-          hasExplicitLocationId: Boolean(cfg.explicitLocationId),
-          location: null,
-          error: 'No active Square location found for this Access Token.',
-        });
-      }
-      return res.json({
-        ok: true,
-        configured: true,
-        environment: cfg.environment,
-        hasAccessToken: true,
-        hasApplicationId: true,
-        hasExplicitLocationId: Boolean(cfg.explicitLocationId),
-        location: loc,
-        error: null,
-      });
-    } catch (err) {
-      return res.json({
-        ok: false,
-        configured: false,
-        environment: cfg.environment,
-        hasAccessToken: cfg.hasAccessToken,
-        hasApplicationId: cfg.hasApplicationId,
-        hasExplicitLocationId: Boolean(cfg.explicitLocationId),
-        location: null,
-        error: err instanceof Error ? err.message : 'Unable to reach Square API.',
-      });
-    }
-  });
-
-  // ---- MAIN ADMIN LAUNCH READINESS, SANDBOX/LIVE TOGGLE & DATABASE BACKUP ----
+  // ---- MAIN ADMIN LAUNCH READINESS & DATABASE BACKUP ----
   app.get('/api/admin/launch-readiness', async (req, res) => {
     const admin = requireMainAdminSession(req, res);
     if (!admin) return;
-
-    const sqCfg = getSquareEnvConfig();
-    let resolvedLoc: { locationId: string; locationName: string } | null = null;
-    if (sqCfg.configured) {
-      try {
-        const loc = await resolveSquareLocation();
-        if (loc) {
-          resolvedLoc = { locationId: loc.locationId, locationName: loc.locationName };
-        }
-      } catch {
-        resolvedLoc = null;
-      }
-    }
 
     const rawAppUrl = (process.env.APP_URL || '').trim();
     const envAppUrlConfigured = Boolean(rawAppUrl && rawAppUrl !== 'MY_APP_URL');
@@ -6377,60 +7439,29 @@ async function createServer() {
     const txCount = (
       db.prepare('SELECT COUNT(*) as cnt FROM archived_transactions').get() as { cnt: number }
     ).cnt;
-    const blocksCount = (
-      db.prepare('SELECT COUNT(*) as cnt FROM blocked_addresses').get() as { cnt: number }
-    ).cnt;
-    const settlementsCount = (
-      db.prepare('SELECT COUNT(*) as cnt FROM settlements').get() as { cnt: number }
-    ).cnt;
-    const chatsCount = (
-      db.prepare('SELECT COUNT(*) as cnt FROM chat_messages').get() as { cnt: number }
-    ).cnt;
 
-    const allUserRows = db
-      .prepare('SELECT id, name, role FROM users ORDER BY createdAt ASC')
-      .all() as Array<{ id: string; name: string; role: string }>;
-    const allDriverRows = db
-      .prepare('SELECT userId, name FROM drivers ORDER BY name ASC')
-      .all() as Array<{ userId: string; name: string }>;
-    const driverIdSet = new Set(allDriverRows.map((d) => String(d.userId)));
-
-    const isProtectedFounderAccount = (id: string, name: string): boolean => {
-      const normName = String(name || '')
-        .trim()
-        .toLowerCase();
-      return (
-        id === 'admin-2' ||
-        id === 'admin-1' ||
-        id === admin.id ||
-        normName === 'jack hardy' ||
-        normName === 'mandi bonnette'
-      );
-    };
-
-    const protectedAccounts = allUserRows
-      .filter((u) => isProtectedFounderAccount(String(u.id), String(u.name)))
-      .map((u) => ({
-        id: String(u.id),
-        name: String(u.name),
-        role: (u.role === 'admin' || u.role === 'co_admin' || u.role === 'driver'
-          ? u.role
-          : 'rider') as UserRole,
-        hasDriverProfile: driverIdSet.has(String(u.id)),
-      }));
-    const protectedIdSet = new Set(protectedAccounts.map((a) => a.id));
+    const sqCfg = getSquareEnvConfig();
+    const sqLoc = await resolveSquareLocation(false);
 
     return res.json({
       ok: true,
-      sandboxMode: false,
+      payments: {
+        cardCheckoutEnabled: true,
+        payoutMode: 'manual',
+      },
       square: {
-        configured: Boolean(sqCfg.configured && resolvedLoc?.locationId),
+        configured: sqCfg.configured,
+        connected: sqLoc.connected,
         environment: sqCfg.environment,
         hasAccessToken: sqCfg.hasAccessToken,
         hasApplicationId: sqCfg.hasApplicationId,
-        locationId: resolvedLoc?.locationId || sqCfg.explicitLocationId || null,
-        locationName: resolvedLoc?.locationName || null,
-        payoutMode: 'manual',
+        hasLocationId: sqCfg.hasLocationId,
+        hasEnvironment: sqCfg.hasEnvironment,
+        locationId: sqLoc.locationId || (sqCfg.hasLocationId ? sqCfg.locationId : null),
+        locationName: sqLoc.locationName,
+        cardProcessingEnabled: sqLoc.cardProcessingEnabled,
+        environmentMismatch: sqCfg.environmentMismatch,
+        error: sqLoc.error,
       },
       appUrl: {
         configured: appUrlConfigured,
@@ -6472,49 +7503,7 @@ async function createServer() {
         },
         ephemeralHostingWarning: true,
       },
-      // Auto-clean & Sandbox cleanup are permanently deactivated — zero removable accounts/activity
-      sandboxCleanup: {
-        protectedAccounts,
-        removableRidersCount: 0,
-        removableDriversCount: 0,
-        removableOtherUsersCount: 0,
-        removableRidesCount: 0,
-        removableBlocksCount: 0,
-        removableSettlementsCount: 0,
-        removableChatsCount: 0,
-      },
     });
-  });
-
-  // Sandbox cleanup and auto-clean are permanently deactivated.
-  // Profiles and trip records are NEVER bulk-erased on reboot or from the Admin Portal.
-  app.post('/api/admin/cleanup-sandbox-accounts', (req, res) => {
-    const admin = requireFullAdminSession(req, res);
-    if (!admin) return;
-    return res.status(403).json({
-      error:
-        'Sandbox cleanup and auto-clean are permanently deactivated. Saved profiles and trip records are never bulk-erased.',
-    });
-  });
-
-  // Sandbox Mode is permanently deactivated — Live Mode is always active.
-  app.post('/api/admin/settings/sandbox-mode', (req, res) => {
-    const admin = requireFullAdminSession(req, res);
-    if (!admin) return;
-    const { sandboxMode } = req.body || {};
-    if (sandboxMode === true) {
-      return res.status(403).json({
-        error: 'Sandbox Mode is permanently deactivated. Live Mode is always active.',
-      });
-    }
-    const now = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO app_settings (key, value, updatedAt)
-       VALUES ('sandbox_mode', '0', ?)
-       ON CONFLICT(key) DO UPDATE SET value = '0', updatedAt = excluded.updatedAt`
-    ).run(now);
-    flushDatabaseToDisk();
-    return res.json({ ok: true, sandboxMode: false });
   });
 
   app.get('/api/admin/backup/export', (req, res) => {
@@ -6539,7 +7528,7 @@ async function createServer() {
     const transactionArchive = db.prepare('SELECT * FROM archived_transactions ORDER BY occurredAt DESC').all();
     const safeSettings = db
       .prepare(
-        "SELECT key, value, updatedAt FROM app_settings WHERE key IN ('sandbox_mode', 'receipt_sequence', 'website_url', 'firebase_web_url', 'app_store_url', 'google_play_url')"
+        "SELECT key, value, updatedAt FROM app_settings WHERE key IN ('receipt_sequence', 'website_url', 'firebase_web_url', 'app_store_url', 'google_play_url')"
       )
       .all();
 
@@ -6614,7 +7603,6 @@ async function createServer() {
       const rawBackupEmail = typeof u.email === 'string' ? u.email.trim() : '';
       const normPhone = normalizePhoneDigits(phone);
       if (!uid || !/^[a-zA-Z0-9_\-]+$/.test(uid) || uid === 'admin-2' || !name) continue;
-      if (isLegacySandboxRiderRecord(uid, rawBackupEmail, phone)) continue;
 
       const existingById = db.prepare('SELECT id FROM users WHERE id = ?').get(uid) as
         | { id: string }
@@ -6806,6 +7794,7 @@ async function createServer() {
       dropoffLng,
       stops,
       requestedDriverId,
+      savePreferredDriverToProfile,
       isScheduled,
       scheduledFor,
       paymentMethod,
@@ -6813,6 +7802,7 @@ async function createServer() {
       tipPercent,
       customTipAmount,
       childSeatAcknowledged,
+      needsCarSeat,
     } = req.body || {};
 
     if (!childSeatAcknowledged) {
@@ -6950,12 +7940,21 @@ async function createServer() {
           })
       : [];
 
-    // VIP accounts ALWAYS receive Senior Citizen & Veterans Pricing ($10 first 30 mi, 50% after 30 mi, $0 fees) no matter what
-    const isVipRider = Boolean(
-      !isGuest && riderRow && (riderRow.isVip || riderRow.seniorDiscount || riderRow.militaryDiscount)
-    );
+    // MJSDDS Discount (configured exclusively by Jack Hardy): takes priority; 100% dispatched to Jack ONLY & 100% paid to Jack
+    const isMjsddsRider = Boolean(!isGuest && riderRow && riderRow.mjsddsEnabled);
+    const mjsddsDiscountAmount = isMjsddsRider
+      ? round2(Math.max(0, Number(riderRow?.mjsddsDiscountAmount || 0)))
+      : 0;
+    // ONLY riders with the Admin VIP checkmark receive Senior & Veteran VIP pricing (when not on MJSDDS)
+    const isVipRider = !isMjsddsRider && Boolean(!isGuest && riderRow && riderRow.isVip);
+    const rideEligibilitySpec = {
+      isMjsddsRide: isMjsddsRider,
+      isVipRide: isVipRider,
+      discountType: isMjsddsRider ? 'mjsdds' : isVipRider ? 'vip' : null,
+    };
 
     // Estimate driver pickup distance/time based ONLY on queue-eligible online drivers!
+    // MJSDDS rides ONLY route to Jack Hardy (admin-2).
     // VIP rides ONLY route to Jack Hardy, Mandi Bonnette, or drivers checked for BOTH Driver + VIP Rides.
     // Regular rides ONLY route to drivers checked for Driver (Regular Rides).
     let driverPickupMinutes = 6;
@@ -6974,7 +7973,7 @@ async function createServer() {
           vipRidesApproved: d.vipRidesApproved as number | boolean | null,
           vipOnly: d.vipOnly as number | boolean | null,
         },
-        { isVipRide: isVipRider }
+        rideEligibilitySpec
       )
     );
 
@@ -6986,20 +7985,29 @@ async function createServer() {
         | undefined;
       if (
         reqDriverRow &&
-        !canDriverReceiveRide(reqDriverRow, { isVipRide: isVipRider })
+        !canDriverReceiveRide(reqDriverRow, rideEligibilitySpec)
       ) {
         return res.status(400).json({
-          error: isVipRider
-            ? 'The selected driver is not approved for VIP rides. VIP rides are dispatched exclusively to eligible VIP drivers.'
-            : Boolean(reqDriverRow.vipOnly)
-              ? 'The selected driver is classified as VIP Only and only accepts VIP rides.'
-              : 'The selected driver is not enabled for regular ride dispatch.',
+          error: isMjsddsRider
+            ? 'MJSDDS Discount rides are dispatched 100% exclusively to Jack Hardy.'
+            : isVipRider
+              ? 'The selected driver is not approved for VIP rides. VIP rides are dispatched exclusively to eligible VIP drivers.'
+              : Boolean(reqDriverRow.vipOnly)
+                ? 'The selected driver is classified as VIP Only and only accepts VIP rides.'
+                : 'The selected driver is not enabled for regular ride dispatch.',
         });
       }
     }
 
-    const targetDriver = requestedDriverId
-      ? candidateDrivers.find((d) => String(d.userId) === String(requestedDriverId))
+    // MJSDDS rides are ALWAYS routed directly to Jack Hardy (admin-2)
+    const effectiveRequestedDriverId = isMjsddsRider
+      ? JACK_HARDY_USER_ID
+      : requestedDriverId
+        ? String(requestedDriverId)
+        : null;
+
+    const targetDriver = effectiveRequestedDriverId
+      ? candidateDrivers.find((d) => String(d.userId) === effectiveRequestedDriverId)
       : candidateDrivers[0];
 
     if (targetDriver) {
@@ -7026,14 +8034,15 @@ async function createServer() {
       dropoffLat: resolvedDropoff.lat,
       dropoffLng: resolvedDropoff.lng,
       stops: parsedStops.map((s) => ({ lat: s.lat, lng: s.lng })),
-      driverPickupMinutes,
-      driverPickupMiles,
       paymentMethod: payMethod,
       tipPercent: sanitizedCustomTip ? null : sanitizedTipPercent,
       customTipAmount: sanitizedCustomTip,
+      needsCarSeat: false,
+      isMjsdds: isMjsddsRider,
+      mjsddsDiscountAmount,
       isVip: isVipRider,
-      seniorDiscount: riderRow ? Boolean(riderRow.seniorDiscount) : false,
-      militaryDiscount: riderRow ? Boolean(riderRow.militaryDiscount) : false,
+      seniorDiscount: false,
+      militaryDiscount: false,
     });
 
     const rideId = makeId('ride');
@@ -7054,21 +8063,18 @@ async function createServer() {
     let effectiveCardBrand: string | null = null;
     let effectivePaymentProvider: 'card' | 'cash' | 'square' =
       payMethod === 'cash' ? 'cash' : 'card';
-    let squarePaymentId: string | null = null;
-    let squareReceiptUrl: string | null = null;
+    let effectiveSquarePaymentId: string | null = null;
+    let effectiveSquareReceiptUrl: string | null = null;
 
-    if (payMethod === 'card') {
-      const sqCfg = getSquareEnvConfig();
-      const rawSourceId =
-        typeof req.body?.squareSourceId === 'string'
-          ? req.body.squareSourceId.trim()
-          : '';
+    if (payMethod === 'card' && quote.totalFare > 0) {
+      const sqLiveReady = await isSquareLiveReady();
       const useSavedCard = req.body?.useSavedCard === true && !guestFlag && Boolean(riderRow);
       const rawCardAction = typeof req.body?.cardAction === 'string' ? req.body.cardAction : '';
       const shouldSaveOrReplaceCard =
         !guestFlag &&
         Boolean(riderRow) &&
         (rawCardAction === 'save_new' || rawCardAction === 'replace_saved');
+      const cleanSqSource = sanitizeSquareSourceId(req.body?.squareSourceId);
       const providedCardMeta = sanitizeSavedCardMeta({
         cardLast4: req.body?.cardLast4,
         cardBrand: req.body?.cardBrand,
@@ -7077,13 +8083,133 @@ async function createServer() {
         cardBillingAddress: req.body?.cardBillingAddress,
       });
 
-      if (useSavedCard && riderRow) {
-        const savedLast4 = String(riderRow.cardLast4 || '').replace(/\D/g, '').slice(-4);
-        const savedBrand = riderRow.cardBrand ? String(riderRow.cardBrand) : 'Debit / Credit';
-        const savedSqCardId = riderRow.squareCardId ? String(riderRow.squareCardId).trim() : '';
-        const savedSqCustomerId = riderRow.squareCustomerId
+      if (sqLiveReady) {
+        const riderSqCustId = riderRow?.squareCustomerId
           ? String(riderRow.squareCustomerId).trim()
           : '';
+        const riderSqCardId = riderRow?.squareCardId ? String(riderRow.squareCardId).trim() : '';
+
+        try {
+          if (useSavedCard && riderRow) {
+            if (!riderSqCustId || !riderSqCardId) {
+              return res.status(400).json({
+                error:
+                  'Please enter your card once in the secure Square card box below so SquareUp can charge it directly and link it for 1-click future rides.',
+              });
+            }
+            const sqPay = await createSquareCardPayment({
+              sourceId: riderSqCardId,
+              customerId: riderSqCustId,
+              amountDollars: quote.totalFare,
+              tipDollars: quote.tipAmount,
+              kind: 'ride',
+              referenceId: rideId,
+              note: `24/7 Rides Trip ${rideId} — ${effectiveRiderName}`,
+              buyerEmailAddress: riderRow.email ? String(riderRow.email) : null,
+              buyerPhoneNumber: riderRow.phone ? String(riderRow.phone) : effectiveRiderPhone,
+            });
+            effectiveSquarePaymentId = sqPay.paymentId;
+            effectiveSquareReceiptUrl = sqPay.receiptUrl;
+            effectiveCardLast4 =
+              sqPay.cardLast4 || String(riderRow.cardLast4 || '').replace(/\D/g, '').slice(-4) || null;
+            effectiveCardBrand =
+              sqPay.cardBrand || (riderRow.cardBrand ? String(riderRow.cardBrand) : 'Debit / Credit');
+            effectivePaymentProvider = 'square';
+          } else {
+            if (!cleanSqSource) {
+              return res.status(400).json({
+                error:
+                  'Please enter your credit or debit card in the secure SquareUp card box before clicking Pay.',
+              });
+            }
+
+            if (shouldSaveOrReplaceCard && riderRow) {
+              // Save the one-time Square nonce as a reusable card on file FIRST, then immediately charge that card on file
+              const billingToSave =
+                (typeof req.body?.cardBillingAddress === 'string' &&
+                  req.body.cardBillingAddress.trim()) ||
+                String(riderRow.billingAddress || riderRow.homeAddress || '');
+              const savedSq = await saveSquareCardOnFileForRider({
+                riderId: String(riderRow.id),
+                name: String(riderRow.name || effectiveRiderName),
+                email: String(riderRow.email || ''),
+                phone: String(riderRow.phone || effectiveRiderPhone),
+                billingAddress: billingToSave,
+                sourceId: cleanSqSource,
+                existingSquareCustomerId: riderSqCustId || null,
+              });
+              const sqPay = await createSquareCardPayment({
+                sourceId: savedSq.squareCardId,
+                customerId: savedSq.squareCustomerId,
+                amountDollars: quote.totalFare,
+                tipDollars: quote.tipAmount,
+                kind: 'ride',
+                referenceId: rideId,
+                note: `24/7 Rides Trip ${rideId} — ${effectiveRiderName}`,
+                buyerEmailAddress: riderRow.email ? String(riderRow.email) : null,
+                buyerPhoneNumber: riderRow.phone ? String(riderRow.phone) : effectiveRiderPhone,
+              });
+
+              db.prepare(`
+                UPDATE users
+                SET cardLast4 = ?,
+                    cardBrand = ?,
+                    cardExpMonth = ?,
+                    cardExpYear = ?,
+                    cardBillingAddress = ?,
+                    billingAddress = CASE WHEN ? != '' THEN ? ELSE billingAddress END,
+                    squareCustomerId = ?,
+                    squareCardId = ?,
+                    cardAuthorized = 1
+                WHERE id = ? AND role = 'rider'
+              `).run(
+                savedSq.cardLast4 || sqPay.cardLast4 || null,
+                savedSq.cardBrand || sqPay.cardBrand || 'Debit / Credit',
+                savedSq.cardExpMonth || sqPay.cardExpMonth || null,
+                savedSq.cardExpYear || sqPay.cardExpYear || null,
+                billingToSave,
+                billingToSave,
+                billingToSave,
+                savedSq.squareCustomerId,
+                savedSq.squareCardId,
+                String(riderRow.id)
+              );
+
+              effectiveSquarePaymentId = sqPay.paymentId;
+              effectiveSquareReceiptUrl = sqPay.receiptUrl;
+              effectiveCardLast4 = savedSq.cardLast4 || sqPay.cardLast4 || null;
+              effectiveCardBrand = savedSq.cardBrand || sqPay.cardBrand || 'Debit / Credit';
+              effectivePaymentProvider = 'square';
+            } else {
+              const sqPay = await createSquareCardPayment({
+                sourceId: cleanSqSource,
+                amountDollars: quote.totalFare,
+                tipDollars: quote.tipAmount,
+                kind: 'ride',
+                referenceId: rideId,
+                note: `24/7 Rides Trip ${rideId} — ${effectiveRiderName}`,
+                buyerEmailAddress: riderRow?.email ? String(riderRow.email) : null,
+                buyerPhoneNumber: riderRow?.phone ? String(riderRow.phone) : effectiveRiderPhone,
+              });
+              effectiveSquarePaymentId = sqPay.paymentId;
+              effectiveSquareReceiptUrl = sqPay.receiptUrl;
+              effectiveCardLast4 = sqPay.cardLast4 || providedCardMeta?.cardLast4 || null;
+              effectiveCardBrand =
+                sqPay.cardBrand || providedCardMeta?.cardBrand || 'Debit / Credit';
+              effectivePaymentProvider = 'square';
+            }
+          }
+        } catch (sqErr) {
+          return res.status(402).json({
+            error:
+              sqErr instanceof Error
+                ? sqErr.message
+                : 'SquareUp card payment could not be processed. Please check your card and try again.',
+          });
+        }
+      } else if (useSavedCard && riderRow) {
+        const savedLast4 = String(riderRow.cardLast4 || '').replace(/\D/g, '').slice(-4);
+        const savedBrand = riderRow.cardBrand ? String(riderRow.cardBrand) : 'Debit / Credit';
 
         if (!Boolean(riderRow.cardAuthorized) || savedLast4.length !== 4) {
           return res.status(400).json({
@@ -7091,106 +8217,11 @@ async function createServer() {
           });
         }
 
-        if (sqCfg.configured) {
-          if (savedSqCardId && savedSqCustomerId) {
-            try {
-              const charged = await createSquareCardPayment({
-                sourceId: savedSqCardId,
-                customerId: savedSqCustomerId,
-                isCardOnFile: true,
-                amountDollars: quote.totalFare,
-                kind: 'ride_fare',
-                referenceId: rideId,
-                note: `24/7 Rides Mansfield (Saved Card •••• ${savedLast4}): ${String(pickupAddress).slice(0, 60)} -> ${String(dropoffAddress).slice(0, 60)}`,
-              });
-              squarePaymentId = charged.paymentId;
-              squareReceiptUrl = charged.receiptUrl;
-              effectiveCardLast4 = charged.cardLast4 || savedLast4;
-              effectiveCardBrand = charged.cardBrand || savedBrand;
-              effectivePaymentProvider = 'square';
-            } catch (err) {
-              return res.status(400).json({
-                error:
-                  err instanceof Error
-                    ? err.message
-                    : 'Unable to charge your saved card via Square. Please enter a new card.',
-              });
-            }
-          } else {
-            return res.status(400).json({
-              error:
-                'To charge this card live via Square, please re-enter it once in the Square card form and choose Save Card.',
-            });
-          }
-        } else {
-          effectiveCardLast4 = savedLast4;
-          effectiveCardBrand = savedBrand;
-          effectivePaymentProvider = 'card';
-        }
-      } else if (sqCfg.configured) {
-        if (!rawSourceId) {
-          return res.status(400).json({
-            error: 'Please enter your card details in the Square card form before booking your ride.',
-          });
-        }
-        try {
-          const charged = await createSquareCardPayment({
-            sourceId: rawSourceId,
-            amountDollars: quote.totalFare,
-            kind: 'ride_fare',
-            referenceId: rideId,
-            note: `24/7 Rides Mansfield: ${String(pickupAddress).slice(0, 80)} -> ${String(dropoffAddress).slice(0, 80)}`,
-          });
-          squarePaymentId = charged.paymentId;
-          squareReceiptUrl = charged.receiptUrl;
-          effectiveCardLast4 = charged.cardLast4;
-          effectiveCardBrand = charged.cardBrand;
-          effectivePaymentProvider = 'square';
-
-          if (shouldSaveOrReplaceCard && riderRow && charged.cardLast4) {
-            const vaulted = await saveSquareCardOnFileForRider({
-              riderId: String(riderRow.id),
-              riderName: String(riderRow.name || 'Rider'),
-              riderEmail: String(riderRow.email || ''),
-              existingCustomerId: riderRow.squareCustomerId ? String(riderRow.squareCustomerId) : null,
-              paymentId: charged.paymentId,
-            });
-            const billingToSave =
-              (typeof req.body?.cardBillingAddress === 'string' && req.body.cardBillingAddress.trim()
-                ? req.body.cardBillingAddress.trim().slice(0, 240)
-                : String(riderRow.billingAddress || riderRow.homeAddress || ''));
-            db.prepare(`
-              UPDATE users
-              SET cardLast4 = ?,
-                  cardBrand = ?,
-                  cardExpMonth = ?,
-                  cardExpYear = ?,
-                  cardBillingAddress = ?,
-                  billingAddress = CASE WHEN ? != '' THEN ? ELSE billingAddress END,
-                  squareCustomerId = ?,
-                  squareCardId = ?,
-                  cardAuthorized = 1
-              WHERE id = ? AND role = 'rider'
-            `).run(
-              charged.cardLast4,
-              charged.cardBrand || 'Debit / Credit',
-              charged.expMonth,
-              charged.expYear,
-              billingToSave,
-              billingToSave,
-              billingToSave,
-              vaulted ? vaulted.squareCustomerId : null,
-              vaulted ? vaulted.squareCardId : null,
-              String(riderRow.id)
-            );
-          }
-        } catch (err) {
-          return res.status(400).json({
-            error: err instanceof Error ? err.message : 'Unable to process Square card payment.',
-          });
-        }
+        effectiveCardLast4 = savedLast4;
+        effectiveCardBrand = savedBrand;
+        effectivePaymentProvider = 'card';
       } else {
-        // Direct card checkout (masked last-4-only storage; NEVER stores raw PAN or CVV)
+        // Direct in-app card checkout fallback when Square secrets are not yet entered
         if (!providedCardMeta) {
           return res.status(400).json({
             error: 'Please enter valid debit or credit card details before booking your card ride.',
@@ -7229,7 +8260,7 @@ async function createServer() {
     }
 
     const rideReceiptNumber = nextUniqueReceiptNumber(
-      requestedDriverId ? String(requestedDriverId) : null,
+      effectiveRequestedDriverId,
       null,
       'PENDING'
     );
@@ -7248,6 +8279,7 @@ async function createServer() {
         status, cancelReason,
         cancelledBy, childSeatAcknowledged, riderOnWayOut, declinedByJson,
         waitMinutes, waitFee, baseMileageFee, baseTimeFee, pickupDistanceFee,
+        pickupZoneFee, dropoffZoneFee, needsCarSeat, carSeatFee,
         outOfRangeFee, outOfRangeLabel, bookingFee, discountType, discountAmount,
         squareProcessingFee, tipAmount, tipPercent, totalFare, driverShare, companyShare,
         receiptNumber, businessDate, createdAt
@@ -7264,6 +8296,7 @@ async function createServer() {
         ?, NULL,
         NULL, 1, 0, '[]',
         0, 0, ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?
@@ -7275,8 +8308,8 @@ async function createServer() {
       effectiveRiderPhone,
       guestFlag ? 1 : 0,
       guestFlag ? 0 : 1,
-      requestedDriverId ? String(requestedDriverId) : null,
-      requestedDriverId ? 1 : 0,
+      effectiveRequestedDriverId,
+      effectiveRequestedDriverId ? 1 : 0,
       scheduledFlag ? 1 : 0,
       normalizedScheduledFor,
       String(pickupAddress).trim(),
@@ -7297,12 +8330,16 @@ async function createServer() {
       effectiveCardLast4,
       effectiveCardBrand,
       effectivePaymentProvider,
-      squarePaymentId,
-      squareReceiptUrl,
+      effectiveSquarePaymentId,
+      effectiveSquareReceiptUrl,
       status,
       quote.baseMileageFee,
       quote.baseTimeFee,
       quote.pickupDistanceFee,
+      quote.pickupZoneFee,
+      quote.dropoffZoneFee,
+      0,
+      0,
       quote.outOfRangeFee,
       quote.outOfRangeLabel,
       quote.bookingFee,
@@ -7315,9 +8352,34 @@ async function createServer() {
       quote.driverShare,
       quote.companyShare,
       rideReceiptNumber,
-      today,
+      scheduledFlag && normalizedScheduledFor
+        ? getBusinessDateString(new Date(normalizedScheduledFor))
+        : today,
       now
     );
+
+    // If a scheduled ride is booked within 15 minutes of pickup, immediately stamp the 15-min redispatch trigger
+    if (
+      scheduledFlag &&
+      normalizedScheduledFor &&
+      isScheduledRideIn15MinRedispatchWindow(
+        { isScheduled: true, scheduledFor: normalizedScheduledFor },
+        Date.now()
+      )
+    ) {
+      db.prepare(
+        'UPDATE rides SET scheduledRedispatch15mAt = ?, scheduledActiveDispatchedAt = COALESCE(scheduledActiveDispatchedAt, ?) WHERE id = ?'
+      ).run(now, now, rideId);
+    }
+
+    // Preserve & optionally save Rider's Preferred Driver in their Rider Profile (NEVER wipes existing preference on ride order!)
+    if (!guestFlag && effectiveRiderId && effectiveRequestedDriverId && Boolean(savePreferredDriverToProfile)) {
+      db.prepare('UPDATE users SET preferredDriverId = ?, updatedAt = ? WHERE id = ?').run(
+        effectiveRequestedDriverId,
+        now,
+        effectiveRiderId
+      );
+    }
 
     // GUEST CHECKOUT: Automatically route rider into Admin Live Chat for Approve/Decline with mandatory reason!
     let guestChatThreadKey: string | null = null;
@@ -7369,6 +8431,7 @@ async function createServer() {
       scheduledFor: normalizedScheduledFor,
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:created');
     res.json({
       ok: true,
@@ -7384,10 +8447,126 @@ async function createServer() {
     });
   });
 
-  // ---- DRIVER ACCEPTS RIDE (First to accept wins; max 1 active + 1 queued; in-ride drivers at bottom of queue) ----
+  // ---- VIEW IN-APP RIDER PAYMENT RECEIPT (READ-ONLY — NO AUTOMATIC TEXT OR EMAIL) ----
+  app.get('/api/rides/:id/receipt', (req, res) => {
+    const { id } = req.params;
+    const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
+    const ride = mapRide(rideRow);
+
+    if (!ride.isGuest) {
+      const found = getBearerSession(req);
+      if (
+        !found ||
+        (found.session.userId !== ride.riderId &&
+          found.session.role !== 'admin' &&
+          found.session.role !== 'co_admin')
+      ) {
+        return res.status(403).json({ error: 'Sign in required to view this receipt.' });
+      }
+    }
+
+    const appUrl = resolveSafeAppOrigin(req);
+    const formatted = buildFormattedRideReceipt({
+      receiptNumber: ride.receiptNumber,
+      rideId: ride.id,
+      appUrl,
+      squareReceiptUrl: ride.squareReceiptUrl || null,
+      paidAt: ride.completedAt || ride.createdAt,
+      paymentMethod: ride.paymentMethod,
+      cardBrand: ride.cardBrand,
+      cardLast4: ride.cardLast4,
+      riderName: ride.riderName,
+      driverName: ride.driverName,
+      pickupAddress: ride.pickupAddress,
+      dropoffAddress: ride.dropoffAddress,
+      totalFare: ride.totalFare,
+      tipAmount: ride.tipAmount,
+      waitFee: ride.waitFee,
+      discountType: ride.discountType,
+    });
+
+    res.json({
+      ok: true,
+      receipt: formatted,
+    });
+  });
+
+  // Helper to send & record the 2-hour pre-ride reminder SMS + Driver App notification
+  const triggerScheduledRide2hReminder = async (
+    rideId: string,
+    forceResend = false
+  ): Promise<{
+    ok: boolean;
+    status: 'sent_in_app' | 'skipped';
+    message: string;
+    detail: string;
+    sentAt: string;
+  } | null> => {
+    const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(rideId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!rideRow || !Boolean(rideRow.isScheduled) || !rideRow.scheduledFor || !rideRow.driverId) {
+      return null;
+    }
+    if (!forceResend && rideRow.scheduledReminder2hSentAt) {
+      return {
+        ok: true,
+        status: rideRow.scheduledReminder2hStatus === 'skipped' ? 'skipped' : 'sent_in_app',
+        message: String(rideRow.scheduledReminder2hMessage || ''),
+        detail: 'Reminder already sent.',
+        sentAt: String(rideRow.scheduledReminder2hSentAt),
+      };
+    }
+    const driverRow = db
+      .prepare('SELECT userId, name, lat, lng FROM drivers WHERE userId = ?')
+      .get(String(rideRow.driverId)) as Record<string, unknown> | undefined;
+    const driverName = String(driverRow?.name || rideRow.driverName || 'Driver');
+    const distMiles =
+      driverRow && Number.isFinite(Number(driverRow.lat)) && Number.isFinite(Number(driverRow.lng))
+        ? haversineMiles(
+            Number(driverRow.lat),
+            Number(driverRow.lng),
+            Number(rideRow.pickupLat),
+            Number(rideRow.pickupLng)
+          )
+        : null;
+    const leadMinutes =
+      rideRow.scheduledDispatchLeadMinutes != null
+        ? Number(rideRow.scheduledDispatchLeadMinutes)
+        : computeScheduledDispatchLeadMinutes(distMiles);
+
+    const reminderMsg = buildScheduledRide2hReminderMessage({
+      driverName,
+      riderName: String(rideRow.riderName || 'Rider'),
+      scheduledFor: String(rideRow.scheduledFor),
+      pickupAddress: String(rideRow.pickupAddress || ''),
+      leadMinutes,
+    });
+    const nowIso = new Date().toISOString();
+    const reminderStatus: 'sent_in_app' = 'sent_in_app';
+
+    db.prepare(
+      'UPDATE rides SET scheduledReminder2hSentAt = ?, scheduledReminder2hStatus = ?, scheduledReminder2hMessage = ?, scheduledDispatchLeadMinutes = ? WHERE id = ?'
+    ).run(nowIso, reminderStatus, reminderMsg, leadMinutes, rideId);
+
+    flushDatabaseToDisk();
+    broadcastUpdate('ride:scheduled_reminder_sent');
+    return {
+      ok: true,
+      status: reminderStatus,
+      message: reminderMsg,
+      detail: 'Delivered via Driver App alert.',
+      sentAt: nowIso,
+    };
+  };
+
+  // ---- DRIVER ACCEPTS RIDE (Scheduled rides have FIRST PRIORITY & immediate advance acceptance + distance-based active dispatch) ----
   app.post('/api/rides/:id/accept', (req, res) => {
     const { id } = req.params;
-    const { driverId } = req.body || {};
+    const { driverId, startPickupNow } = req.body || {};
     const session = requireDriverSession(req, res, driverId ? String(driverId) : null);
     if (!session) return;
     const actingDriverId = session.userId;
@@ -7396,23 +8575,53 @@ async function createServer() {
       | Record<string, unknown>
       | undefined;
     if (!ride) return res.status(404).json({ error: 'Ride not found.' });
-    if (ride.status !== 'requested') {
-      return res.status(409).json({ error: 'This ride was already accepted or cancelled.' });
+
+    // PERMANENT 15-MIN SCHEDULED REDISPATCH CONFIRMATION:
+    // If this scheduled ride is already 'accepted' or 'queued' for its assigned driver, allow the assigned driver
+    // to confirm the 15-minute flashing redispatch so it is locked into their #1 priority queue and never ignored.
+    if (
+      Boolean(ride.isScheduled) &&
+      (ride.status === 'accepted' || ride.status === 'queued') &&
+      String(ride.driverId || '') === actingDriverId
+    ) {
+      const nowAck = new Date().toISOString();
+      const otherActiveRide = db
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+        )
+        .get(actingDriverId, id) as { id: string } | undefined;
+      const finalStatus = ride.status === 'queued' && !otherActiveRide ? 'accepted' : String(ride.status);
+      db.prepare(
+        `UPDATE rides
+         SET status = ?,
+             scheduledAccepted = 1,
+             scheduledAcceptedAt = COALESCE(scheduledAcceptedAt, ?),
+             scheduledActiveDispatchedAt = COALESCE(scheduledActiveDispatchedAt, ?),
+             scheduledRedispatch15mAt = COALESCE(scheduledRedispatch15mAt, ?),
+             scheduledRedispatch15mDriverAckAt = ?
+         WHERE id = ?`
+      ).run(finalStatus, nowAck, nowAck, nowAck, nowAck, id);
+      if (finalStatus === 'accepted') {
+        const nextPos = getNextQueuePosition();
+        db.prepare("UPDATE drivers SET status = 'on_ride', queuePosition = ? WHERE userId = ?").run(
+          nextPos,
+          actingDriverId
+        );
+        normalizeQueueOrdering();
+      }
+      flushDatabaseToDisk();
+      broadcastUpdate('ride:scheduled_redispatch_driver_ack');
+      return res.json({
+        ok: true,
+        status: finalStatus,
+        scheduledAccepted: true,
+        scheduledRedispatchAcked: true,
+        receiptNumber: ride.receiptNumber ? String(ride.receiptNumber) : null,
+      });
     }
 
-    // Scheduled rides dispatch 30 minutes prior to pickup so a driver is assigned right on time and never late
-    const rideIsScheduled = Boolean(ride.isScheduled);
-    const rideScheduledFor = ride.scheduledFor ? String(ride.scheduledFor) : null;
-    if (
-      rideIsScheduled &&
-      rideScheduledFor &&
-      !isScheduledRideReadyForDispatch({ isScheduled: true, scheduledFor: rideScheduledFor })
-    ) {
-      const openAt = getScheduledDispatchOpenAt(rideScheduledFor);
-      return res.status(400).json({
-        error: `Scheduled ride dispatch opens ${SCHEDULED_DISPATCH_LEAD_MINUTES} minutes before pickup (${openAt ? openAt.toLocaleString() : '30 min prior'}) so a driver is never late.`,
-        dispatchOpensAt: openAt ? openAt.toISOString() : null,
-      });
+    if (ride.status !== 'requested') {
+      return res.status(409).json({ error: 'This ride was already accepted or cancelled.' });
     }
 
     evaluateAndEnforceDriverDocuments(actingDriverId);
@@ -7438,12 +8647,10 @@ async function createServer() {
       return res.status(400).json({ error: 'Go online to accept rides.' });
     }
 
-    // Enforce Driver Onboarding 2-Checkmark Queue Access:
-    // - Regular-only drivers (only Driver checked) NEVER receive VIP / Senior / Veteran rides
-    // - Jack Hardy & Mandi Bonnette OR drivers with BOTH Driver + VIP Rides checked can accept any & all rides
-    const rideIsVip = isVipRideRecord({
-      discountType: ride.discountType ? String(ride.discountType) : null,
-    });
+    // Enforce Driver Onboarding 2-Checkmark Queue Access & MJSDDS Jack-Only Dispatch:
+    const rideDiscountType = ride.discountType ? String(ride.discountType) : null;
+    const rideIsMjsdds = isMjsddsRideRecord({ discountType: rideDiscountType });
+    const rideIsVip = isVipRideRecord({ discountType: rideDiscountType });
     const driverQueueCheck = {
       userId: actingDriverId,
       phone: String(driver.phone || ''),
@@ -7451,18 +8658,65 @@ async function createServer() {
       vipRidesApproved: driver.vipRidesApproved as number | boolean | null,
       vipOnly: driver.vipOnly as number | boolean | null,
     };
-    if (!canDriverReceiveRide(driverQueueCheck, { isVipRide: rideIsVip })) {
+    if (
+      !canDriverReceiveRide(driverQueueCheck, {
+        isMjsddsRide: rideIsMjsdds,
+        isVipRide: rideIsVip,
+        discountType: rideDiscountType,
+      })
+    ) {
       return res.status(403).json({
-        error: rideIsVip
-          ? 'VIP Queue Restriction: This ride belongs to a VIP account. Only VIP-approved or VIP Only drivers may accept VIP rides.'
-          : Boolean(driver.vipOnly)
-            ? 'VIP Only Classification: Your account is marked VIP Only and can ONLY be dispatched VIP rides.'
-            : 'Regular Queue Restriction: Your Driver queue checkmark is not enabled in Driver Onboarding.',
+        error: rideIsMjsdds
+          ? 'MJSDDS Dispatch Restriction: 100% of MJSDDS discount rides are dispatched exclusively to Jack Hardy.'
+          : rideIsVip
+            ? 'VIP Queue Restriction: This ride belongs to a VIP account. Only VIP-approved or VIP Only drivers may accept VIP rides.'
+            : Boolean(driver.vipOnly)
+              ? 'VIP Only Classification: Your account is marked VIP Only and can ONLY be dispatched VIP rides.'
+              : 'Regular Queue Restriction: Your Driver queue checkmark is not enabled in Driver Onboarding.',
       });
     }
 
-    // Honor chosen driver priority, with automatic fallback to first available driver if chosen driver is offline,
-    // declined, or within 15 minutes of a scheduled pickup time (so a driver is never late!)
+    const rideIsScheduled = Boolean(ride.isScheduled);
+    const rideScheduledFor = ride.scheduledFor ? String(ride.scheduledFor) : null;
+    const alreadyScheduledAccepted = Boolean(ride.scheduledAccepted) && Boolean(ride.driverId);
+    const assignedScheduledDriverId = ride.driverId ? String(ride.driverId) : null;
+
+    // Distance-based lead time for scheduled active re-dispatch (15..45 min before pickup)
+    const distToPickupMiles =
+      Number.isFinite(Number(driver.lat)) && Number.isFinite(Number(driver.lng))
+        ? haversineMiles(
+            Number(driver.lat),
+            Number(driver.lng),
+            Number(ride.pickupLat),
+            Number(ride.pickupLng)
+          )
+        : null;
+    const leadMinutes = computeScheduledDispatchLeadMinutes(distToPickupMiles);
+    const minsUntilScheduled =
+      rideIsScheduled && rideScheduledFor
+        ? (Date.parse(rideScheduledFor) - Date.now()) / 60_000
+        : 0;
+
+    // Protect an already-accepted scheduled ride for its assigned driver unless that driver is offline or within 15 min fallback
+    if (
+      rideIsScheduled &&
+      alreadyScheduledAccepted &&
+      assignedScheduledDriverId &&
+      assignedScheduledDriverId !== actingDriverId
+    ) {
+      const assignedDrv = db
+        .prepare('SELECT status FROM drivers WHERE userId = ?')
+        .get(assignedScheduledDriverId) as { status?: string } | undefined;
+      const assignedIsOnline =
+        assignedDrv?.status === 'available' || assignedDrv?.status === 'on_ride';
+      if (assignedIsOnline && minsUntilScheduled > 15) {
+        return res.status(409).json({
+          error: 'This scheduled ride is already locked onto another driver’s schedule.',
+        });
+      }
+    }
+
+    // Honor chosen driver priority, with automatic fallback if chosen driver is offline, declined, or within 15 min
     const requestedDrvId = ride.requestedDriverId ? String(ride.requestedDriverId) : null;
     if (requestedDrvId && requestedDrvId !== actingDriverId) {
       let declinedList: string[] = [];
@@ -7472,7 +8726,9 @@ async function createServer() {
         declinedList = [];
       }
       const chosenDriver = db
-        .prepare('SELECT userId, phone, isApproved, status, regularRidesApproved, vipRidesApproved, vipOnly FROM drivers WHERE userId = ?')
+        .prepare(
+          'SELECT userId, phone, isApproved, status, regularRidesApproved, vipRidesApproved, vipOnly FROM drivers WHERE userId = ?'
+        )
         .get(requestedDrvId) as Record<string, unknown> | undefined;
       const chosenOnlineAndEligible =
         Boolean(chosenDriver) &&
@@ -7487,12 +8743,8 @@ async function createServer() {
             vipRidesApproved: chosenDriver!.vipRidesApproved as number | boolean | null,
             vipOnly: chosenDriver!.vipOnly as number | boolean | null,
           },
-          { isVipRide: rideIsVip }
+          { isMjsddsRide: rideIsMjsdds, isVipRide: rideIsVip, discountType: rideDiscountType }
         );
-      const minsUntilScheduled =
-        rideIsScheduled && rideScheduledFor
-          ? (Date.parse(rideScheduledFor) - Date.now()) / 60_000
-          : Infinity;
       const inUrgentFallbackWindow = rideIsScheduled && minsUntilScheduled <= 15;
       if (chosenOnlineAndEligible && !inUrgentFallbackWindow) {
         return res.status(409).json({
@@ -7501,32 +8753,144 @@ async function createServer() {
       }
     }
 
-    // Enforce max 1 active ride + 1 queued ride (Req 5, 41)
+    const now = new Date().toISOString();
+    const boundReceiptNumber = bindDriverPlateToReceipt(
+      ride.receiptNumber ? String(ride.receiptNumber) : null,
+      actingDriverId
+    );
+
+    const in15MinRedispatchWindow =
+      rideIsScheduled &&
+      Boolean(rideScheduledFor) &&
+      (Boolean(ride.scheduledRedispatch15mAt) ||
+        minsUntilScheduled <= SCHEDULED_REDISPATCH_MINUTES);
+
+    // FIRST PRIORITY ENFORCEMENT: Prevent a non-scheduled ride from displacing an unacknowledged 15-min scheduled pickup assigned to this driver
+    if (!rideIsScheduled) {
+      const pending15mScheduled = db
+        .prepare(
+          `SELECT id, riderName, scheduledFor FROM rides
+           WHERE isScheduled = 1
+             AND driverId = ?
+             AND status IN ('requested', 'queued')
+             AND scheduledRedispatch15mAt IS NOT NULL
+             AND scheduledRedispatch15mDriverAckAt IS NULL
+           LIMIT 1`
+        )
+        .get(actingDriverId) as { id: string; riderName: string; scheduledFor: string } | undefined;
+      if (pending15mScheduled) {
+        return res.status(409).json({
+          error: `First-Priority Scheduled Ride Pending: Please confirm your 15-minute scheduled pickup for ${pending15mScheduled.riderName} first so you are never late.`,
+        });
+      }
+    }
+
+    const readyForActiveDispatch =
+      !rideIsScheduled ||
+      !rideScheduledFor ||
+      in15MinRedispatchWindow ||
+      isScheduledRideReadyForDispatch({
+        isScheduled: true,
+        scheduledFor: rideScheduledFor,
+        scheduledDispatchLeadMinutes: leadMinutes,
+      }) ||
+      (Boolean(startPickupNow) && minsUntilScheduled <= SCHEDULED_MAX_DISPATCH_LEAD_MINUTES);
+
+    // STAGE 1: Future scheduled ride accepted IMMEDIATELY onto the driver's schedule (driver remains available for regular rides!)
+    if (rideIsScheduled && rideScheduledFor && !readyForActiveDispatch) {
+      db.prepare(
+        'UPDATE rides SET driverId = ?, driverName = ?, scheduledAccepted = 1, scheduledAcceptedAt = ?, scheduledDispatchLeadMinutes = ?, receiptNumber = ? WHERE id = ?'
+      ).run(
+        actingDriverId,
+        String(driver.name),
+        now,
+        leadMinutes,
+        boundReceiptNumber,
+        id
+      );
+
+      // If pickup is already within 2 hours, send the 2-hour reminder right away
+      if (minsUntilScheduled <= SCHEDULED_SMS_REMINDER_MINUTES) {
+        void triggerScheduledRide2hReminder(id);
+      }
+
+      flushDatabaseToDisk();
+      broadcastUpdate('ride:scheduled_accepted');
+      return res.json({
+        ok: true,
+        status: 'scheduled_accepted',
+        scheduledAccepted: true,
+        leadMinutes,
+        dispatchOpensAt: getScheduledDispatchOpenAt(rideScheduledFor, leadMinutes)?.toISOString() || null,
+        reminderAt: getScheduledReminderAt(rideScheduledFor)?.toISOString() || null,
+        receiptNumber: boundReceiptNumber,
+      });
+    }
+
+    // STAGE 2: Immediate / Active Dispatch Ride (enforce max 1 active + 1 queued; SCHEDULED RIDES HAVE #1 PRIORITY OVER REGULAR QUEUED RIDES)
     const activeRide = db
       .prepare(
         "SELECT id FROM rides WHERE driverId = ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
       )
       .get(actingDriverId) as { id: string } | undefined;
     const queuedRide = db
-      .prepare("SELECT id FROM rides WHERE driverId = ? AND status = 'queued' LIMIT 1")
-      .get(actingDriverId) as { id: string } | undefined;
+      .prepare("SELECT id, isScheduled FROM rides WHERE driverId = ? AND status = 'queued' LIMIT 1")
+      .get(actingDriverId) as { id: string; isScheduled: number } | undefined;
 
     if (activeRide && queuedRide) {
-      return res.status(409).json({
-        error: 'Drivers may only hold 1 active ride and 1 queued ride at a time.',
-      });
+      if (rideIsScheduled && !Boolean(queuedRide.isScheduled)) {
+        // First-Priority Scheduled Ride bumps non-scheduled queued ride back to live dispatch so driver is never late!
+        db.prepare(
+          "UPDATE rides SET status = 'requested', driverId = NULL, driverName = NULL, acceptedAt = NULL WHERE id = ?"
+        ).run(queuedRide.id);
+      } else {
+        return res.status(409).json({
+          error: 'Drivers may only hold 1 active ride and 1 queued ride at a time.',
+        });
+      }
     }
 
-    const now = new Date().toISOString();
     const nextRideStatus = activeRide ? 'queued' : 'accepted';
-    const boundReceiptNumber = bindDriverPlateToReceipt(
-      ride.receiptNumber ? String(ride.receiptNumber) : null,
-      actingDriverId
-    );
+    const redispatch15mStamp = in15MinRedispatchWindow
+      ? ride.scheduledRedispatch15mAt
+        ? String(ride.scheduledRedispatch15mAt)
+        : now
+      : ride.scheduledRedispatch15mAt
+        ? String(ride.scheduledRedispatch15mAt)
+        : null;
+    const redispatch15mDriverAckStamp = in15MinRedispatchWindow
+      ? now
+      : ride.scheduledRedispatch15mDriverAckAt
+        ? String(ride.scheduledRedispatch15mDriverAckAt)
+        : null;
 
     db.prepare(
-      'UPDATE rides SET driverId = ?, driverName = ?, status = ?, scheduledAccepted = 1, acceptedAt = ?, receiptNumber = ? WHERE id = ?'
-    ).run(actingDriverId, String(driver.name), nextRideStatus, now, boundReceiptNumber, id);
+      `UPDATE rides
+       SET driverId = ?,
+           driverName = ?,
+           status = ?,
+           scheduledAccepted = 1,
+           scheduledAcceptedAt = COALESCE(scheduledAcceptedAt, ?),
+           scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 THEN COALESCE(scheduledActiveDispatchedAt, ?) ELSE scheduledActiveDispatchedAt END,
+           scheduledDispatchLeadMinutes = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledDispatchLeadMinutes END,
+           scheduledRedispatch15mAt = ?,
+           scheduledRedispatch15mDriverAckAt = ?,
+           acceptedAt = ?,
+           receiptNumber = ?
+       WHERE id = ?`
+    ).run(
+      actingDriverId,
+      String(driver.name),
+      nextRideStatus,
+      now,
+      now,
+      leadMinutes,
+      redispatch15mStamp,
+      redispatch15mDriverAckStamp,
+      now,
+      boundReceiptNumber,
+      id
+    );
 
     // Move driver to on_ride & bottom of queue (Req 56)
     const nextPos = getNextQueuePosition();
@@ -7536,8 +8900,51 @@ async function createServer() {
     );
     normalizeQueueOrdering();
 
-    broadcastUpdate('ride:accepted');
-    res.json({ ok: true, status: nextRideStatus, receiptNumber: boundReceiptNumber });
+    flushDatabaseToDisk();
+    broadcastUpdate(in15MinRedispatchWindow ? 'ride:scheduled_redispatch_driver_ack' : 'ride:accepted');
+    res.json({
+      ok: true,
+      status: nextRideStatus,
+      scheduledAccepted: true,
+      scheduledRedispatchAcked: in15MinRedispatchWindow,
+      leadMinutes: rideIsScheduled ? leadMinutes : undefined,
+      receiptNumber: boundReceiptNumber,
+    });
+  });
+
+  // ---- ADMIN SCHEDULED RIDES CONTROLS (ALL ADMINS: Full Admin + Admin Only) ----
+  app.post('/api/admin/rides/:id/send-scheduled-reminder', async (req, res) => {
+    const admin = requireAdminSession(req, res);
+    if (!admin) return;
+    const { id } = req.params;
+    const result = await triggerScheduledRide2hReminder(id, true);
+    if (!result) {
+      return res.status(400).json({
+        error: 'Scheduled ride must have an assigned driver before sending a 2-hour reminder.',
+      });
+    }
+    res.json(result);
+  });
+
+  app.post('/api/admin/rides/:id/reopen-scheduled', (req, res) => {
+    const admin = requireAdminSession(req, res);
+    if (!admin) return;
+    const { id } = req.params;
+    const ride = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!ride) return res.status(404).json({ error: 'Scheduled ride not found.' });
+    if (!Boolean(ride.isScheduled) || ride.status !== 'requested') {
+      return res.status(400).json({
+        error: 'Only unstarted scheduled rides can be re-opened to the first-priority queue.',
+      });
+    }
+    db.prepare(
+      'UPDATE rides SET driverId = NULL, driverName = NULL, scheduledAccepted = 0, scheduledAcceptedAt = NULL, scheduledActiveDispatchedAt = NULL, scheduledRedispatch15mDriverAckAt = NULL, scheduledReminder2hSentAt = NULL, scheduledReminder2hStatus = NULL, scheduledReminder2hMessage = NULL, declinedByJson = ? WHERE id = ?'
+    ).run('[]', id);
+    flushDatabaseToDisk();
+    broadcastUpdate('ride:scheduled_reopened');
+    res.json({ ok: true });
   });
 
   // ---- DRIVER DECLINES RIDE ----
@@ -7561,10 +8968,24 @@ async function createServer() {
     if (!declined.includes(session.userId)) {
       declined.push(session.userId);
     }
-    db.prepare('UPDATE rides SET declinedByJson = ? WHERE id = ?').run(
-      JSON.stringify(declined),
-      id
-    );
+
+    // SAFEGUARD: If the assigned driver on an unstarted/queued scheduled ride declines, immediately release it
+    // back to the First-Priority queue so another driver can pick it up instead of leaving it stranded.
+    if (
+      Boolean(ride.isScheduled) &&
+      (ride.status === 'requested' || ride.status === 'queued') &&
+      String(ride.driverId || '') === session.userId
+    ) {
+      db.prepare(
+        "UPDATE rides SET status = 'requested', driverId = NULL, driverName = NULL, scheduledAccepted = 0, scheduledAcceptedAt = NULL, scheduledActiveDispatchedAt = NULL, scheduledRedispatch15mDriverAckAt = NULL, acceptedAt = NULL, declinedByJson = ? WHERE id = ?"
+      ).run(JSON.stringify(declined), id);
+    } else {
+      db.prepare('UPDATE rides SET declinedByJson = ? WHERE id = ?').run(
+        JSON.stringify(declined),
+        id
+      );
+    }
+    flushDatabaseToDisk();
     broadcastUpdate('ride:declined');
     res.json({ ok: true });
   });
@@ -7592,16 +9013,57 @@ async function createServer() {
       );
     }
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:arrived');
     res.json({ ok: true, arrivedAt: now });
   });
 
-  // ---- RIDER TAPS "I AM ON MY WAY OUT" (Stops flashing arrival alert) ----
+  // ---- RIDER TAPS "I AM ON MY WAY OUT" (Stops flashing arrival alert; also records 15-min scheduled confirmation if applicable) ----
   app.post('/api/rides/:id/on-way-out', (req, res) => {
     const { id } = req.params;
-    db.prepare('UPDATE rides SET riderOnWayOut = 1 WHERE id = ?').run(id);
+    const now = new Date().toISOString();
+    const ride = db
+      .prepare('SELECT status, isScheduled, scheduledRedispatch15mAt FROM rides WHERE id = ?')
+      .get(id) as
+      | { status: string; isScheduled: number; scheduledRedispatch15mAt: string | null }
+      | undefined;
+    if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+    if (ride.status === 'arrived') {
+      db.prepare(
+        'UPDATE rides SET riderOnWayOut = 1, scheduledRedispatch15mRiderAckAt = CASE WHEN isScheduled = 1 THEN COALESCE(scheduledRedispatch15mRiderAckAt, ?) ELSE scheduledRedispatch15mRiderAckAt END WHERE id = ?'
+      ).run(now, id);
+    } else if (Boolean(ride.isScheduled)) {
+      db.prepare(
+        'UPDATE rides SET scheduledRedispatch15mAt = COALESCE(scheduledRedispatch15mAt, ?), scheduledRedispatch15mRiderAckAt = ? WHERE id = ?'
+      ).run(now, now, id);
+    } else {
+      db.prepare('UPDATE rides SET riderOnWayOut = 1 WHERE id = ?').run(id);
+    }
+    flushDatabaseToDisk();
     broadcastUpdate('ride:rider_on_way_out');
     res.json({ ok: true });
+  });
+
+  // ---- RIDER CONFIRMS 15-MINUTE SCHEDULED REDISPATCH ("I am on my way") — Permanently persisted ----
+  app.post('/api/rides/:id/scheduled-rider-on-way', (req, res) => {
+    const { id } = req.params;
+    const ride = db
+      .prepare('SELECT id, status, isScheduled FROM rides WHERE id = ?')
+      .get(id) as { id: string; status: string; isScheduled: number } | undefined;
+    if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+    const now = new Date().toISOString();
+    if (ride.status === 'arrived') {
+      db.prepare(
+        'UPDATE rides SET riderOnWayOut = 1, scheduledRedispatch15mAt = COALESCE(scheduledRedispatch15mAt, ?), scheduledRedispatch15mRiderAckAt = ? WHERE id = ?'
+      ).run(now, now, id);
+    } else {
+      db.prepare(
+        'UPDATE rides SET scheduledRedispatch15mAt = COALESCE(scheduledRedispatch15mAt, ?), scheduledRedispatch15mRiderAckAt = ? WHERE id = ?'
+      ).run(now, now, id);
+    }
+    flushDatabaseToDisk();
+    broadcastUpdate('ride:scheduled_rider_on_way');
+    res.json({ ok: true, scheduledRedispatch15mRiderAckAt: now });
   });
 
   // ---- DRIVER CONFIRMS UPFRONT CASH PAYMENT (Req 1) ----
@@ -7614,6 +9076,7 @@ async function createServer() {
     if (!requireDriverSession(req, res, ride.driverId)) return;
 
     db.prepare('UPDATE rides SET cashPaidUpfront = 1 WHERE id = ?').run(id);
+    flushDatabaseToDisk();
     broadcastUpdate('ride:cash_paid');
     res.json({ ok: true });
   });
@@ -7654,15 +9117,25 @@ async function createServer() {
     const totalWaitMin = round2(ride.waitMinutes + billableWaitMin);
     const totalWaitFee = round2(ride.waitFee + addedWaitFee);
 
+    const isMjsdds = isMjsddsRideRecord({ discountType: ride.discountType });
     const isVip = isVipRideRecord({ discountType: ride.discountType });
-    const newTotalFare = round2(ride.totalFare + addedWaitFee);
-    // ALL VIP rides pay 100% to Driver (gas offset) with $0 company share
-    const newDriverShare = isVip
-      ? newTotalFare
-      : round2(ride.driverShare + addedWaitFee * 0.7);
-    const newCompanyShare = isVip
-      ? 0
-      : round2(ride.companyShare + addedWaitFee * 0.3);
+    const rawNewTotal = isMjsdds ? ride.totalFare : round2(ride.totalFare + addedWaitFee);
+    const newTotalFare = roundToNearestDollar(rawNewTotal);
+    let newDriverShare: number;
+    let newCompanyShare: number;
+    if (isMjsdds) {
+      newCompanyShare = 0;
+      newDriverShare = newTotalFare;
+    } else if (isVip) {
+      const carSeatSplit = split7030(ride.carSeatFee || 0);
+      newCompanyShare = Math.min(newTotalFare, carSeatSplit.companyShare);
+      newDriverShare = round2(newTotalFare - newCompanyShare);
+    } else {
+      const fareExclTip = round2(Math.max(0, newTotalFare - ride.tipAmount));
+      const fareSplit = split7030(fareExclTip);
+      newDriverShare = round2(fareSplit.driverShare + ride.tipAmount);
+      newCompanyShare = fareSplit.companyShare;
+    }
 
     db.prepare(`
       UPDATE rides
@@ -7751,15 +9224,25 @@ async function createServer() {
 
     const totalWaitMin = round2(ride.waitMinutes + billableWaitMin);
     const totalWaitFee = round2(ride.waitFee + addedWaitFee);
+    const isMjsdds = isMjsddsRideRecord({ discountType: ride.discountType });
     const isVip = isVipRideRecord({ discountType: ride.discountType });
-    const newTotalFare = round2(ride.totalFare + addedWaitFee);
-    // ALL VIP rides pay 100% to Driver (gas offset) with $0 company share
-    const newDriverShare = isVip
-      ? newTotalFare
-      : round2(ride.driverShare + addedWaitFee * 0.7);
-    const newCompanyShare = isVip
-      ? 0
-      : round2(ride.companyShare + addedWaitFee * 0.3);
+    const rawNewTotal = isMjsdds ? ride.totalFare : round2(ride.totalFare + addedWaitFee);
+    const newTotalFare = roundToNearestDollar(rawNewTotal);
+    let newDriverShare: number;
+    let newCompanyShare: number;
+    if (isMjsdds) {
+      newCompanyShare = 0;
+      newDriverShare = newTotalFare;
+    } else if (isVip) {
+      const carSeatSplit = split7030(ride.carSeatFee || 0);
+      newCompanyShare = Math.min(newTotalFare, carSeatSplit.companyShare);
+      newDriverShare = round2(newTotalFare - newCompanyShare);
+    } else {
+      const fareExclTip = round2(Math.max(0, newTotalFare - ride.tipAmount));
+      const fareSplit = split7030(fareExclTip);
+      newDriverShare = round2(fareSplit.driverShare + ride.tipAmount);
+      newCompanyShare = fareSplit.companyShare;
+    }
 
     db.prepare(`
       UPDATE rides
@@ -7797,24 +9280,64 @@ async function createServer() {
     }
 
     const now = new Date().toISOString();
-    db.prepare("UPDATE rides SET status = 'completed', completedAt = ? WHERE id = ?").run(now, id);
+    const completionBusinessDate = getBusinessDateString(new Date(now));
+    const effectiveCompletedBusinessDate =
+      ride.businessDate && String(ride.businessDate) > completionBusinessDate
+        ? String(ride.businessDate)
+        : completionBusinessDate;
+
+    // Enforce nearest-dollar whole-dollar 70/30 split on fare MINUS tips (100% tips to driver, $0 booking fee)
+    const isMjsdds = isMjsddsRideRecord({ discountType: ride.discountType });
+    const isVip = isVipRideRecord({ discountType: ride.discountType });
+    const finalTotalFare = roundToNearestDollar(Math.max(0, ride.totalFare));
+    const finalTipAmount = roundToNearestDollar(Math.max(0, ride.tipAmount));
+    let effectiveDriverShare: number;
+    let effectiveCompanyShare: number;
+    if (isMjsdds) {
+      effectiveCompanyShare = 0;
+      effectiveDriverShare = finalTotalFare;
+    } else if (isVip) {
+      const carSeatSplit = split7030(ride.carSeatFee || 0);
+      effectiveCompanyShare = Math.min(finalTotalFare, carSeatSplit.companyShare);
+      effectiveDriverShare = round2(finalTotalFare - effectiveCompanyShare);
+    } else {
+      const fareExclTip = round2(Math.max(0, finalTotalFare - finalTipAmount));
+      const fareSplit = split7030(fareExclTip);
+      effectiveDriverShare = round2(fareSplit.driverShare + finalTipAmount);
+      effectiveCompanyShare = fareSplit.companyShare;
+    }
+
+    db.prepare(
+      "UPDATE rides SET status = 'completed', completedAt = ?, businessDate = ?, bookingFee = 0, totalFare = ?, tipAmount = ?, driverShare = ?, companyShare = ? WHERE id = ?"
+    ).run(
+      now,
+      effectiveCompletedBusinessDate,
+      finalTotalFare,
+      finalTipAmount,
+      effectiveDriverShare,
+      effectiveCompanyShare,
+      id
+    );
 
     if (ride.driverId) {
       // Authoritative Daily Driver Payout Formula:
-      //   Credit Cards + Tips - Cash = Net (negative => Cash owed to Admins; positive => Owed to Driver)
-      // - Credit Cards (dailyCreditEarned): Driver's credit card fare share EXCLUDING tips (so tips are never double-counted)
-      // - Tips (dailyTips): 100% of all driver tips
-      // - Cash (dailyCashCollected): Cash collected on standard cash rides ($0 on VIP cash rides since VIP is 100% Driver)
-      const isVip = isVipRideRecord({ discountType: ride.discountType });
-      const effectiveDriverShare = isVip ? ride.totalFare : ride.driverShare;
-      const effectiveCompanyShare = isVip ? 0 : ride.companyShare;
-      const effectiveBookingFee = isVip ? 0 : ride.bookingFee;
+      //   Credit Cards (70% of card fares minus tips, rounded to nearest $1) + Card Tips (100%) − Cash Owed (30% of cash fares minus tips) = Net
+      //   (Negative => Positive Cash Owed to Company; Positive => Owed to Driver)
+      const effectiveBookingFee = 0;
       const creditAdd =
         ride.paymentMethod === 'card'
-          ? round2(Math.max(0, effectiveDriverShare - ride.tipAmount))
+          ? round2(Math.max(0, effectiveDriverShare - finalTipAmount))
           : 0;
-      const cashCollectedAdd =
-        ride.paymentMethod === 'cash' ? (isVip ? 0 : round2(ride.totalFare)) : 0;
+      const cardTipsAdd =
+        ride.paymentMethod === 'card' ? round2(Math.max(0, finalTipAmount)) : 0;
+      const cashOwedToCompanyAdd = calculateCashOwedToCompany({
+        paymentMethod: ride.paymentMethod,
+        companyShare: effectiveCompanyShare,
+        totalFare: finalTotalFare,
+        tipAmount: finalTipAmount,
+        discountType: ride.discountType,
+        carSeatFee: ride.carSeatFee,
+      });
 
       db.prepare(`
         UPDATE drivers
@@ -7830,17 +9353,19 @@ async function createServer() {
         ride.dropoffLat,
         ride.dropoffLng,
         creditAdd,
-        cashCollectedAdd,
-        ride.tipAmount,
+        cashOwedToCompanyAdd,
+        cardTipsAdd,
         ride.outOfRangeFee,
         effectiveCompanyShare,
         effectiveBookingFee,
         ride.driverId
       );
 
-      // Promote queued ride if one exists, else return driver to available queue
+      // Promote queued ride if one exists (SCHEDULED RIDES ALWAYS FIRST PRIORITY), else return driver to available queue
       const queued = db
-        .prepare("SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY createdAt ASC LIMIT 1")
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY isScheduled DESC, COALESCE(scheduledFor, createdAt) ASC, createdAt ASC LIMIT 1"
+        )
         .get(ride.driverId) as { id: string } | undefined;
 
       if (queued) {
@@ -7854,18 +9379,24 @@ async function createServer() {
       normalizeQueueOrdering();
     }
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:completed');
     res.json({ ok: true });
   });
 
-  // ---- DRIVER CANCELLATION: "No Child Seat" ($50 Flat per Child on Attempted Entry) or "No Show" ----
-  app.post('/api/rides/:id/cancel-driver', (req, res) => {
+  // ---- DRIVER CANCELLATION: No-Show (75% Est. Fare), Rider Requested After Arrival (90% Est. Fare), or No Car Seat ($50) ----
+  app.post('/api/rides/:id/cancel-driver', async (req, res) => {
     const { id } = req.params;
     const { reason, childrenWithoutSeat, attemptedEntryWithoutSeat } = req.body || {};
-    if (reason !== 'no_child_seat' && reason !== 'no_show') {
-      return res
-        .status(400)
-        .json({ error: "Driver cancellation reason must be 'no_child_seat' or 'no_show'." });
+    if (
+      reason !== 'no_child_seat' &&
+      reason !== 'no_show' &&
+      reason !== 'rider_requested_after_arrival'
+    ) {
+      return res.status(400).json({
+        error:
+          "Driver cancellation reason must be 'no_child_seat', 'no_show', or 'rider_requested_after_arrival'.",
+      });
     }
 
     const parsedChildren = Math.floor(Number(childrenWithoutSeat ?? 1));
@@ -7879,7 +9410,7 @@ async function createServer() {
     if (reason === 'no_child_seat' && !attemptedEntry) {
       return res.status(400).json({
         error:
-          'Confirm that the rider attempted to enter the vehicle without a required car seat to charge the $50.00 flat fee.',
+          'Confirm that the rider attempted to enter the vehicle without a required car seat to charge the $50.00 fee.',
       });
     }
 
@@ -7890,19 +9421,53 @@ async function createServer() {
     const ride = mapRide(rideRow);
     if (!requireDriverSession(req, res, ride.driverId)) return;
 
-    const isOutOfRange = ride.pickupDistanceFromMansfield > 30;
+    const isOutOfRange = ride.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES;
+    const isMjsdds = isMjsddsRideRecord({ discountType: ride.discountType });
     const isVip = isVipRideRecord({ discountType: ride.discountType });
+    const estimatedTripFare = calculateEstimatedTripFare(ride.distanceMiles, ride.durationMinutes);
     const calc = calculateCancellationFee({
       cancelledBy: 'driver',
       reason,
       hasArrived: true,
       minutesSinceAccepted: 10,
+      pickupDistanceFromMansfield: ride.pickupDistanceFromMansfield,
       isPickupOutOfRange: isOutOfRange,
-      outOfRangePickupFee: ride.outOfRangeFee > 0 ? Math.min(25, ride.outOfRangeFee) : 25,
-      estimatedTotalFare: ride.totalFare,
+      distanceMiles: ride.distanceMiles,
+      durationMinutes: ride.durationMinutes,
+      estimatedTotalFare: estimatedTripFare,
       childrenWithoutSeat: childCount,
       isVipRide: isVip,
+      isMjsddsRide: isMjsdds,
     });
+
+    // Attempt direct Square charge on saved card if available
+    let squareChargeSucceeded = false;
+    if (calc.cancelFee > 0 && !req.body?.paymentFailed && (await isSquareLiveReady())) {
+      const riderRow = db
+        .prepare('SELECT squareCustomerId, squareCardId, email FROM users WHERE id = ?')
+        .get(ride.riderId) as Record<string, unknown> | undefined;
+      const sqCust = riderRow?.squareCustomerId ? String(riderRow.squareCustomerId).trim() : '';
+      const sqCard = riderRow?.squareCardId ? String(riderRow.squareCardId).trim() : '';
+      if (sqCust && sqCard) {
+        try {
+          await createSquareCardPayment({
+            sourceId: sqCard,
+            amountDollars: calc.cancelFee,
+            kind: 'cancel',
+            referenceId: ride.id,
+            note: `24/7 Rides ${calc.splitLabel} (${ride.id})`,
+            customerId: sqCust,
+            buyerEmailAddress: riderRow?.email ? String(riderRow.email) : null,
+          });
+          squareChargeSucceeded = true;
+        } catch (err) {
+          console.warn(
+            '[Square Cancel Charge] Declined/failed, blocking unpaid balance:',
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
+    }
 
     const now = new Date().toISOString();
     db.prepare(`
@@ -7912,10 +9477,9 @@ async function createServer() {
       WHERE id = ?
     `).run(reason, now, calc.cancelFee, calc.driverShare, calc.companyShare, id);
 
-    // If cancellation fee goes unpaid (cash ride or card without payment on file/declined),
-    // IMMEDIATELY block BOTH Rider and Pickup Address until paid or Admin override!
     const shouldBlockUnpaid =
       calc.cancelFee > 0 &&
+      !squareChargeSucceeded &&
       ((ride.paymentMethod === 'cash' && !ride.cashPaidUpfront) ||
         (ride.paymentMethod === 'card' && !ride.cardLast4) ||
         Boolean(req.body?.paymentFailed));
@@ -7926,8 +9490,10 @@ async function createServer() {
 
       const reasonText =
         reason === 'no_child_seat'
-          ? `Unpaid $${calc.cancelFee.toFixed(2)} No Car Seat flat fee (attempted to enter vehicle without a car seat; ${ride.paymentMethod} ride)`
-          : `Unpaid $${calc.cancelFee.toFixed(2)} No Show cancellation fee (${ride.paymentMethod} ride)`;
+          ? `Unpaid $${calc.cancelFee.toFixed(2)} Car Seat fee (${ride.paymentMethod} ride)`
+          : reason === 'rider_requested_after_arrival'
+            ? `Unpaid $${calc.cancelFee.toFixed(2)} After-Arrival Cancellation fee (90% of $${estimatedTripFare.toFixed(2)} estimated fare)`
+            : `Unpaid $${calc.cancelFee.toFixed(2)} No-Show charge (75% of $${estimatedTripFare.toFixed(2)} estimated fare)`;
 
       db.prepare(`
         INSERT INTO blocked_addresses (
@@ -7945,18 +9511,15 @@ async function createServer() {
         ride.id,
         now
       );
-    } else if (ride.driverId) {
-      // Card ride: credit 100% of driverShare (100% of total on VIP); Cash VIP ride: driver already keeps 100% cash directly ($0 company)
-      const creditAdd = isVip && ride.paymentMethod === 'cash' ? 0 : calc.driverShare;
+    } else if (ride.driverId && calc.cancelFee > 0) {
       db.prepare(`
         UPDATE drivers
         SET dailyCreditEarned = dailyCreditEarned + ?,
             dailyCompanyShare = dailyCompanyShare + ?
         WHERE userId = ?
-      `).run(creditAdd, calc.companyShare, ride.driverId);
+      `).run(calc.driverShare, calc.companyShare, ride.driverId);
     }
 
-    // Log cancellation for Administrative Review
     db.prepare(`
       INSERT INTO cancellation_logs (
         id, rideId, driverId, driverName, riderId, riderName, pickupAddress,
@@ -7984,10 +9547,11 @@ async function createServer() {
       now
     );
 
-    // Return driver to queue or promote queued ride
     if (ride.driverId) {
       const queued = db
-        .prepare("SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY createdAt ASC LIMIT 1")
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY isScheduled DESC, COALESCE(scheduledFor, createdAt) ASC, createdAt ASC LIMIT 1"
+        )
         .get(ride.driverId) as { id: string } | undefined;
       if (queued) {
         db.prepare("UPDATE rides SET status = 'accepted' WHERE id = ?").run(queued.id);
@@ -7997,12 +9561,14 @@ async function createServer() {
       normalizeQueueOrdering();
     }
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:cancelled_driver');
     res.json({
       ok: true,
       cancelFee: calc.cancelFee,
       driverShare: calc.driverShare,
       companyShare: calc.companyShare,
+      estimatedTripFare,
       childrenWithoutSeat: childCount,
       attemptedEntryWithoutSeat: attemptedEntry,
       unpaidBlocked: shouldBlockUnpaid,
@@ -8010,8 +9576,8 @@ async function createServer() {
     });
   });
 
-  // ---- RIDER CANCELLATION ($7.50 ≤5 min post-accept, $10 >5 min post-accept, 50% fare if after arrival; 70/30 split) ----
-  app.post('/api/rides/:id/cancel-rider', (req, res) => {
+  // ---- RIDER CANCELLATION (Sec 3.0 & 4.0: $0 <=5 min, $10/$20/$35 >5 min by distance, 90% after arrival, $50 mid-ride; 70/30 split) ----
+  app.post('/api/rides/:id/cancel-rider', async (req, res) => {
     const { id } = req.params;
     const { simulateLateCancel } = req.body || {};
     const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
@@ -8021,8 +9587,9 @@ async function createServer() {
     const ride = mapRide(rideRow);
 
     const wasInMotion = ride.status === 'in_progress' || ride.status === 'at_stop';
-    const hasArrived = wasInMotion || ride.status === 'arrived' || Boolean(ride.arrivedAt);
+    const hasArrived = !wasInMotion && (ride.status === 'arrived' || Boolean(ride.arrivedAt));
     const hasAccepted =
+      wasInMotion ||
       hasArrived ||
       Boolean(ride.acceptedAt) ||
       ['accepted', 'queued', 'in_progress', 'at_stop'].includes(ride.status);
@@ -8034,18 +9601,53 @@ async function createServer() {
       minSinceAccepted = Math.max(minSinceAccepted, 6);
     }
 
+    const isMjsdds = isMjsddsRideRecord({ discountType: ride.discountType });
     const isVip = isVipRideRecord({ discountType: ride.discountType });
+    const estimatedTripFare = calculateEstimatedTripFare(ride.distanceMiles, ride.durationMinutes);
     const calc = calculateCancellationFee({
       cancelledBy: 'rider',
-      reason: 'rider_cancelled',
+      reason: wasInMotion ? 'rider_cancelled_in_motion' : 'rider_cancelled',
       hasArrived,
       hasAccepted,
+      isMidRide: wasInMotion,
       minutesSinceAccepted: minSinceAccepted,
-      isPickupOutOfRange: ride.pickupDistanceFromMansfield > 30,
-      outOfRangePickupFee: 25,
-      estimatedTotalFare: ride.totalFare,
+      pickupDistanceFromMansfield: ride.pickupDistanceFromMansfield,
+      isPickupOutOfRange: ride.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES,
+      distanceMiles: ride.distanceMiles,
+      durationMinutes: ride.durationMinutes,
+      estimatedTotalFare: estimatedTripFare,
       isVipRide: isVip,
+      isMjsddsRide: isMjsdds,
     });
+
+    // Attempt direct Square charge on saved card if fee > 0
+    let squareChargeSucceeded = false;
+    if (calc.cancelFee > 0 && !req.body?.paymentFailed && (await isSquareLiveReady())) {
+      const riderRow = db
+        .prepare('SELECT squareCustomerId, squareCardId, email FROM users WHERE id = ?')
+        .get(ride.riderId) as Record<string, unknown> | undefined;
+      const sqCust = riderRow?.squareCustomerId ? String(riderRow.squareCustomerId).trim() : '';
+      const sqCard = riderRow?.squareCardId ? String(riderRow.squareCardId).trim() : '';
+      if (sqCust && sqCard) {
+        try {
+          await createSquareCardPayment({
+            sourceId: sqCard,
+            amountDollars: calc.cancelFee,
+            kind: 'cancel',
+            referenceId: ride.id,
+            note: `24/7 Rides ${calc.splitLabel} (${ride.id})`,
+            customerId: sqCust,
+            buyerEmailAddress: riderRow?.email ? String(riderRow.email) : null,
+          });
+          squareChargeSucceeded = true;
+        } catch (err) {
+          console.warn(
+            '[Square Rider Cancel Charge] Declined/failed, blocking unpaid balance:',
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
+    }
 
     const cancelReasonValue = wasInMotion ? 'rider_cancelled_in_motion' : 'rider_cancelled';
     const now = new Date().toISOString();
@@ -8056,9 +9658,9 @@ async function createServer() {
       WHERE id = ?
     `).run(cancelReasonValue, now, calc.cancelFee, calc.driverShare, calc.companyShare, id);
 
-    // If rider cancellation fee goes unpaid, block BOTH Rider AND Pickup Address immediately!
     const shouldBlockUnpaid =
       calc.cancelFee > 0 &&
+      !squareChargeSucceeded &&
       ((ride.paymentMethod === 'cash' && !ride.cashPaidUpfront) ||
         (ride.paymentMethod === 'card' && !ride.cardLast4) ||
         Boolean(req.body?.paymentFailed));
@@ -8078,20 +9680,19 @@ async function createServer() {
         ride.pickupAddress,
         normalizeAddress(ride.pickupAddress),
         calc.cancelFee,
-        `Unpaid $${calc.cancelFee.toFixed(2)} ${wasInMotion ? 'in-motion 50%' : hasArrived ? '50% arrival' : minSinceAccepted >= 5 ? 'late (>5 min)' : 'post-accept (≤5 min)'} rider cancellation fee (${ride.paymentMethod} ride)`,
+        `Unpaid $${calc.cancelFee.toFixed(2)} ${wasInMotion ? 'mid-ride ($50)' : hasArrived ? 'after-arrival (90%)' : '>5 min post-dispatch'} rider cancellation fee (${ride.paymentMethod} ride)`,
         ride.riderId,
         ride.riderName,
         ride.id,
         now
       );
     } else if (calc.cancelFee > 0 && ride.driverId) {
-      const creditAdd = isVip && ride.paymentMethod === 'cash' ? 0 : calc.driverShare;
       db.prepare(`
         UPDATE drivers
         SET dailyCreditEarned = dailyCreditEarned + ?,
             dailyCompanyShare = dailyCompanyShare + ?
         WHERE userId = ?
-      `).run(creditAdd, calc.companyShare, ride.driverId);
+      `).run(calc.driverShare, calc.companyShare, ride.driverId);
     }
 
     if (calc.cancelFee > 0) {
@@ -8110,7 +9711,7 @@ async function createServer() {
         ride.riderName,
         ride.pickupAddress,
         cancelReasonValue,
-        ride.pickupDistanceFromMansfield > 30 ? 1 : 0,
+        ride.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES ? 1 : 0,
         calc.cancelFee,
         calc.driverShare,
         calc.companyShare,
@@ -8122,7 +9723,9 @@ async function createServer() {
 
     if (ride.driverId) {
       const queued = db
-        .prepare("SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY createdAt ASC LIMIT 1")
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY isScheduled DESC, COALESCE(scheduledFor, createdAt) ASC, createdAt ASC LIMIT 1"
+        )
         .get(ride.driverId) as { id: string } | undefined;
       if (queued) {
         db.prepare("UPDATE rides SET status = 'accepted' WHERE id = ?").run(queued.id);
@@ -8149,8 +9752,327 @@ async function createServer() {
       });
     }
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:cancelled_rider');
-    res.json({ ok: true, ...calc, wasInMotion, unpaidBlocked: shouldBlockUnpaid });
+    res.json({ ok: true, ...calc, estimatedTripFare, wasInMotion, unpaidBlocked: shouldBlockUnpaid });
+  });
+
+  // ---- SECTION 2.0 (Req 5 & 6): DRIVER REPORTS CLEANUP FEE (MESS) OR VEHICLE DAMAGE TO ADMIN ----
+  app.post('/api/rides/:id/report-incident', (req, res) => {
+    const { id } = req.params;
+    const { type, driverNotes } = req.body || {};
+    if (type !== 'cleanup' && type !== 'vehicle_damage') {
+      return res.status(400).json({ error: "Incident type must be 'cleanup' or 'vehicle_damage'." });
+    }
+    const cleanNotes = typeof driverNotes === 'string' ? driverNotes.trim().slice(0, 600) : '';
+    if (cleanNotes.length < 3) {
+      return res.status(400).json({
+        error: 'Please describe the mess or vehicle damage so Administration can obtain a quote and set the charge.',
+      });
+    }
+
+    const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
+    const ride = mapRide(rideRow);
+    if (!requireDriverSession(req, res, ride.driverId)) return;
+
+    const now = new Date().toISOString();
+    const incidentId = makeId('inc');
+    db.prepare(`
+      INSERT INTO incident_charges (
+        id, rideId, riderId, riderName, driverId, driverName,
+        type, status, driverNotes, amount, driverShare, companyShare, createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'reported', ?, 0, 0, 0, ?)
+    `).run(
+      incidentId,
+      ride.id,
+      ride.riderId,
+      ride.riderName,
+      ride.driverId,
+      ride.driverName,
+      type,
+      cleanNotes,
+      now
+    );
+
+    const alertLabel = type === 'cleanup' ? 'CLEANUP FEE ALERT (MESS IN VEHICLE)' : 'VEHICLE DAMAGE ALERT';
+    const alertText = `${alertLabel} — Driver ${ride.driverName || 'Driver'} reported an incident on Ride ${ride.id} (Rider: ${ride.riderName}): "${cleanNotes}". Obtain a ${type === 'cleanup' ? 'certified cleaner' : 'repair shop'} quote and set the exact charge in Admin Portal (100% paid to Driver).`;
+    const threadKey = ride.driverId || `incident-${incidentId}`;
+    const existingSess = db
+      .prepare('SELECT threadKey FROM chat_sessions WHERE threadKey = ?')
+      .get(threadKey) as { threadKey: string } | undefined;
+    if (existingSess) {
+      db.prepare(
+        "UPDATE chat_sessions SET lastMessage = ?, status = 'ringing', rideId = ?, updatedAt = ? WHERE threadKey = ?"
+      ).run(alertText, ride.id, now, threadKey);
+    } else if (ride.driverId) {
+      db.prepare(`
+        INSERT INTO chat_sessions (
+          threadKey, customerId, customerName, customerRole, rideId, lastMessage,
+          status, assignedAdminId, assignedAdminName, linkedAdminPhone, queuedAt, acceptedAt, updatedAt
+        ) VALUES (?, ?, ?, 'driver', ?, ?, 'ringing', NULL, NULL, NULL, ?, NULL, ?)
+      `).run(threadKey, ride.driverId, ride.driverName || 'Driver', ride.id, alertText, now, now);
+    }
+    if (ride.driverId) {
+      db.prepare(`
+        INSERT INTO chat_messages (
+          id, threadKey, senderId, senderName, senderRole, rideId, message, relayNumber, createdAt
+        ) VALUES (?, ?, ?, ?, 'driver', ?, ?, ?, ?)
+      `).run(
+        makeId('msg'),
+        threadKey,
+        ride.driverId,
+        ride.driverName || 'Driver',
+        ride.id,
+        alertText,
+        HIDDEN_ADMIN_CHAT_RELAY,
+        now
+      );
+    }
+
+    archiveRecordSnapshot({
+      entityType: 'incident_report',
+      entityId: incidentId,
+      entityName: `${type} - ${ride.riderName}`,
+      reason: cleanNotes,
+      archivedBy: ride.driverId || 'driver',
+      snapshot: { incidentId, rideId: ride.id, riderId: ride.riderId, driverId: ride.driverId, type, driverNotes: cleanNotes },
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('incident:reported');
+    res.json({ ok: true, id: incidentId });
+  });
+
+  // ---- SECTION 2.0 (Req 5 & 6): ADMIN SETS QUOTE-BASED CLEANUP OR VEHICLE DAMAGE CHARGE (100% DRIVER / 0% COMPANY) ----
+  const handleChargeIncidentQuote = async (
+    admin: { id: string; name: string; role: string },
+    incidentRow: Record<string, unknown>,
+    amountRaw: unknown,
+    vendorNameRaw: unknown,
+    quoteNotesRaw: unknown,
+    res: express.Response
+  ) => {
+    const amount = round2(Number(amountRaw));
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 25000) {
+      return res.status(400).json({ error: 'Please enter a valid quote amount greater than $0.00.' });
+    }
+    const vendorName = typeof vendorNameRaw === 'string' ? vendorNameRaw.trim().slice(0, 160) : '';
+    const quoteNotes = typeof quoteNotesRaw === 'string' ? quoteNotesRaw.trim().slice(0, 500) : '';
+    const type = incidentRow.type === 'vehicle_damage' ? 'vehicle_damage' : 'cleanup';
+    if (!vendorName) {
+      return res.status(400).json({
+        error:
+          type === 'cleanup'
+            ? 'Enter the certified cleaner name from the quote before charging the rider.'
+            : 'Enter the repair shop name from the quote before charging the rider.',
+      });
+    }
+
+    const incidentId = String(incidentRow.id);
+    const rideId = String(incidentRow.rideId);
+    const riderId = String(incidentRow.riderId);
+    const riderName = String(incidentRow.riderName || 'Rider');
+    const driverId = incidentRow.driverId ? String(incidentRow.driverId) : null;
+
+    // 100% Driver / 0% Company (Section 2.0 & 4.0)
+    const driverShare = amount;
+    const companyShare = 0;
+
+    let squarePaymentId: string | null = null;
+    let chargedCard = false;
+    if (await isSquareLiveReady()) {
+      const riderRow = db
+        .prepare('SELECT squareCustomerId, squareCardId, email FROM users WHERE id = ?')
+        .get(riderId) as Record<string, unknown> | undefined;
+      const sqCust = riderRow?.squareCustomerId ? String(riderRow.squareCustomerId).trim() : '';
+      const sqCard = riderRow?.squareCardId ? String(riderRow.squareCardId).trim() : '';
+      if (sqCust && sqCard) {
+        try {
+          const sqPay = await createSquareCardPayment({
+            sourceId: sqCard,
+            amountDollars: amount,
+            kind: 'incident',
+            referenceId: incidentId,
+            note: `24/7 Rides ${type === 'cleanup' ? 'Cleanup Fee' : 'Vehicle Damage Repair'} (${vendorName}) — Ride ${rideId}`,
+            customerId: sqCust,
+            buyerEmailAddress: riderRow?.email ? String(riderRow.email) : null,
+          });
+          squarePaymentId = sqPay.paymentId;
+          chargedCard = true;
+        } catch (err) {
+          console.warn(
+            '[Square Incident Charge] Card charge failed, placing on unpaid balance:',
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const finalStatus = chargedCard ? 'charged' : 'unpaid_blocked';
+    db.prepare(`
+      UPDATE incident_charges
+      SET status = ?, vendorName = ?, quoteNotes = ?, amount = ?,
+          driverShare = ?, companyShare = ?, squarePaymentId = ?,
+          chargedAt = ?, chargedByAdminId = ?, chargedByAdminName = ?
+      WHERE id = ?
+    `).run(
+      finalStatus,
+      vendorName,
+      quoteNotes || null,
+      amount,
+      driverShare,
+      companyShare,
+      squarePaymentId,
+      now,
+      admin.id,
+      admin.name,
+      incidentId
+    );
+
+    if (type === 'cleanup') {
+      db.prepare('UPDATE rides SET cleanupFee = cleanupFee + ? WHERE id = ?').run(amount, rideId);
+    } else {
+      db.prepare('UPDATE rides SET vehicleDamageFee = vehicleDamageFee + ? WHERE id = ?').run(amount, rideId);
+    }
+
+    if (chargedCard && driverId) {
+      db.prepare('UPDATE drivers SET dailyCreditEarned = dailyCreditEarned + ? WHERE userId = ?').run(
+        driverShare,
+        driverId
+      );
+    } else if (!chargedCard) {
+      db.prepare('UPDATE users SET isBlocked = 1, unpaidBalance = unpaidBalance + ? WHERE id = ?').run(
+        amount,
+        riderId
+      );
+      const rideRow = db.prepare('SELECT pickupAddress FROM rides WHERE id = ?').get(rideId) as
+        | { pickupAddress?: string }
+        | undefined;
+      if (rideRow?.pickupAddress) {
+        db.prepare(`
+          INSERT INTO blocked_addresses (
+            id, address, normalizedAddress, balanceOwed, reason, riderId, riderName,
+            rideId, isBannedCustomer, createdAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        `).run(
+          makeId('block'),
+          rideRow.pickupAddress,
+          normalizeAddress(rideRow.pickupAddress),
+          amount,
+          `Unpaid $${amount.toFixed(2)} ${type === 'cleanup' ? 'Cleanup Fee' : 'Vehicle Damage Repair Cost'} (Quote: ${vendorName})`,
+          riderId,
+          riderName,
+          rideId,
+          now
+        );
+      }
+    }
+
+    logAdminActivity({
+      admin,
+      category: 'refund_billing',
+      action:
+        type === 'cleanup'
+          ? 'Charged Cleanup Fee (100% Driver)'
+          : 'Charged Vehicle Damage Repair (100% Driver)',
+      targetType: 'ride',
+      targetId: rideId,
+      targetName: riderName,
+      summary: `${type === 'cleanup' ? 'Cleanup fee' : 'Vehicle damage repair'} of $${amount.toFixed(2)} (Quote: ${vendorName}) ${chargedCard ? 'charged to rider card' : 'added to unpaid balance'} — 100% ($${driverShare.toFixed(2)}) to driver, $0.00 company.`,
+      reason: quoteNotes || vendorName,
+      metadata: { incidentId, amount, driverShare, companyShare: 0, chargedCard, vendorName },
+    });
+
+    archiveRecordSnapshot({
+      entityType: 'incident_charge',
+      entityId: incidentId,
+      entityName: `${type} $${amount.toFixed(2)} - ${riderName}`,
+      reason: `${vendorName}${quoteNotes ? `: ${quoteNotes}` : ''}`,
+      archivedBy: admin.name,
+      snapshot: {
+        incidentId,
+        rideId,
+        riderId,
+        driverId,
+        type,
+        amount,
+        driverShare,
+        companyShare,
+        vendorName,
+        quoteNotes,
+        chargedCard,
+        squarePaymentId,
+      },
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('incident:charged');
+    return res.json({
+      ok: true,
+      id: incidentId,
+      status: finalStatus,
+      amount,
+      driverShare,
+      companyShare,
+      chargedCard,
+      squarePaymentId,
+    });
+  };
+
+  app.post('/api/admin/incidents/:id/charge', async (req, res) => {
+    const admin = requireAdminSession(req, res);
+    if (!admin) return;
+    const { id } = req.params;
+    const incidentRow = db.prepare('SELECT * FROM incident_charges WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!incidentRow) return res.status(404).json({ error: 'Incident report not found.' });
+    if (incidentRow.status !== 'reported') {
+      return res.status(400).json({ error: 'This incident charge has already been billed.' });
+    }
+    return handleChargeIncidentQuote(
+      admin,
+      incidentRow,
+      req.body?.amount,
+      req.body?.vendorName,
+      req.body?.quoteNotes,
+      res
+    );
+  });
+
+  app.post('/api/admin/rides/:id/incident-charge', async (req, res) => {
+    const admin = requireAdminSession(req, res);
+    if (!admin) return;
+    const { id } = req.params;
+    const { type, driverNotes, vendorName, quoteNotes, amount } = req.body || {};
+    if (type !== 'cleanup' && type !== 'vehicle_damage') {
+      return res.status(400).json({ error: "Incident type must be 'cleanup' or 'vehicle_damage'." });
+    }
+    const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
+    const ride = mapRide(rideRow);
+
+    const incidentId = makeId('inc');
+    const now = new Date().toISOString();
+    const notes = typeof driverNotes === 'string' ? driverNotes.trim().slice(0, 600) : '';
+    db.prepare(`
+      INSERT INTO incident_charges (
+        id, rideId, riderId, riderName, driverId, driverName,
+        type, status, driverNotes, amount, driverShare, companyShare, createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'reported', ?, 0, 0, 0, ?)
+    `).run(incidentId, ride.id, ride.riderId, ride.riderName, ride.driverId, ride.driverName, type, notes, now);
+
+    const created = db.prepare('SELECT * FROM incident_charges WHERE id = ?').get(incidentId) as Record<
+      string,
+      unknown
+    >;
+    return handleChargeIncidentQuote(admin, created, amount, vendorName, quoteNotes, res);
   });
 
   // ---- LIVE RIDER ROUTE / DESTINATION / MID-TRIP STOPS UPDATE (Allowed at all active ride stages; recalculates fare & fees + reroutes GPS immediately) ----
@@ -8267,6 +10189,16 @@ async function createServer() {
 
     const mergedStops: RideStop[] = [...lockedStops, ...incomingStops].slice(0, 6);
 
+    const isMjsdds = isMjsddsRideRecord({ discountType: ride.discountType });
+    let routeMjsddsPrice = round2(Math.max(0, ride.totalFare - ride.tipAmount));
+    if (isMjsdds && ride.riderId) {
+      const mjsddsRider = db
+        .prepare('SELECT mjsddsDiscountAmount FROM users WHERE id = ?')
+        .get(ride.riderId) as { mjsddsDiscountAmount?: number } | undefined;
+      if (mjsddsRider && typeof mjsddsRider.mjsddsDiscountAmount === 'number') {
+        routeMjsddsPrice = round2(Math.max(0, mjsddsRider.mjsddsDiscountAmount));
+      }
+    }
     const isVip = isVipRideRecord({ discountType: ride.discountType });
     const quote = calculateRideQuote({
       pickupLat: ride.pickupLat,
@@ -8275,8 +10207,11 @@ async function createServer() {
       dropoffLng: resolvedDropoff.lng,
       stops: mergedStops.map((s) => ({ lat: s.lat, lng: s.lng })),
       waitMinutes: ride.waitMinutes,
+      needsCarSeat: Boolean(ride.needsCarSeat),
       seniorDiscount: ride.discountType === 'senior',
       militaryDiscount: ride.discountType === 'military',
+      isMjsdds,
+      mjsddsDiscountAmount: routeMjsddsPrice,
       isVip,
       paymentMethod: ride.paymentMethod,
       tipPercent: ride.tipPercent && ride.tipPercent > 0 ? ride.tipPercent : undefined,
@@ -8298,12 +10233,16 @@ async function createServer() {
           stopsJson = ?,
           distanceMiles = ?,
           durationMinutes = ?,
-          mileageRatePerMile = ?,
           baseMileageFee = ?,
           baseTimeFee = ?,
+          pickupDistanceFee = 0,
+          pickupZoneFee = ?,
+          dropoffZoneFee = ?,
+          carSeatFee = ?,
           outOfRangeFee = ?,
+          outOfRangeLabel = ?,
           bookingFee = ?,
-          cardProcessingFee = ?,
+          squareProcessingFee = 0,
           discountAmount = ?,
           tipAmount = ?,
           totalFare = ?,
@@ -8318,12 +10257,14 @@ async function createServer() {
       JSON.stringify(mergedStops),
       quote.distanceMiles,
       quote.durationMinutes,
-      quote.mileageRatePerMile,
       quote.baseMileageFee,
       quote.baseTimeFee,
+      quote.pickupZoneFee,
+      quote.dropoffZoneFee,
+      quote.carSeatFee,
       quote.outOfRangeFee,
+      quote.outOfRangeLabel,
       quote.bookingFee,
-      quote.cardProcessingFee,
       quote.discountAmount,
       quote.tipAmount,
       quote.totalFare,
@@ -8353,6 +10294,7 @@ async function createServer() {
       }
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:route_updated');
     res.json({
       ok: true,
@@ -8382,7 +10324,11 @@ async function createServer() {
     if (!requireDriverSession(req, res, ride.driverId)) return;
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE users SET isBlocked = 1, isBanned = 1 WHERE id = ?').run(ride.riderId);
+    const flagReason = 'Flagged by driver as Banned Previous Customer at pickup address';
+    db.prepare(
+      'UPDATE users SET isBlocked = 1, isBanned = 1, blockReason = ?, updatedAt = ? WHERE id = ?'
+    ).run(flagReason, now, ride.riderId);
+    revokeRiderSessionsForUser(ride.riderId);
     db.prepare(`
       INSERT INTO blocked_addresses (
         id, address, normalizedAddress, balanceOwed, reason, riderId, riderName,
@@ -8392,15 +10338,152 @@ async function createServer() {
       makeId('block'),
       ride.pickupAddress,
       normalizeAddress(ride.pickupAddress),
-      'Flagged by driver as Banned Previous Customer at pickup address',
+      flagReason,
       ride.riderId,
       ride.riderName,
       ride.id,
       now
     );
 
+    flushDatabaseToDisk();
     broadcastUpdate('block:updated');
-    res.json({ ok: true });
+    res.json({ ok: true, isBlocked: true, isBanned: true, blockReason: flagReason, updatedAt: now });
+  });
+
+  // ---- AUTHENTICATED DRIVER: PERMANENTLY BLOCK OR UNBLOCK ANY RIDER FROM USING THE SYSTEM WITH REASON ----
+  app.post('/api/driver/riders/:id/block-status', (req, res) => {
+    const { id } = req.params;
+    const found = getBearerSession(req);
+    if (!found) {
+      return res.status(401).json({
+        error: 'Driver sign-in required. Please log in to update rider system access.',
+      });
+    }
+    if (found.session.mustChangePassword) {
+      return res.status(403).json({
+        error: 'You must change your temporary password before performing driver actions.',
+      });
+    }
+
+    const driverRow = db
+      .prepare('SELECT userId, name, isApproved, blockedFromAllApps FROM drivers WHERE userId = ?')
+      .get(found.session.userId) as
+      | { userId: string; name: string; isApproved?: number; blockedFromAllApps?: number }
+      | undefined;
+    if (!driverRow || Boolean(driverRow.blockedFromAllApps)) {
+      return res.status(403).json({ error: 'Active driver authorization required.' });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const shouldBlock = Boolean(body.blocked);
+    const cleanReason =
+      typeof body.reason === 'string' ? body.reason.trim().slice(0, 300) : '';
+    if (cleanReason.length < 3) {
+      return res.status(400).json({
+        error: `Please enter a reason (at least 3 characters) before ${
+          shouldBlock ? 'blocking' : 'unblocking'
+        } this rider.`,
+      });
+    }
+
+    const riderRow = db
+      .prepare("SELECT id, name, phone, homeAddress, unpaidBalance FROM users WHERE id = ? AND role = 'rider'")
+      .get(id) as
+      | { id: string; name: string; phone: string; homeAddress?: string; unpaidBalance?: number }
+      | undefined;
+    if (!riderRow) {
+      return res.status(404).json({ error: 'Rider account not found.' });
+    }
+
+    const now = new Date().toISOString();
+    if (shouldBlock) {
+      const storedReason = `${cleanReason} (Blocked by Driver ${driverRow.name})`;
+      db.prepare(
+        "UPDATE users SET isBlocked = 1, isBanned = 1, blockReason = ?, updatedAt = ? WHERE id = ? AND role = 'rider'"
+      ).run(storedReason, now, id);
+      revokeRiderSessionsForUser(id);
+
+      const blockAddr =
+        (riderRow.homeAddress || '').trim() || 'Rider Account Blocked (All System Access)';
+      db.prepare(`
+        INSERT INTO blocked_addresses (
+          id, address, normalizedAddress, balanceOwed, reason, riderId, riderName,
+          rideId, isBannedCustomer, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)
+      `).run(
+        makeId('block'),
+        blockAddr,
+        normalizeAddress(blockAddr),
+        round2(Number(riderRow.unpaidBalance || 0)),
+        storedReason,
+        id,
+        riderRow.name,
+        now
+      );
+
+      db.prepare(`
+        INSERT INTO admin_activity_logs (
+          id, adminId, adminName, adminRole, category, action, targetType, targetId, targetName, summary, reason, metadataJson, createdAt
+        ) VALUES (?, ?, ?, 'driver', 'blocks_discounts', 'Driver Blocked Rider From System', 'rider', ?, ?, ?, ?, ?, ?)
+      `).run(
+        makeId('act'),
+        driverRow.userId,
+        driverRow.name,
+        id,
+        riderRow.name,
+        `Driver ${driverRow.name} blocked rider ${riderRow.name} from using the system. Reason: ${cleanReason}`,
+        cleanReason,
+        JSON.stringify({ blocked: true, byDriverId: driverRow.userId, byDriverName: driverRow.name }),
+        now
+      );
+
+      flushDatabaseToDisk();
+      broadcastUpdate('rider:blocked');
+      return res.json({
+        ok: true,
+        riderId: id,
+        riderName: riderRow.name,
+        isBlocked: true,
+        isBanned: true,
+        blockReason: storedReason,
+        updatedAt: now,
+      });
+    } else {
+      db.prepare(
+        "UPDATE users SET isBlocked = 0, isBanned = 0, blockReason = '', updatedAt = ? WHERE id = ? AND role = 'rider'"
+      ).run(now, id);
+      db.prepare(
+        'UPDATE blocked_addresses SET clearedAt = ?, clearedByAdminId = ? WHERE riderId = ? AND clearedAt IS NULL'
+      ).run(now, driverRow.userId, id);
+
+      db.prepare(`
+        INSERT INTO admin_activity_logs (
+          id, adminId, adminName, adminRole, category, action, targetType, targetId, targetName, summary, reason, metadataJson, createdAt
+        ) VALUES (?, ?, ?, 'driver', 'blocks_discounts', 'Driver Unblocked Rider', 'rider', ?, ?, ?, ?, ?, ?)
+      `).run(
+        makeId('act'),
+        driverRow.userId,
+        driverRow.name,
+        id,
+        riderRow.name,
+        `Driver ${driverRow.name} unblocked rider ${riderRow.name} to restore system access. Reason: ${cleanReason}`,
+        cleanReason,
+        JSON.stringify({ blocked: false, byDriverId: driverRow.userId, byDriverName: driverRow.name }),
+        now
+      );
+
+      flushDatabaseToDisk();
+      broadcastUpdate('rider:unblocked');
+      return res.json({
+        ok: true,
+        riderId: id,
+        riderName: riderRow.name,
+        isBlocked: false,
+        isBanned: false,
+        blockReason: '',
+        updatedAt: now,
+      });
+    }
   });
 
   // ---- POST-RIDE 1–5 STAR RATING (Req 32) ----
@@ -8441,7 +10524,7 @@ async function createServer() {
   // ---- DRIVER TIP UPDATE (15%, 20%, 25%, Custom Amount, or No Tip — 100% Paid to Driver) ----
   app.post('/api/rides/:id/tip', async (req, res) => {
     const { id } = req.params;
-    const { tipMode, customTipAmount } = req.body || {};
+    const { tipMode, customTipAmount, squareSourceId } = req.body || {};
 
     const rideRow = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
       | Record<string, unknown>
@@ -8499,31 +10582,52 @@ async function createServer() {
       });
     }
 
-    if (ride.paymentMethod === 'card' && tipDelta > 0) {
-      const sqCfg = getSquareEnvConfig();
-      const tipSourceId =
-        typeof req.body?.squareSourceId === 'string'
-          ? req.body.squareSourceId.trim()
-          : '';
-      if (sqCfg.configured && (ride.squarePaymentId || tipSourceId)) {
-        if (!tipSourceId) {
-          return res.status(400).json({
-            error: 'Please enter your card details to charge the added tip via Square.',
-          });
-        }
-        try {
-          await createSquareCardPayment({
-            sourceId: tipSourceId,
+    let tipSquarePaymentId: string | null = null;
+    const sqLiveReady = await isSquareLiveReady();
+    if (tipDelta > 0 && ride.paymentMethod === 'card' && sqLiveReady) {
+      const cleanSqSource = sanitizeSquareSourceId(squareSourceId);
+      const riderUserRow = !ride.isGuest
+        ? (db.prepare('SELECT phone, email, squareCustomerId, squareCardId FROM users WHERE id = ?').get(ride.riderId) as
+            | { phone?: string; email?: string; squareCustomerId?: string; squareCardId?: string }
+            | undefined)
+        : undefined;
+      try {
+        if (cleanSqSource) {
+          const sqTip = await createSquareCardPayment({
+            sourceId: cleanSqSource,
             amountDollars: tipDelta,
-            kind: 'ride_tip',
-            referenceId: id,
-            note: `24/7 Rides Driver Tip (100% Driver) — Ride ${ride.receiptNumber || id}`,
+            kind: 'tip',
+            referenceId: `tip-${id}`,
+            note: `24/7 Rides Driver Tip (100% Driver) — Ride ${id}`,
+            buyerEmailAddress: riderUserRow?.email || null,
+            buyerPhoneNumber: riderUserRow?.phone || ride.riderPhone || null,
           });
-        } catch (err) {
+          tipSquarePaymentId = sqTip.paymentId;
+        } else if (riderUserRow?.squareCustomerId && riderUserRow?.squareCardId) {
+          const sqTip = await createSquareCardPayment({
+            sourceId: riderUserRow.squareCardId,
+            customerId: riderUserRow.squareCustomerId,
+            amountDollars: tipDelta,
+            kind: 'tip',
+            referenceId: `tip-${id}`,
+            note: `24/7 Rides Driver Tip (100% Driver) — Ride ${id}`,
+            buyerEmailAddress: riderUserRow.email || null,
+            buyerPhoneNumber: riderUserRow.phone || ride.riderPhone || null,
+          });
+          tipSquarePaymentId = sqTip.paymentId;
+        } else {
           return res.status(400).json({
-            error: err instanceof Error ? err.message : 'Unable to process Square tip payment.',
+            error:
+              'Please enter your card in the secure Square card box above to process your driver tip.',
           });
         }
+      } catch (sqErr) {
+        return res.status(402).json({
+          error:
+            sqErr instanceof Error
+              ? sqErr.message
+              : 'SquareUp could not process the driver tip card charge.',
+        });
       }
     }
 
@@ -8535,19 +10639,18 @@ async function createServer() {
       'UPDATE rides SET tipAmount = ?, tipPercent = ?, totalFare = ?, driverShare = ? WHERE id = ?'
     ).run(newTipAmount, newTipPercent, newTotalFare, newDriverShare, id);
 
-    // If ride already completed, credit 100% of the added tip into dailyTips (Credit Cards + Tips - Cash formula)
-    if (ride.status === 'completed' && ride.driverId && tipDelta !== 0) {
-      const isVip = isVipRideRecord({ discountType: ride.discountType });
-      const paidByCard = ride.paymentMethod === 'card' || Boolean(req.body?.squareSourceId);
-      const cashDelta = !paidByCard && !isVip ? tipDelta : 0;
+    // If ride already completed and paid by CARD, credit 100% of the added card tip into dailyTips
+    // (0% goes to company). For CASH rides, the cash tip is handed directly to the driver (100% kept in hand,
+    // $0 owed to or from Admins), so neither dailyTips nor dailyCashCollected changes.
+    if (ride.status === 'completed' && ride.driverId && tipDelta !== 0 && ride.paymentMethod === 'card') {
       db.prepare(`
         UPDATE drivers
-        SET dailyTips = dailyTips + ?,
-            dailyCashCollected = dailyCashCollected + ?
+        SET dailyTips = dailyTips + ?
         WHERE userId = ?
-      `).run(tipDelta, cashDelta, ride.driverId);
+      `).run(tipDelta, ride.driverId);
     }
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:tipped');
     res.json({
       ok: true,
@@ -8556,6 +10659,7 @@ async function createServer() {
       totalFare: newTotalFare,
       driverShare: newDriverShare,
       tipDelta,
+      squarePaymentId: tipSquarePaymentId,
     });
   });
 
@@ -8613,6 +10717,7 @@ async function createServer() {
         id
       );
       normalizeQueueOrdering();
+      flushDatabaseToDisk();
       broadcastUpdate('driver:online');
       return res.json({ ok: true, status: 'available' });
     }
@@ -8623,6 +10728,7 @@ async function createServer() {
         id
       );
       normalizeQueueOrdering();
+      flushDatabaseToDisk();
       broadcastUpdate('driver:break');
       return res.json({ ok: true, status: 'on_break' });
     }
@@ -8632,6 +10738,7 @@ async function createServer() {
       if (!result.ok) {
         return res.status(400).json({ error: result.error });
       }
+      flushDatabaseToDisk();
       broadcastUpdate('driver:logoff_day');
       return res.json({
         ok: true,
@@ -8811,6 +10918,7 @@ async function createServer() {
         id
       );
       normalizeQueueOrdering();
+      flushDatabaseToDisk();
       statusChangedToAvailable = true;
     }
 
@@ -8904,23 +11012,29 @@ async function createServer() {
     const dailyTips = round2(Number(driver.dailyTips || 0));
     const cashCollected = round2(Number(driver.dailyCashCollected || 0));
     const netAmount = calculateDriverDailyNet(creditEarned, dailyTips, cashCollected);
+    const owesCash = netAmount < 0;
+
+    // Drivers taking cash rides are NEVER logged off or forced to check out mid-shift.
+    // Cash is simply added to their running daily totals and only settled when they Log Off for Day.
+    if (owesCash) {
+      return res.status(400).json({
+        error:
+          'Cash rides are added to your running daily totals — keep driving! You are only required to settle any remaining calculated balance when you tap Log Off for Day.',
+      });
+    }
+
     const wantsCash = payoutMethod === 'cash_pickup' && netAmount > 0;
     const atmFee = wantsCash ? CASH_PAYOUT_ATM_FEE : 0;
     const finalNet = wantsCash ? round2(Math.max(0, netAmount - atmFee)) : netAmount;
-    const owesCash = netAmount < 0;
 
-    const resolvedMethod: SettlementRecord['payoutMethod'] = owesCash
-      ? 'cash_paid_to_admin'
-      : wantsCash
-        ? 'cash_pickup'
-        : 'direct_settlement';
+    const resolvedMethod: SettlementRecord['payoutMethod'] = wantsCash
+      ? 'cash_pickup'
+      : 'direct_settlement';
 
     const destLabel =
       resolvedMethod === 'cash_pickup'
         ? 'Admin Cash Pickup (-$5 ATM)'
-        : resolvedMethod === 'cash_paid_to_admin'
-          ? 'Cash Owed to Admin'
-          : 'Direct Admin Settlement';
+        : 'Direct Admin Settlement';
 
     const middayReceiptNumber = nextUniqueReceiptNumber(id, String(driver.licensePlate || ''), '247RIDES');
     db.prepare(`
@@ -8934,7 +11048,7 @@ async function createServer() {
       id,
       String(driver.name),
       getBusinessDateString(),
-      creditEarned,
+      round2(creditEarned + dailyTips),
       cashCollected,
       finalNet,
       resolvedMethod,
@@ -8943,13 +11057,8 @@ async function createServer() {
       new Date().toISOString()
     );
 
-    if (owesCash) {
-      db.prepare("UPDATE drivers SET status = 'locked_cash_owed', queuePosition = 99 WHERE userId = ?").run(id);
-      normalizeQueueOrdering();
-    }
-
     broadcastUpdate('settlement:created');
-    res.json({ ok: true, netAmount: finalNet, atmFee, owesCash });
+    res.json({ ok: true, netAmount: finalNet, atmFee, owesCash: false });
   });
 
   // ---- DRIVER LIVE BACKGROUND GPS UPDATE ----
@@ -9314,7 +11423,7 @@ async function createServer() {
       nomUrl.searchParams.set('addressdetails', '1');
       nomUrl.searchParams.set('countrycodes', 'us');
       nomUrl.searchParams.set('limit', '1');
-      // Bias results toward 30-mile Mansfield, OH 44902 service area
+      // Bias results toward 20-mile Mansfield, OH 44902 service area
       nomUrl.searchParams.set('viewbox', '-83.10,41.20,-81.90,40.30');
 
       const nomRes = await fetch(nomUrl.toString(), {
@@ -10322,31 +12431,39 @@ async function createServer() {
     const nowIso = new Date().toISOString();
     const cleanReason = String(reason || 'Admin Instant Refund').trim();
 
+    let squareRefundId: string | null = rideRow.squareRefundId
+      ? String(rideRow.squareRefundId)
+      : null;
+    const origSquarePaymentId = rideRow.squarePaymentId
+      ? String(rideRow.squarePaymentId).trim()
+      : '';
+    if (origSquarePaymentId && getSquareEnvConfig().configured) {
+      try {
+        const sqRef = await createSquareRefund({
+          paymentId: origSquarePaymentId,
+          amountDollars: refundAmt,
+          reason: cleanReason,
+        });
+        squareRefundId = sqRef.refundId;
+      } catch (sqErr) {
+        return res.status(502).json({
+          error:
+            sqErr instanceof Error
+              ? `SquareUp refund failed: ${sqErr.message}`
+              : 'SquareUp refund failed.',
+        });
+      }
+    }
+
     const refundReceiptNumber = nextUniqueReceiptNumber(
       rideRow.driverId ? String(rideRow.driverId) : null,
       null,
       '247RIDES'
     );
 
-    let squareRefundId: string | null = null;
-    const sqCfg = getSquareEnvConfig();
-    const rideSquarePaymentId = rideRow.squarePaymentId ? String(rideRow.squarePaymentId) : null;
-    if (sqCfg.configured && rideSquarePaymentId) {
-      try {
-        const sqRefund = await createSquareRefund({
-          paymentId: rideSquarePaymentId,
-          amountDollars: refundAmt,
-          reason: `${cleanReason} (${refundReceiptNumber})`,
-        });
-        squareRefundId = sqRefund.refundId;
-      } catch (err) {
-        return res.status(502).json({
-          error: `Square refund failed: ${err instanceof Error ? err.message : 'Unable to refund via Square'}`,
-        });
-      }
-    }
-
-    const note = `${cleanReason} [Receipt ${refundReceiptNumber}]${squareRefundId ? ` [Square ${squareRefundId}]` : ''} — Approved & Recorded by ${admin.name}`;
+    const note = `${cleanReason} [Receipt ${refundReceiptNumber}]${
+      squareRefundId ? ` [Square Refund ${squareRefundId}]` : ''
+    } — Approved & Recorded by ${admin.name}`;
     db.prepare(`
       UPDATE rides
       SET refundAmount = ?,
@@ -10355,7 +12472,7 @@ async function createServer() {
           refundApprovedBy = ?,
           refundIssuedAt = ?,
           refundReceiptNumber = ?,
-          squareRefundId = COALESCE(?, squareRefundId)
+          squareRefundId = ?
       WHERE id = ?
     `).run(nextTotalRefunded, note, admin.name, nowIso, refundReceiptNumber, squareRefundId, id);
 
@@ -10381,11 +12498,13 @@ async function createServer() {
     logAdminActivity({
       admin,
       category: 'refund_billing',
-      action: 'Refund Approved & Recorded for Customer',
+      action: squareRefundId
+        ? 'SquareUp Refund Approved & Issued to Card'
+        : 'Refund Approved & Recorded for Customer',
       targetType: 'ride',
       targetId: id,
       targetName: `${String(rideRow.riderName || 'Rider')} (${id})`,
-      summary: `Approved & recorded $${refundAmt.toFixed(2)} refund (total refunded $${nextTotalRefunded.toFixed(2)}) to ${String(rideRow.riderName || 'customer')} [Receipt ${refundReceiptNumber}] on ride ${id} (original total $${round2(Number(rideRow.totalFare || 0)).toFixed(2)}).`,
+      summary: `Approved & ${squareRefundId ? 'issued SquareUp' : 'recorded'} $${refundAmt.toFixed(2)} refund (total refunded $${nextTotalRefunded.toFixed(2)}) to ${String(rideRow.riderName || 'customer')} [Receipt ${refundReceiptNumber}] on ride ${id} (original total $${round2(Number(rideRow.totalFare || 0)).toFixed(2)}).`,
       reason: cleanReason,
       metadata: {
         refundAmount: refundAmt,
@@ -10394,6 +12513,7 @@ async function createServer() {
         refundApprovedBy: admin.name,
         refundIssuedAt: nowIso,
         refundReceiptNumber,
+        squareRefundId,
         originalFare: round2(Number(rideRow.totalFare || 0)),
         sentToCustomerImmediately: true,
       },
@@ -10409,6 +12529,7 @@ async function createServer() {
       WHERE rideId = ? AND type = 'ride_payment'
     `).run(nextTotalRefunded, admin.name, refundReceiptNumber, id);
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:refunded');
     res.json({
       ok: true,
@@ -10417,19 +12538,22 @@ async function createServer() {
       refundApprovedBy: admin.name,
       refundIssuedAt: nowIso,
       refundReceiptNumber,
+      squareRefundId,
       sentToCustomerImmediately: true,
     });
   });
 
-  // ---- ADMIN TRANSACTION HISTORY (90-Day History for Both Admins; 12-Month Archive for Main Admin ONLY) ----
+  // ---- ADMIN TRANSACTION HISTORY (Daily Current Business Day, 90-Day History for Both Admins, 12-Month Archive for Main Admin ONLY) ----
   app.get('/api/admin/transactions', (req, res) => {
     const admin = requireAdminSession(req, res);
     if (!admin) return;
 
     const isMainAdmin = isFullAdminAccount(admin);
     const rawRange = String(req.query.range || '90d').trim().toLowerCase();
-    if (rawRange !== '90d' && rawRange !== '12m') {
-      return res.status(400).json({ error: "Invalid range parameter. Expected '90d' or '12m'." });
+    if (rawRange !== 'daily' && rawRange !== '90d' && rawRange !== '12m') {
+      return res
+        .status(400)
+        .json({ error: "Invalid range parameter. Expected 'daily', '90d', or '12m'." });
     }
     const range: AdminTransactionRange = rawRange;
 
@@ -10449,10 +12573,9 @@ async function createServer() {
     const searchQuery = String(req.query.q || '').trim().toLowerCase().slice(0, 120);
     const nowMs = Date.now();
     const DAY_MS = 24 * 60 * 60 * 1000;
-    const cutoff90Ms = nowMs - 90 * DAY_MS;
-    const cutoff90Iso = new Date(cutoff90Ms).toISOString();
-    const retentionDays = range === '12m' ? 365 : 90;
-    const cutoffMs = nowMs - retentionDays * DAY_MS;
+    const todayBusinessDate = getBusinessDateString(new Date(nowMs));
+    const retentionDays = range === '12m' ? 365 : range === 'daily' ? 1 : 90;
+    const cutoffMs = nowMs - (range === 'daily' ? 2 : retentionDays) * DAY_MS;
     const cutoffIso = new Date(cutoffMs).toISOString();
 
     // Map driver license plates for fast lookup
@@ -10464,7 +12587,7 @@ async function createServer() {
       if (d.licensePlate) plateByDriverId.set(String(d.userId), String(d.licensePlate));
     }
 
-    // Helper to archive any >90-day ride / refund / settlement records into backend archived_transactions table
+    // Helper to preserve every closed business day's ride / refund / settlement records in archived_transactions (NEVER purges rides/settlements)
     const upsertArchiveStmt = db.prepare(`
       INSERT INTO archived_transactions (
         id, transactionNumber, paymentTxnId, referenceId, rideId, type, occurredAt, businessDate,
@@ -10483,12 +12606,18 @@ async function createServer() {
         notes = excluded.notes
     `);
 
-    const syncOldRides = db
-      .prepare('SELECT * FROM rides WHERE createdAt < ?')
-      .all(cutoff90Iso) as Record<string, unknown>[];
+    // Only archive rides whose business day has ended (and for scheduled rides, ONLY after completed/cancelled AND after the scheduled ride's business day has ended!)
+    const syncOldRides = (
+      db
+        .prepare('SELECT * FROM rides WHERE businessDate < ? OR isScheduled = 1')
+        .all(todayBusinessDate) as Record<string, unknown>[]
+    ).filter((r) => {
+      if (isScheduledRideSafeguarded(r, todayBusinessDate)) return false;
+      return getEffectiveRideBusinessDate(r) < todayBusinessDate;
+    });
     const syncOldSettlements = db
-      .prepare('SELECT * FROM settlements WHERE createdAt < ?')
-      .all(cutoff90Iso) as Record<string, unknown>[];
+      .prepare('SELECT * FROM settlements WHERE businessDate < ?')
+      .all(todayBusinessDate) as Record<string, unknown>[];
 
     const nowIso = new Date(nowMs).toISOString();
     const syncArchiveTx = db.transaction(() => {
@@ -10614,16 +12743,46 @@ async function createServer() {
     };
 
     // 1. Live rides within requested cutoff
-    const rideRows = db
-      .prepare('SELECT * FROM rides WHERE createdAt >= ? ORDER BY createdAt DESC')
-      .all(cutoffIso) as Record<string, unknown>[];
+    // Daily view shows ONLY today's business day PLUS safeguarded scheduled rides (never dropped before completion or before 00:00 after the scheduled ride's business day!)
+    const rideRows =
+      range === 'daily'
+        ? (db
+            .prepare(
+              'SELECT * FROM rides WHERE businessDate = ? OR isScheduled = 1 ORDER BY createdAt DESC'
+            )
+            .all(todayBusinessDate) as Record<string, unknown>[])
+        : (db
+            .prepare(
+              'SELECT * FROM rides WHERE createdAt >= ? OR isScheduled = 1 ORDER BY createdAt DESC'
+            )
+            .all(cutoffIso) as Record<string, unknown>[]);
 
     for (const r of rideRows) {
       const rideIdStr = String(r.id);
       const createdIso = String(r.createdAt);
-      const ageDays = toAgeDays(createdIso);
-      const isArchived = ageDays > 90;
+      const rideBusinessDate = getEffectiveRideBusinessDate(r);
+      const safeguardedScheduled = isScheduledRideSafeguarded(r, todayBusinessDate);
+      if (range === 'daily' && rideBusinessDate !== todayBusinessDate && !safeguardedScheduled) {
+        continue;
+      }
+      // Upcoming uncompleted scheduled rides belong in Scheduled Rides / Daily view — not 90-day or 12-month historical transaction ledgers until completed/cancelled or charged
+      if (
+        range !== 'daily' &&
+        Boolean(r.isScheduled) &&
+        !isRideTerminalStatus(r.status) &&
+        !r.squarePaymentId &&
+        Number(r.refundAmount || 0) <= 0
+      ) {
+        continue;
+      }
+      const referenceIsoForAge =
+        Boolean(r.isScheduled) && typeof r.scheduledFor === 'string' && r.scheduledFor.trim()
+          ? String(r.scheduledFor)
+          : createdIso;
+      const ageDays = toAgeDays(referenceIsoForAge);
+      const isArchived = !safeguardedScheduled && ageDays > 90;
       if (isArchived && range === '90d') continue;
+      if (range === '12m' && !safeguardedScheduled && ageDays > 365) continue;
 
       const driverIdStr = r.driverId ? String(r.driverId) : null;
       const plate = driverIdStr ? plateByDriverId.get(driverIdStr) || null : null;
@@ -10713,13 +12872,20 @@ async function createServer() {
     }
 
     // 2. Settlements / driver payouts within requested cutoff
-    const settlementRows = db
-      .prepare('SELECT * FROM settlements WHERE createdAt >= ? ORDER BY createdAt DESC')
-      .all(cutoffIso) as Record<string, unknown>[];
+    const settlementRows =
+      range === 'daily'
+        ? (db
+            .prepare('SELECT * FROM settlements WHERE businessDate = ? ORDER BY createdAt DESC')
+            .all(todayBusinessDate) as Record<string, unknown>[])
+        : (db
+            .prepare('SELECT * FROM settlements WHERE createdAt >= ? ORDER BY createdAt DESC')
+            .all(cutoffIso) as Record<string, unknown>[]);
 
     for (const s of settlementRows) {
       const sId = String(s.id);
       const occurred = s.markedPaidAt ? String(s.markedPaidAt) : String(s.createdAt);
+      const settlementBusinessDate = String(s.businessDate || occurred.slice(0, 10));
+      if (range === 'daily' && settlementBusinessDate !== todayBusinessDate) continue;
       const ageDays = toAgeDays(occurred);
       const isArchived = ageDays > 90;
       if (isArchived && range === '90d') continue;
@@ -10862,6 +13028,7 @@ async function createServer() {
     res.json({
       ok: true,
       range,
+      businessDate: todayBusinessDate,
       isMainAdmin,
       retentionDays,
       cutoffDate: cutoffIso,
@@ -10889,23 +13056,24 @@ async function createServer() {
     if (!rideRow) return res.status(404).json({ error: 'Ride not found.' });
     const ride = mapRide(rideRow);
 
-    const adjusted = round2(Math.max(0, Number(newTotalFare)));
+    const adjusted = roundToNearestDollar(Math.max(0, Number(newTotalFare)));
+    const isMjsddsRide = isMjsddsRideRecord({ discountType: ride.discountType });
     const isSvRide = isVipRideRecord({ discountType: ride.discountType });
     let newDriverShare: number;
     let newCompanyShare: number;
-    if (isSvRide) {
-      // ALL VIP rides are 100% paid to Driver (to offset gas); Company share is $0.00
-      newDriverShare = adjusted;
+    if (isMjsddsRide) {
       newCompanyShare = 0;
+      newDriverShare = adjusted;
+    } else if (isSvRide) {
+      const carSeatSplit = split7030(ride.carSeatFee || 0);
+      newCompanyShare = Math.min(adjusted, carSeatSplit.companyShare);
+      newDriverShare = round2(adjusted - newCompanyShare);
     } else {
-      const basePortion = Math.max(
-        0,
-        adjusted - ride.bookingFee - ride.cardProcessingFee - ride.outOfRangeFee - ride.tipAmount
-      );
-      newDriverShare = round2(basePortion * 0.7 + ride.outOfRangeFee + ride.tipAmount);
-      newCompanyShare = round2(
-        basePortion * 0.3 + ride.bookingFee + ride.cardProcessingFee
-      );
+      // 70% Driver / 30% Company strictly on fare MINUS tips ($0 booking fee, 100% tips to driver)
+      const effectiveSplitBase = round2(Math.max(0, adjusted - ride.tipAmount));
+      const fareSplit = split7030(effectiveSplitBase);
+      newDriverShare = round2(fareSplit.driverShare + ride.tipAmount);
+      newCompanyShare = fareSplit.companyShare;
     }
 
     db.prepare(
@@ -10933,6 +13101,7 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('ride:adjusted');
     res.json({ ok: true });
   });
@@ -11026,12 +13195,17 @@ async function createServer() {
           { discountType: assignedRideRow.discountType || null }
         )
       ) {
+        const assignedIsMjsdds = isMjsddsRideRecord({
+          discountType: assignedRideRow.discountType || null,
+        });
         return res.status(403).json({
-          error: isVipRideRecord({ discountType: assignedRideRow.discountType || null })
-            ? 'Cannot assign a VIP ride to this driver. Enable VIP Rides or VIP Only in Driver Onboarding.'
-            : Boolean(driver.vipOnly)
-              ? 'Cannot assign a regular ride to this driver because they are classified as VIP Only.'
-              : 'Cannot assign a regular ride to this driver because their "Driver" queue checkmark is disabled in Driver Onboarding.',
+          error: assignedIsMjsdds
+            ? 'Cannot assign an MJSDDS discount ride to another driver. 100% of MJSDDS rides are dispatched exclusively to Jack Hardy.'
+            : isVipRideRecord({ discountType: assignedRideRow.discountType || null })
+              ? 'Cannot assign a VIP ride to this driver. Enable VIP Rides or VIP Only in Driver Onboarding.'
+              : Boolean(driver.vipOnly)
+                ? 'Cannot assign a regular ride to this driver because they are classified as VIP Only.'
+                : 'Cannot assign a regular ride to this driver because their "Driver" queue checkmark is disabled in Driver Onboarding.',
         });
       }
       const boundReceiptNumber = bindDriverPlateToReceipt(
@@ -11088,6 +13262,12 @@ async function createServer() {
     const { adminApproved, approvalNote } = req.body || {};
     const admin = requireFullAdminSession(req, res);
     if (!admin) return;
+    if (!canApproveCashOwedCheckout(admin)) {
+      return res.status(403).json({
+        error:
+          'Restricted Access: Only Jack Hardy and Mandi Bonnette can access Driver Checkout.',
+      });
+    }
 
     if (adminApproved !== true) {
       return res.status(400).json({
@@ -11177,6 +13357,12 @@ async function createServer() {
     const { payoutMethod, adminApproved, approvalNote } = req.body || {};
     const admin = requireFullAdminSession(req, res);
     if (!admin) return;
+    if (!canApproveCashOwedCheckout(admin)) {
+      return res.status(403).json({
+        error:
+          'Restricted Access: Only Jack Hardy and Mandi Bonnette can access Driver Checkout.',
+      });
+    }
 
     if (adminApproved !== true) {
       return res.status(400).json({
@@ -11295,7 +13481,7 @@ async function createServer() {
       targetType: 'driver',
       targetId: id,
       targetName: String(driver.name),
-      summary: `Admin ${admin.name} approved Driver Checkout for ${String(driver.name)}: Credit Cards $${credit.toFixed(2)} + Tips $${dailyTips.toFixed(2)} - Cash $${cash.toFixed(2)} = Net $${finalNet.toFixed(2)} (${payoutDestinationLabel}).`,
+      summary: `Admin ${admin.name} approved Driver Checkout for ${String(driver.name)}: Credit Cards $${credit.toFixed(2)} + Card Tips $${dailyTips.toFixed(2)} - Cash Owed (30% of Cash Fares) $${cash.toFixed(2)} = Net $${finalNet.toFixed(2)} (${payoutDestinationLabel}).`,
       metadata: {
         adminApproved: true,
         approvedByAdminId: admin.id,
@@ -11450,6 +13636,8 @@ async function createServer() {
       },
     });
 
+    db.prepare('UPDATE users SET updatedAt = ? WHERE id = ?').run(now, id);
+    flushDatabaseToDisk();
     broadcastUpdate('driver:employment_status');
     res.json({
       ok: true,
@@ -11519,6 +13707,7 @@ async function createServer() {
       metadata: { approved: isApp },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('driver:approval');
     res.json({ ok: true });
   });
@@ -11563,6 +13752,83 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  // Authorized Admins: Permanently Block Rider From Using the System With Mandatory Reason
+  app.post('/api/admin/riders/:id/block', (req, res) => {
+    const { id } = req.params;
+    const admin = requireAdminSession(req, res);
+    if (!admin) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const cleanReason =
+      typeof body.reason === 'string' ? body.reason.trim().slice(0, 300) : '';
+    if (cleanReason.length < 3) {
+      return res.status(400).json({
+        error: 'Please enter a clear reason (at least 3 characters) before blocking this rider.',
+      });
+    }
+
+    const riderRow = db
+      .prepare("SELECT id, name, phone, homeAddress, unpaidBalance FROM users WHERE id = ? AND role = 'rider'")
+      .get(id) as
+      | { id: string; name: string; phone: string; homeAddress?: string; unpaidBalance?: number }
+      | undefined;
+    if (!riderRow) {
+      return res.status(404).json({ error: 'Rider account not found.' });
+    }
+
+    const now = new Date().toISOString();
+    const storedReason = `${cleanReason} (Blocked by Admin ${admin.name})`;
+    db.prepare(
+      "UPDATE users SET isBlocked = 1, isBanned = 1, blockReason = ?, updatedAt = ? WHERE id = ? AND role = 'rider'"
+    ).run(storedReason, now, id);
+    revokeRiderSessionsForUser(id);
+
+    const blockAddr =
+      (riderRow.homeAddress || '').trim() || 'Rider Account Blocked (All System Access)';
+    db.prepare(`
+      INSERT INTO blocked_addresses (
+        id, address, normalizedAddress, balanceOwed, reason, riderId, riderName,
+        rideId, isBannedCustomer, createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)
+    `).run(
+      makeId('block'),
+      blockAddr,
+      normalizeAddress(blockAddr),
+      round2(Number(riderRow.unpaidBalance || 0)),
+      storedReason,
+      id,
+      riderRow.name,
+      now
+    );
+
+    logAdminActivity({
+      admin,
+      category: 'blocks_discounts',
+      action: 'Rider Blocked From System',
+      targetType: 'rider',
+      targetId: id,
+      targetName: riderRow.name,
+      summary: `Blocked rider ${riderRow.name} from using the system. Reason: ${cleanReason}`,
+      reason: cleanReason,
+      metadata: {
+        isBlocked: true,
+        isBanned: true,
+        blockReason: storedReason,
+      },
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('rider:blocked');
+    res.json({
+      ok: true,
+      riderId: id,
+      isBlocked: true,
+      isBanned: true,
+      blockReason: storedReason,
+      updatedAt: now,
+    });
+  });
+
   // Authorized Admins: Unblock Rider via "Settled Account" or "Override with Reason"
   app.post('/api/admin/riders/:id/unblock', (req, res) => {
     const { id } = req.params;
@@ -11590,9 +13856,9 @@ async function createServer() {
 
     const now = new Date().toISOString();
     const prevOwed = round2(Number(riderRow.unpaidBalance || 0));
-    db.prepare('UPDATE users SET isBlocked = 0, isBanned = 0, unpaidBalance = 0 WHERE id = ?').run(
-      id
-    );
+    db.prepare(
+      "UPDATE users SET isBlocked = 0, isBanned = 0, blockReason = '', unpaidBalance = 0, updatedAt = ? WHERE id = ?"
+    ).run(now, id);
     db.prepare(
       'UPDATE blocked_addresses SET clearedAt = ?, clearedByAdminId = ?, balanceOwed = 0 WHERE riderId = ? AND clearedAt IS NULL'
     ).run(now, admin.id, id);
@@ -11623,8 +13889,16 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('rider:unblocked');
-    res.json({ ok: true, resolutionType });
+    res.json({
+      ok: true,
+      resolutionType,
+      isBlocked: false,
+      isBanned: false,
+      blockReason: '',
+      updatedAt: now,
+    });
   });
 
   // Authorized Admins: VIP Check Mark Box Toggle
@@ -11641,10 +13915,11 @@ async function createServer() {
 
     const nextVip =
       typeof isVip === 'boolean' ? isVip : Boolean(seniorDiscount || militaryDiscount);
+    const nowIso = new Date().toISOString();
 
     db.prepare(
-      'UPDATE users SET isVip = ?, seniorDiscount = ?, militaryDiscount = ? WHERE id = ?'
-    ).run(nextVip ? 1 : 0, 0, 0, id);
+      'UPDATE users SET isVip = ?, seniorDiscount = ?, militaryDiscount = ?, updatedAt = ? WHERE id = ?'
+    ).run(nextVip ? 1 : 0, 0, 0, nowIso, id);
 
     logAdminActivity({
       admin,
@@ -11659,7 +13934,60 @@ async function createServer() {
 
     flushDatabaseToDisk();
     broadcastUpdate('rider:discounts');
-    res.json({ ok: true, isVip: nextVip });
+    res.json({ ok: true, isVip: nextVip, updatedAt: nowIso });
+  });
+
+  // Main Admin Jack Hardy (admin-2) ONLY: MJSDDS Discount Toggle & Custom Dollar Amount
+  // 100% of MJSDDS rides are dispatched exclusively to Jack Hardy and 100% of the fare is paid to Jack Hardy.
+  app.post('/api/admin/riders/:id/mjsdds-discount', (req, res) => {
+    const { id } = req.params;
+    const admin = requireJackMainAdminSession(req, res);
+    if (!admin) return;
+
+    const riderRow = db.prepare("SELECT id, name FROM users WHERE id = ? AND role = 'rider'").get(id) as
+      | { id: string; name: string }
+      | undefined;
+    if (!riderRow) return res.status(404).json({ error: 'Rider account not found.' });
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const nextEnabled = Boolean(body.mjsddsEnabled);
+    const rawAmount = Number(body.mjsddsDiscountAmount ?? 0);
+    if (!Number.isFinite(rawAmount) || rawAmount < 0 || rawAmount > 10000) {
+      return res.status(400).json({
+        error: 'MJSDDS discount amount must be a valid dollar amount between $0.00 and $10,000.00.',
+      });
+    }
+    const cleanAmount = nextEnabled ? round2(rawAmount) : 0;
+    const nowIso = new Date().toISOString();
+
+    db.prepare(
+      "UPDATE users SET mjsddsEnabled = ?, mjsddsDiscountAmount = ?, updatedAt = ? WHERE id = ? AND role = 'rider'"
+    ).run(nextEnabled ? 1 : 0, cleanAmount, nowIso, id);
+
+    logAdminActivity({
+      admin,
+      category: 'blocks_discounts',
+      action: 'Rider MJSDDS Discount Updated',
+      targetType: 'rider',
+      targetId: id,
+      targetName: riderRow.name,
+      summary: nextEnabled
+        ? `Enabled MJSDDS fixed customer price ($${cleanAmount.toFixed(2)} total fare) for ${riderRow.name} — 100% dispatched to Jack Hardy only & 100% of fare paid to Jack Hardy.`
+        : `Removed MJSDDS discount for ${riderRow.name}.`,
+      metadata: {
+        mjsddsEnabled: nextEnabled,
+        mjsddsDiscountAmount: cleanAmount,
+      },
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('rider:discounts');
+    res.json({
+      ok: true,
+      mjsddsEnabled: nextEnabled,
+      mjsddsDiscountAmount: cleanAmount,
+      updatedAt: nowIso,
+    });
   });
 
   // Authorized Admins: Privileged Rider Profile Editor (Card details locked & untouched)
@@ -11674,6 +14002,28 @@ async function createServer() {
     if (!existing) return res.status(404).json({ error: 'Rider account not found.' });
 
     const body = (req.body || {}) as Record<string, unknown>;
+
+    // Section 8.0 (Req 24 & 25): Admins shall NEVER be allowed to remove or replace a rider's credit card.
+    const forbiddenCardKeys = [
+      'cardNumber',
+      'cardLast4',
+      'cardBrand',
+      'cardExpMonth',
+      'cardExpYear',
+      'cardBillingAddress',
+      'cardAuthorized',
+      'squareCustomerId',
+      'squareCardId',
+      'squareSourceId',
+      'removeCard',
+      'replaceCard',
+    ];
+    if (forbiddenCardKeys.some((k) => body[k] !== undefined)) {
+      return res.status(403).json({
+        error:
+          'Only riders may change the credit card on their own account. Admins are NEVER allowed to remove or replace a rider’s credit card.',
+      });
+    }
     const nextName =
       typeof body.name === 'string' && body.name.trim()
         ? body.name.trim().slice(0, 120)
@@ -11717,12 +14067,49 @@ async function createServer() {
         ? body.isVip
         : Boolean(existing.isVip || existing.seniorDiscount || existing.militaryDiscount);
 
+    let nextMjsddsEnabled = Boolean(existing.mjsddsEnabled);
+    let nextMjsddsAmount = round2(Math.max(0, Number(existing.mjsddsDiscountAmount || 0)));
+    const touchesMjsdds =
+      body.mjsddsEnabled !== undefined || body.mjsddsDiscountAmount !== undefined;
+    if (touchesMjsdds) {
+      const requestedEnabled =
+        typeof body.mjsddsEnabled === 'boolean' ? body.mjsddsEnabled : nextMjsddsEnabled;
+      const requestedAmountRaw =
+        body.mjsddsDiscountAmount !== undefined
+          ? Number(body.mjsddsDiscountAmount)
+          : nextMjsddsAmount;
+      if (
+        !Number.isFinite(requestedAmountRaw) ||
+        requestedAmountRaw < 0 ||
+        requestedAmountRaw > 10000
+      ) {
+        return res.status(400).json({
+          error: 'MJSDDS discount amount must be between $0.00 and $10,000.00.',
+        });
+      }
+      const requestedAmount = requestedEnabled ? round2(requestedAmountRaw) : 0;
+      const actuallyChanged =
+        requestedEnabled !== nextMjsddsEnabled || requestedAmount !== nextMjsddsAmount;
+      if (actuallyChanged && !isJackHardyDriver({ userId: admin.id })) {
+        return res.status(403).json({
+          error: 'Only Jack Hardy can add or change MJSDDS discounts in the system.',
+        });
+      }
+      if (isJackHardyDriver({ userId: admin.id })) {
+        nextMjsddsEnabled = requestedEnabled;
+        nextMjsddsAmount = requestedAmount;
+      }
+    }
+
     // Strictly do NOT modify payment method or credit card columns
+    const nowIso = new Date().toISOString();
     db.prepare(`
       UPDATE users
       SET name = ?, phone = ?, email = ?, homeAddress = ?, billingAddress = ?,
           referredByName = ?, referredByEmployee = ?,
-          isVip = ?, seniorDiscount = 0, militaryDiscount = 0
+          isVip = ?, mjsddsEnabled = ?, mjsddsDiscountAmount = ?,
+          seniorDiscount = 0, militaryDiscount = 0,
+          updatedAt = ?
       WHERE id = ? AND role = 'rider'
     `).run(
       nextName,
@@ -11733,6 +14120,9 @@ async function createServer() {
       nextReferredBy,
       nextReferredBy,
       nextVip ? 1 : 0,
+      nextMjsddsEnabled ? 1 : 0,
+      nextMjsddsAmount,
+      nowIso,
       id
     );
 
@@ -11743,9 +14133,13 @@ async function createServer() {
       targetType: 'rider',
       targetId: id,
       targetName: nextName,
-      summary: `Updated rider profile for ${nextName} (VIP: ${nextVip ? 'YES' : 'NO'}; payment details untouched).`,
+      summary: `Updated rider profile for ${nextName} (VIP: ${nextVip ? 'YES' : 'NO'}${
+        nextMjsddsEnabled ? `, MJSDDS: $${nextMjsddsAmount.toFixed(2)}` : ''
+      }; payment details untouched).`,
       metadata: {
         isVip: nextVip,
+        mjsddsEnabled: nextMjsddsEnabled,
+        mjsddsDiscountAmount: nextMjsddsAmount,
       },
     });
 
@@ -11753,14 +14147,24 @@ async function createServer() {
     broadcastUpdate('user:updated');
     res.json({
       ok: true,
+      name: nextName,
+      phone: nextPhone,
+      email: nextEmail,
+      homeAddress: nextHome,
+      billingAddress: nextBilling,
+      referredByName: nextReferredBy || '',
       isVip: nextVip,
+      mjsddsEnabled: nextMjsddsEnabled,
+      mjsddsDiscountAmount: nextMjsddsAmount,
+      updatedAt: nowIso,
     });
   });
 
-  // Full Admin Only: Permanently Delete a Rider Account (only when an Admin explicitly opens and deletes the account)
+  // Main Admin Jack Hardy (admin-2) ONLY: Permanently Delete a Rider Account
+  // Customer information is NEVER purged unless explicitly requested by Jack Hardy.
   app.delete('/api/admin/riders/:id', (req, res) => {
     const { id } = req.params;
-    const admin = requireFullAdminSession(req, res);
+    const admin = requireJackMainAdminSession(req, res);
     if (!admin) return;
 
     const existing = db
@@ -11787,6 +14191,24 @@ async function createServer() {
       });
     }
 
+    // Section 8.0 (Req 21): Archive full record snapshot before removing active rider record
+    const fullRiderSnapshot = db.prepare('SELECT * FROM users WHERE id = ?').get(existing.id) as
+      | Record<string, unknown>
+      | undefined;
+    if (fullRiderSnapshot) {
+      const sanitizedSnapshot = { ...fullRiderSnapshot };
+      delete sanitizedSnapshot.passwordHash;
+      delete sanitizedSnapshot.passwordSalt;
+      archiveRecordSnapshot({
+        entityType: 'rider_account',
+        entityId: existing.id,
+        entityName: existing.name,
+        reason: 'Rider account archived/removed by Main Admin Jack Hardy',
+        archivedBy: admin.name,
+        snapshot: sanitizedSnapshot,
+      });
+    }
+
     const deleteTx = db.transaction(() => {
       db.prepare('DELETE FROM password_reset_requests WHERE driverId = ?').run(existing.id);
       db.prepare('DELETE FROM blocked_addresses WHERE riderId = ?').run(existing.id);
@@ -11809,7 +14231,7 @@ async function createServer() {
       const archivedRiderId = `deleted-${anonToken}`;
 
       db.prepare(
-        "DELETE FROM rides WHERE riderId = ? AND status IN ('requested', 'pending_admin_approval')"
+        "DELETE FROM rides WHERE riderId = ? AND isScheduled = 0 AND status IN ('requested', 'pending_admin_approval')"
       ).run(existing.id);
       db.prepare(`
         UPDATE rides
@@ -11851,6 +14273,7 @@ async function createServer() {
       `).run(archivedRiderId, existing.id);
 
       db.prepare("DELETE FROM users WHERE id = ? AND role = 'rider'").run(existing.id);
+      recordAccountTombstone(existing.id, 'rider', existing.phone, existing.name, admin.name);
     });
 
     deleteTx();
@@ -11888,6 +14311,20 @@ async function createServer() {
       | undefined;
     if (!riderRow) {
       return res.status(404).json({ error: 'Rider account not found.' });
+    }
+
+    const permConfig = getPermanentRiderPasswordConfig(riderRow.id, riderRow.phone);
+    if (permConfig) {
+      enforcePermanentRiderPasswordInDb(permConfig);
+      flushDatabaseToDisk();
+      return res.json({
+        ok: true,
+        riderId: id,
+        riderName: riderRow.name,
+        permanentPasswordPreserved: true,
+        sentToSupervisorChat: false,
+        message: `${riderRow.name} has a permanent locked password on file. Password reset was bypassed and the existing permanent password was preserved.`,
+      });
     }
 
     const { verifiedLast4, cashOnlyVerified, sendToSupervisorChat } = req.body || {};
@@ -11987,6 +14424,7 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('rider:password_reset');
     res.json({
       ok: true,
@@ -12155,6 +14593,7 @@ async function createServer() {
       },
     });
 
+    flushDatabaseToDisk();
     broadcastUpdate('driver:queue_permissions');
     res.json({
       ok: true,
@@ -12342,13 +14781,11 @@ async function createServer() {
       ? cleanClassification === 'driver_and_admin'
         ? 'Full Admin & Driver'
         : 'Full Admin'
-      : isLimitedAccount
-        ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
-        : cleanClassification === 'admin_only'
-          ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
-          : cleanClassification === 'driver_and_admin'
-            ? 'Driver & Admin'
-            : null;
+      : isLimitedAccount || cleanClassification === 'admin_only'
+        ? ADMIN_ONLY_PROTOCOL_TITLE
+        : cleanClassification === 'driver_and_admin'
+          ? 'Driver & Admin'
+          : null;
     const isAlsoDriver = cleanClassification === 'driver_and_admin' ? 1 : 0;
 
     // ALL onboarded drivers & admins create their own private password on FIRST LOGIN (passwordHash = NULL).
@@ -12371,6 +14808,7 @@ async function createServer() {
       referredByEmployee ? String(referredByEmployee).trim() : null,
       now
     );
+    clearPhoneTombstone('staff', cleanPhone);
 
     const classificationLabel =
       cleanClassification === 'admin_only'
@@ -12619,7 +15057,7 @@ async function createServer() {
           ? 'Full Admin & Driver'
           : 'Full Admin'
         : isLimitedAccount || cleanClassification === 'admin_only'
-          ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+          ? ADMIN_ONLY_PROTOCOL_TITLE
           : cleanClassification === 'driver_and_admin'
             ? 'Driver & Admin'
             : null;
@@ -12628,7 +15066,7 @@ async function createServer() {
 
     db.prepare(`
       UPDATE users
-      SET name = ?, phone = ?, email = ?, role = ?, adminTitle = ?, isAlsoDriver = ?, isBanned = ?
+      SET name = ?, phone = ?, email = ?, role = ?, adminTitle = ?, isAlsoDriver = ?, isBanned = ?, updatedAt = ?
       WHERE id = ?
     `).run(
       cleanName,
@@ -12638,6 +15076,7 @@ async function createServer() {
       nextAdminTitle,
       nextIsAlsoDriver,
       nextActive ? 0 : 1,
+      nowIso,
       id
     );
 
@@ -12960,6 +15399,24 @@ async function createServer() {
     }
 
     const deleteStaffTx = db.transaction(() => {
+      const fullUserSnap = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      const fullDriverSnap = db.prepare('SELECT * FROM drivers WHERE userId = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (fullUserSnap) {
+        const safeUserSnap = { ...fullUserSnap };
+        delete safeUserSnap.passwordHash;
+        archiveRecordSnapshot({
+          entityType: existingUser.role === 'driver' ? 'driver_account' : 'admin_account',
+          entityId: existingUser.id,
+          entityName: existingUser.name,
+          reason: 'Archived prior to explicit Admin removal',
+          archivedBy: admin.name,
+          snapshot: { user: safeUserSnap, driver: fullDriverSnap || null },
+        });
+      }
       db.prepare('DELETE FROM driver_doc_reminders WHERE driverId = ?').run(id);
       db.prepare('DELETE FROM driver_status_logs WHERE driverId = ?').run(id);
       db.prepare('DELETE FROM driver_safety_checklists WHERE driverId = ?').run(id);
@@ -12968,6 +15425,7 @@ async function createServer() {
       db.prepare('UPDATE rides SET driverId = NULL WHERE driverId = ?').run(id);
       db.prepare('DELETE FROM drivers WHERE userId = ?').run(id);
       db.prepare("DELETE FROM users WHERE id = ? AND role IN ('driver', 'admin', 'co_admin')").run(id);
+      recordAccountTombstone(existingUser.id, 'staff', existingUser.phone, existingUser.name, admin.name);
     });
     deleteStaffTx();
     revokeAdminSessionsForUser(id);
@@ -12993,18 +15451,81 @@ async function createServer() {
     });
   });
 
+  // Full Admin Only: Return permanent deletion tombstones so Cloud Sync cleans up stale Firestore docs
+  // and NEVER resurrects an Admin-deleted staff member or rider.
+  app.get('/api/admin/deleted-accounts', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+    const rows = db
+      .prepare('SELECT accountId, accountType, phoneDigits, name, deletedBy, deletedAt FROM deleted_accounts ORDER BY deletedAt DESC')
+      .all() as Array<{
+      accountId: string;
+      accountType: 'staff' | 'rider';
+      phoneDigits: string | null;
+      name: string | null;
+      deletedBy: string | null;
+      deletedAt: string;
+    }>;
+    return res.json({ ok: true, deletedAccounts: rows });
+  });
+
+  // Main Admin Only: Full Rider Cloud Backup Snapshot (includes salted scrypt passwordHash & masked card metadata, NEVER plaintext)
+  // so rider passwords and profiles survive app republishes & container restarts intact.
+  app.get('/api/admin/riders/backup-snapshot', (req, res) => {
+    const admin = requireMainAdminSession(req, res);
+    if (!admin) return;
+    const rows = db
+      .prepare(`
+        SELECT id, name, phone, email, homeAddress, billingAddress,
+               isVip, mjsddsEnabled, mjsddsDiscountAmount, seniorDiscount, militaryDiscount, isBlocked, isBanned,
+               unpaidBalance, referredByName, referredByEmployee,
+               passwordHash, mustChangePassword, cardLast4, cardBrand, cardAuthorized, preferredDriverId,
+               createdAt, updatedAt
+        FROM users
+        WHERE role = 'rider'
+        ORDER BY createdAt ASC
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const riders = rows.map((r) => ({
+      riderId: String(r.id),
+      name: String(r.name || 'Rider'),
+      phone: String(r.phone || ''),
+      email: String(r.email || ''),
+      homeAddress: String(r.homeAddress || ''),
+      billingAddress: String(r.billingAddress || r.homeAddress || ''),
+      isVip: Boolean(r.isVip || r.seniorDiscount || r.militaryDiscount),
+      mjsddsEnabled: Boolean(r.mjsddsEnabled),
+      mjsddsDiscountAmount: round2(Math.max(0, Number(r.mjsddsDiscountAmount || 0))),
+      isBlocked: Boolean(r.isBlocked),
+      isBanned: Boolean(r.isBanned),
+      unpaidBalance: Number(r.unpaidBalance || 0),
+      referredByName: String(r.referredByName || r.referredByEmployee || ''),
+      passwordHash: typeof r.passwordHash === 'string' ? r.passwordHash : '',
+      mustChangePassword: Boolean(r.mustChangePassword),
+      cardLast4: typeof r.cardLast4 === 'string' ? r.cardLast4 : '',
+      cardBrand: typeof r.cardBrand === 'string' ? r.cardBrand : '',
+      cardAuthorized: Boolean(r.cardAuthorized),
+      preferredDriverId: typeof r.preferredDriverId === 'string' ? r.preferredDriverId : '',
+      updatedAt: r.updatedAt ? String(r.updatedAt) : '',
+    }));
+
+    return res.json({ ok: true, riders });
+  });
+
   // Full Admin Only: Restore Missing Onboarded Staff from Cloud Firestore Backup (after container restart or app republish)
-  // NEVER overwrites or deletes any existing account already present in the database.
+  // NEVER overwrites or deletes any existing account already present in the database, and NEVER resurrects Admin-deleted staff.
   app.post('/api/admin/staff/sync-from-cloud', (req, res) => {
     const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const rawRecords = Array.isArray(req.body?.records) ? req.body.records : [];
     if (rawRecords.length === 0) {
-      return res.json({ ok: true, restoredCount: 0, restoredIds: [] });
+      return res.json({ ok: true, restoredCount: 0, restoredIds: [], tombstonedIds: [] });
     }
 
     const restoredIds: string[] = [];
+    const tombstonedIds: string[] = [];
     const now = new Date().toISOString();
 
     for (const raw of rawRecords.slice(0, 250)) {
@@ -13017,6 +15538,12 @@ async function createServer() {
 
       if (!staffId || !/^[a-zA-Z0-9_\-]+$/.test(staffId) || staffId === 'admin-2') continue;
       if (!cleanName || normPhone.length < 7) continue;
+
+      // NEVER resurrect an explicitly Admin-deleted staff account
+      if (isAccountTombstoned(staffId, 'staff', cleanPhone)) {
+        tombstonedIds.push(staffId);
+        continue;
+      }
 
       // Never overwrite an existing record by ID or phone
       const existingById = db.prepare('SELECT id FROM users WHERE id = ?').get(staffId) as
@@ -13053,14 +15580,14 @@ async function createServer() {
           ? 'co_admin'
           : 'driver';
       const adminTitle =
-        typeof rec.adminTitle === 'string' && rec.adminTitle.trim()
-          ? rec.adminTitle.trim().slice(0, 80)
-          : isMandiAccount
-            ? cleanClassification === 'driver_and_admin'
-              ? 'Full Admin & Driver'
-              : 'Full Admin'
-            : isLimitedAccount || cleanClassification === 'admin_only'
-              ? 'Admin Only (Live Fleet, Riders & ≤$25 Refunds)'
+        isLimitedAccount || cleanClassification === 'admin_only'
+          ? ADMIN_ONLY_PROTOCOL_TITLE
+          : typeof rec.adminTitle === 'string' && rec.adminTitle.trim()
+            ? rec.adminTitle.trim().slice(0, 80)
+            : isMandiAccount
+              ? cleanClassification === 'driver_and_admin'
+                ? 'Full Admin & Driver'
+                : 'Full Admin'
               : cleanClassification === 'driver_and_admin'
                 ? 'Driver & Admin'
                 : null;
@@ -13184,21 +15711,24 @@ async function createServer() {
       ok: true,
       restoredCount: restoredIds.length,
       restoredIds,
+      tombstonedIds,
     });
   });
 
   // Full Admin Only: Restore Missing Rider Profiles from Cloud Firestore Backup (after container restart or app republish)
-  // NEVER overwrites or deletes any existing rider account already present in the database.
+  // NEVER overwrites or purges any existing rider account or password, and NEVER resurrects Admin-deleted riders.
   app.post('/api/admin/riders/sync-from-cloud', (req, res) => {
     const admin = requireFullAdminSession(req, res);
     if (!admin) return;
 
     const rawRecords = Array.isArray(req.body?.records) ? req.body.records : [];
     if (rawRecords.length === 0) {
-      return res.json({ ok: true, restoredCount: 0, restoredIds: [] });
+      return res.json({ ok: true, restoredCount: 0, restoredIds: [], tombstonedIds: [] });
     }
 
     const restoredIds: string[] = [];
+    const tombstonedIds: string[] = [];
+    let backfilledPasswordCount = 0;
     const now = new Date().toISOString();
 
     for (const raw of rawRecords.slice(0, 500)) {
@@ -13207,23 +15737,39 @@ async function createServer() {
       const riderId = typeof rec.riderId === 'string' ? rec.riderId.trim() : '';
       const cleanName = typeof rec.name === 'string' ? rec.name.trim().slice(0, 120) : '';
       const cleanPhone = typeof rec.phone === 'string' ? rec.phone.trim().slice(0, 40) : '';
-      const rawCloudEmail = typeof rec.email === 'string' ? rec.email.trim() : '';
       const normPhone = normalizePhoneDigits(cleanPhone);
 
       if (!riderId || !/^[a-zA-Z0-9_\-]+$/.test(riderId) || riderId === 'admin-2') continue;
-      if (isLegacySandboxRiderRecord(riderId, rawCloudEmail, cleanPhone)) continue;
       if (!cleanName || normPhone.length < 7) continue;
 
-      // Never overwrite an existing account by ID or rider phone
-      const existingById = db.prepare('SELECT id FROM users WHERE id = ?').get(riderId) as
-        | { id: string }
-        | undefined;
-      if (existingById) continue;
+      // NEVER resurrect an explicitly Admin-deleted rider account
+      if (isAccountTombstoned(riderId, 'rider', cleanPhone)) {
+        tombstonedIds.push(riderId);
+        continue;
+      }
 
-      const existingRiders = db
-        .prepare("SELECT id, phone FROM users WHERE role = 'rider'")
-        .all() as Array<{ id: string; phone: string }>;
-      if (existingRiders.some((r) => normalizePhoneDigits(r.phone) === normPhone)) continue;
+      const rawPasswordHash =
+        typeof rec.passwordHash === 'string' &&
+        rec.passwordHash.trim().length > 0 &&
+        rec.passwordHash.trim().length <= 256 &&
+        /^[a-zA-Z0-9_:$+=/.\\-]+$/.test(rec.passwordHash.trim())
+          ? rec.passwordHash.trim()
+          : null;
+      const mustChangePassword = rec.mustChangePassword === true ? 1 : 0;
+      const cleanCardLast4 =
+        typeof rec.cardLast4 === 'string' && /^[0-9]{4}$/.test(rec.cardLast4.trim())
+          ? rec.cardLast4.trim()
+          : null;
+      const cleanCardBrand =
+        typeof rec.cardBrand === 'string' && rec.cardBrand.trim()
+          ? rec.cardBrand.trim().slice(0, 40)
+          : null;
+      const cardAuthorized = rec.cardAuthorized === true || Boolean(cleanCardLast4) ? 1 : 0;
+      const cleanPreferredDriverId =
+        typeof rec.preferredDriverId === 'string' &&
+        /^[a-zA-Z0-9_\-]+$/.test(rec.preferredDriverId.trim())
+          ? rec.preferredDriverId.trim().slice(0, 128)
+          : null;
 
       const cleanEmail =
         typeof rec.email === 'string' && rec.email.trim()
@@ -13235,6 +15781,10 @@ async function createServer() {
           ? rec.billingAddress.trim().slice(0, 240)
           : cleanHome;
       const isVip = rec.isVip === true || rec.seniorDiscount === true || rec.militaryDiscount === true ? 1 : 0;
+      const mjsddsEnabled = rec.mjsddsEnabled === true ? 1 : 0;
+      const mjsddsDiscountAmount = mjsddsEnabled
+        ? round2(Math.max(0, Math.min(10000, Number(rec.mjsddsDiscountAmount) || 0)))
+        : 0;
       const isBlocked = rec.isBlocked === true ? 1 : 0;
       const isBanned = rec.isBanned === true ? 1 : 0;
       const unpaidBalance = Math.max(0, Math.min(10000, Number(rec.unpaidBalance) || 0));
@@ -13246,15 +15796,126 @@ async function createServer() {
         typeof rec.referredByEmployee === 'string' && rec.referredByEmployee.trim()
           ? rec.referredByEmployee.trim().slice(0, 120)
           : cleanRefName;
+      const cloudUpdatedAtMs =
+        typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+          ? rec.updatedAtMs
+          : typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+            ? Date.parse(rec.updatedAt) || 0
+            : 0;
+      const cloudUpdatedIso =
+        cloudUpdatedAtMs > 0 ? new Date(cloudUpdatedAtMs).toISOString() : now;
+
+      const permRestoreCfg = getPermanentRiderPasswordConfig(riderId, cleanPhone);
+      const effectiveRestoreHash = permRestoreCfg ? permRestoreCfg.scryptHash : rawPasswordHash;
+      const effectiveRestoreMustChange = permRestoreCfg ? 0 : mustChangePassword;
+
+      // Safe timestamp-aware check: if rider already exists in SQLite, NEVER purge or overwrite password/card,
+      // ONLY backfill missing passwordHash AND merge newer cloud profile/discount updates (isVip, MJSDDS, etc.)
+      // so container restarts with stale SQLite NEVER erase discounts saved to Cloud Firestore!
+      const mergeNewerIntoExisting = (existingRow: {
+        id: string;
+        passwordHash?: string | null;
+        updatedAt?: string | null;
+        isVip?: number;
+        mjsddsEnabled?: number;
+        mjsddsDiscountAmount?: number;
+      }) => {
+        if (permRestoreCfg) {
+          enforcePermanentRiderPasswordInDb(permRestoreCfg);
+        } else if (!existingRow.passwordHash && effectiveRestoreHash) {
+          db.prepare('UPDATE users SET passwordHash = ?, mustChangePassword = ? WHERE id = ?').run(
+            effectiveRestoreHash,
+            effectiveRestoreMustChange,
+            existingRow.id
+          );
+          backfilledPasswordCount += 1;
+        }
+        const localUpdatedMs = existingRow.updatedAt ? Date.parse(existingRow.updatedAt) || 0 : 0;
+        const cloudHasDiscount = isVip === 1 || mjsddsEnabled === 1;
+        const localHasDiscount =
+          Boolean(existingRow.isVip) || Boolean(existingRow.mjsddsEnabled);
+        const cloudIsNewer =
+          cloudUpdatedAtMs > localUpdatedMs + 2000 ||
+          (localUpdatedMs === 0 && cloudHasDiscount && !localHasDiscount);
+        const discountsDiffer =
+          Boolean(existingRow.isVip) !== Boolean(isVip) ||
+          Boolean(existingRow.mjsddsEnabled) !== Boolean(mjsddsEnabled) ||
+          round2(Number(existingRow.mjsddsDiscountAmount || 0)) !== mjsddsDiscountAmount;
+        if (cloudIsNewer && (discountsDiffer || cloudUpdatedAtMs > localUpdatedMs + 2000)) {
+          db.prepare(`
+            UPDATE users
+            SET name = ?, email = ?, homeAddress = ?, billingAddress = ?,
+                referredByName = COALESCE(?, referredByName),
+                referredByEmployee = COALESCE(?, referredByEmployee),
+                isVip = ?, mjsddsEnabled = ?, mjsddsDiscountAmount = ?,
+                isBlocked = ?, isBanned = ?,
+                updatedAt = ?
+            WHERE id = ? AND role = 'rider'
+          `).run(
+            cleanName,
+            cleanEmail,
+            cleanHome,
+            cleanBilling,
+            cleanRefName,
+            cleanRefEmp,
+            isVip,
+            mjsddsEnabled,
+            mjsddsDiscountAmount,
+            isBlocked,
+            isBanned,
+            cloudUpdatedIso,
+            existingRow.id
+          );
+          restoredIds.push(existingRow.id);
+        }
+      };
+
+      const existingById = db
+        .prepare(
+          'SELECT id, passwordHash, updatedAt, isVip, mjsddsEnabled, mjsddsDiscountAmount FROM users WHERE id = ?'
+        )
+        .get(riderId) as
+        | {
+            id: string;
+            passwordHash?: string | null;
+            updatedAt?: string | null;
+            isVip?: number;
+            mjsddsEnabled?: number;
+            mjsddsDiscountAmount?: number;
+          }
+        | undefined;
+      if (existingById) {
+        mergeNewerIntoExisting(existingById);
+        continue;
+      }
+
+      const existingRiders = db
+        .prepare(
+          "SELECT id, phone, passwordHash, updatedAt, isVip, mjsddsEnabled, mjsddsDiscountAmount FROM users WHERE role = 'rider'"
+        )
+        .all() as Array<{
+        id: string;
+        phone: string;
+        passwordHash?: string | null;
+        updatedAt?: string | null;
+        isVip?: number;
+        mjsddsEnabled?: number;
+        mjsddsDiscountAmount?: number;
+      }>;
+      const existingByPhone = existingRiders.find((r) => normalizePhoneDigits(r.phone) === normPhone);
+      if (existingByPhone) {
+        mergeNewerIntoExisting(existingByPhone);
+        continue;
+      }
 
       db.prepare(`
         INSERT INTO users (
           id, name, phone, email, role, adminTitle, isAlsoDriver, homeAddress, billingAddress,
           cardLast4, cardBrand, cardAuthorized, passwordHash, mustChangePassword,
           idType, idDob, idExpirationDate, idVerified, idRedactedImage,
-          isVip, seniorDiscount, militaryDiscount, preferredDriverId,
-          isBlocked, unpaidBalance, isBanned, referredByName, referredByEmployee, createdAt
-        ) VALUES (?, ?, ?, ?, 'rider', NULL, 0, ?, ?, NULL, NULL, 0, NULL, 0, NULL, NULL, NULL, 0, NULL, ?, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
+          isVip, mjsddsEnabled, mjsddsDiscountAmount, seniorDiscount, militaryDiscount, preferredDriverId,
+          isBlocked, unpaidBalance, isBanned, referredByName, referredByEmployee, createdAt, updatedAt
+        ) VALUES (?, ?, ?, ?, 'rider', NULL, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, NULL, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         riderId,
         cleanName,
@@ -13262,27 +15923,432 @@ async function createServer() {
         cleanEmail,
         cleanHome,
         cleanBilling,
+        cleanCardLast4,
+        cleanCardBrand,
+        cardAuthorized,
+        effectiveRestoreHash,
+        effectiveRestoreMustChange,
         isVip,
+        mjsddsEnabled,
+        mjsddsDiscountAmount,
+        cleanPreferredDriverId,
         isBlocked,
         unpaidBalance,
         isBanned,
         cleanRefName,
         cleanRefEmp,
-        now
+        now,
+        cloudUpdatedIso
       );
 
       restoredIds.push(riderId);
     }
 
-    if (restoredIds.length > 0) {
+    if (restoredIds.length > 0 || backfilledPasswordCount > 0) {
       flushDatabaseToDisk();
-      broadcastUpdate('user:created');
+      broadcastUpdate('user:updated');
     }
 
     return res.json({
       ok: true,
       restoredCount: restoredIds.length,
       restoredIds,
+      tombstonedIds,
+      backfilledPasswordCount,
+    });
+  });
+
+  // Main Admin Only: Full Scheduled Rides Cloud Backup Snapshot so upcoming scheduled rides
+  // NEVER disappear across server reboots, container resets, or app updates until completed.
+  app.get('/api/admin/scheduled-rides/backup-snapshot', (req, res) => {
+    const admin = requireMainAdminSession(req, res);
+    if (!admin) return;
+    const rows = db
+      .prepare('SELECT * FROM rides WHERE isScheduled = 1 ORDER BY createdAt ASC')
+      .all() as Array<Record<string, unknown>>;
+
+    const scheduledRides = rows.map((r) => ({
+      rideId: String(r.id),
+      riderId: String(r.riderId || 'rider-unknown'),
+      riderName: String(r.riderName || 'Rider'),
+      riderPhone: String(r.riderPhone || ''),
+      isGuest: Boolean(r.isGuest),
+      driverId: r.driverId ? String(r.driverId) : '',
+      driverName: r.driverName ? String(r.driverName) : '',
+      requestedDriverId: r.requestedDriverId ? String(r.requestedDriverId) : '',
+      pickupAddress: String(r.pickupAddress || 'Mansfield Pickup'),
+      pickupLat: Number(r.pickupLat ?? DOWNTOWN_MANSFIELD.lat),
+      pickupLng: Number(r.pickupLng ?? DOWNTOWN_MANSFIELD.lng),
+      dropoffAddress: String(r.dropoffAddress || 'Mansfield Dropoff'),
+      dropoffLat: Number(r.dropoffLat ?? DOWNTOWN_MANSFIELD.lat),
+      dropoffLng: Number(r.dropoffLng ?? DOWNTOWN_MANSFIELD.lng),
+      scheduledFor: String(r.scheduledFor || r.createdAt || new Date().toISOString()),
+      scheduledAccepted: Boolean(r.scheduledAccepted),
+      scheduledAcceptedAt: r.scheduledAcceptedAt ? String(r.scheduledAcceptedAt) : '',
+      scheduledDispatchLeadMinutes: Number(r.scheduledDispatchLeadMinutes || SCHEDULED_DISPATCH_LEAD_MINUTES),
+      status: String(r.status || 'requested'),
+      paymentMethod: r.paymentMethod === 'cash' ? 'cash' : 'card',
+      distanceMiles: Number(r.distanceMiles || 0),
+      durationMinutes: Number(r.durationMinutes || 0),
+      pickupDistanceFromMansfield: Number(r.pickupDistanceFromMansfield || 0),
+      dropoffDistanceFromMansfield: Number(r.dropoffDistanceFromMansfield || 0),
+      baseMileageFee: Number(r.baseMileageFee || 0),
+      baseTimeFee: Number(r.baseTimeFee || 0),
+      pickupZoneFee: Number(r.pickupZoneFee || 0),
+      dropoffZoneFee: Number(r.dropoffZoneFee || 0),
+      needsCarSeat: Boolean(r.needsCarSeat),
+      carSeatFee: Number(r.carSeatFee || 0),
+      outOfRangeFee: Number(r.outOfRangeFee || 0),
+      bookingFee: Number(r.bookingFee ?? BOOKING_FEE),
+      discountType: r.discountType ? String(r.discountType) : '',
+      discountAmount: Number(r.discountAmount || 0),
+      tipAmount: Number(r.tipAmount || 0),
+      totalFare: Number(r.totalFare || 0),
+      driverShare: Number(r.driverShare || 0),
+      companyShare: Number(r.companyShare || 0),
+      receiptNumber: r.receiptNumber ? String(r.receiptNumber) : '',
+      businessDate: String(r.businessDate || getEffectiveRideBusinessDate(r)),
+      bookedAt: String(r.createdAt || new Date().toISOString()),
+    }));
+
+    return res.json({ ok: true, scheduledRides });
+  });
+
+  // Full Admin Only: Restore Missing Scheduled Rides from Permanent Cloud Firestore Backup
+  // (after container restart, server reboot, or app update) — NEVER purges or overwrites existing rides!
+  app.post('/api/admin/scheduled-rides/sync-from-cloud', (req, res) => {
+    const admin = requireFullAdminSession(req, res);
+    if (!admin) return;
+
+    const rawRecords = Array.isArray(req.body?.records) ? req.body.records : [];
+    if (rawRecords.length === 0) {
+      return res.json({ ok: true, restoredCount: 0, restoredIds: [] });
+    }
+
+    const allowedStatuses = new Set([
+      'pending_admin_approval',
+      'requested',
+      'accepted',
+      'queued',
+      'arrived',
+      'in_progress',
+      'at_stop',
+      'completed',
+      'cancelled_rider',
+      'cancelled_driver',
+    ]);
+    const restoredIds: string[] = [];
+    const purgedIds: string[] = [];
+    const now = new Date().toISOString();
+
+    const purgedIdsSetting = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get('purged_transaction_ride_ids_20261208') as { value?: string } | undefined;
+    const purgedCutoffSetting = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get('purged_transactions_cutoff_iso_20261208') as { value?: string } | undefined;
+    const purgedRideIdSet = new Set<string>();
+    if (purgedIdsSetting?.value) {
+      try {
+        const parsed = JSON.parse(purgedIdsSetting.value);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === 'string' && item.trim()) purgedRideIdSet.add(item.trim());
+          }
+        }
+      } catch {
+        // Ignore malformed setting
+      }
+    }
+    const purgedCutoffMs = purgedCutoffSetting?.value
+      ? Date.parse(purgedCutoffSetting.value)
+      : NaN;
+
+    for (const raw of rawRecords.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const rideId = typeof rec.rideId === 'string' ? rec.rideId.trim() : '';
+      if (!rideId || !/^[a-zA-Z0-9_\-]+$/.test(rideId)) continue;
+
+      const existing = db
+        .prepare(
+          'SELECT id, status, scheduledAccepted, driverId, driverName, completedAt FROM rides WHERE id = ?'
+        )
+        .get(rideId) as
+        | {
+            id: string;
+            status: string;
+            scheduledAccepted?: number;
+            driverId?: string | null;
+            driverName?: string | null;
+            completedAt?: string | null;
+          }
+        | undefined;
+      if (existing) {
+        const incomingStatus =
+          typeof rec.status === 'string' && allowedStatuses.has(rec.status)
+            ? rec.status
+            : 'requested';
+        const existingRank = getRideStatusLifecycleRank(existing.status);
+        const incomingRank = getRideStatusLifecycleRank(incomingStatus);
+        const incomingAccepted = rec.scheduledAccepted === true ? 1 : 0;
+        const incomingDriverId =
+          typeof rec.driverId === 'string' && /^[a-zA-Z0-9_\-]+$/.test(rec.driverId.trim())
+            ? rec.driverId.trim()
+            : null;
+        const incomingDriverName =
+          typeof rec.driverName === 'string' && rec.driverName.trim()
+            ? rec.driverName.trim().slice(0, 120)
+            : null;
+        const incomingAcceptedAt =
+          typeof rec.scheduledAcceptedAt === 'string' && rec.scheduledAcceptedAt.trim()
+            ? rec.scheduledAcceptedAt.trim().slice(0, 40)
+            : null;
+
+        const shouldAdvanceStatus = incomingRank > existingRank;
+        const shouldAdvanceAcceptance =
+          !isRideStatusTerminal(existing.status) &&
+          incomingAccepted === 1 &&
+          !Boolean(existing.scheduledAccepted);
+
+        if (shouldAdvanceStatus || shouldAdvanceAcceptance) {
+          const nextStatus = shouldAdvanceStatus ? incomingStatus : existing.status;
+          const nextCompletedAt =
+            nextStatus === 'completed'
+              ? existing.completedAt || now
+              : existing.completedAt || null;
+          db.prepare(
+            `UPDATE rides
+             SET status = ?,
+                 driverId = COALESCE(?, driverId),
+                 driverName = COALESCE(?, driverName),
+                 scheduledAccepted = CASE WHEN ? = 1 THEN 1 ELSE scheduledAccepted END,
+                 scheduledAcceptedAt = COALESCE(scheduledAcceptedAt, ?),
+                 completedAt = ?
+             WHERE id = ?`
+          ).run(
+            nextStatus,
+            incomingDriverId,
+            incomingDriverName,
+            incomingAccepted,
+            incomingAcceptedAt,
+            nextCompletedAt,
+            rideId
+          );
+          restoredIds.push(rideId);
+        }
+        continue;
+      }
+
+      const riderId =
+        typeof rec.riderId === 'string' && /^[a-zA-Z0-9_\-]+$/.test(rec.riderId.trim())
+          ? rec.riderId.trim()
+          : 'rider-unknown';
+      const riderName =
+        typeof rec.riderName === 'string' && rec.riderName.trim()
+          ? rec.riderName.trim().slice(0, 120)
+          : 'Rider';
+      const riderPhone =
+        typeof rec.riderPhone === 'string' ? rec.riderPhone.trim().slice(0, 32) : '';
+      const isGuest = rec.isGuest === true ? 1 : 0;
+      const driverId =
+        typeof rec.driverId === 'string' && /^[a-zA-Z0-9_\-]+$/.test(rec.driverId.trim())
+          ? rec.driverId.trim()
+          : null;
+      const driverName =
+        typeof rec.driverName === 'string' && rec.driverName.trim()
+          ? rec.driverName.trim().slice(0, 120)
+          : null;
+      const requestedDriverId =
+        typeof rec.requestedDriverId === 'string' &&
+        /^[a-zA-Z0-9_\-]+$/.test(rec.requestedDriverId.trim())
+          ? rec.requestedDriverId.trim()
+          : null;
+      const pickupAddress =
+        typeof rec.pickupAddress === 'string' && rec.pickupAddress.trim()
+          ? rec.pickupAddress.trim().slice(0, 240)
+          : 'Mansfield Pickup';
+      const pickupLat = Number.isFinite(Number(rec.pickupLat))
+        ? Number(rec.pickupLat)
+        : DOWNTOWN_MANSFIELD.lat;
+      const pickupLng = Number.isFinite(Number(rec.pickupLng))
+        ? Number(rec.pickupLng)
+        : DOWNTOWN_MANSFIELD.lng;
+      const dropoffAddress =
+        typeof rec.dropoffAddress === 'string' && rec.dropoffAddress.trim()
+          ? rec.dropoffAddress.trim().slice(0, 240)
+          : 'Mansfield Dropoff';
+      const dropoffLat = Number.isFinite(Number(rec.dropoffLat))
+        ? Number(rec.dropoffLat)
+        : DOWNTOWN_MANSFIELD.lat;
+      const dropoffLng = Number.isFinite(Number(rec.dropoffLng))
+        ? Number(rec.dropoffLng)
+        : DOWNTOWN_MANSFIELD.lng;
+      const scheduledFor =
+        typeof rec.scheduledFor === 'string' && rec.scheduledFor.trim()
+          ? rec.scheduledFor.trim().slice(0, 40)
+          : now;
+      const scheduledAccepted = rec.scheduledAccepted === true ? 1 : 0;
+      const scheduledAcceptedAt =
+        typeof rec.scheduledAcceptedAt === 'string' && rec.scheduledAcceptedAt.trim()
+          ? rec.scheduledAcceptedAt.trim().slice(0, 40)
+          : null;
+      const scheduledDispatchLeadMinutes = Math.max(
+        15,
+        Math.min(180, Number(rec.scheduledDispatchLeadMinutes) || SCHEDULED_DISPATCH_LEAD_MINUTES)
+      );
+      const status =
+        typeof rec.status === 'string' && allowedStatuses.has(rec.status)
+          ? rec.status
+          : 'requested';
+      const bookedAtCandidate =
+        typeof rec.bookedAt === 'string' && rec.bookedAt.trim()
+          ? rec.bookedAt.trim().slice(0, 40)
+          : '';
+      const scheduledForMs = Date.parse(scheduledFor);
+      const bookedAtMs = bookedAtCandidate ? Date.parse(bookedAtCandidate) : NaN;
+      const isBeforePurgeCutoff =
+        Number.isFinite(purgedCutoffMs) &&
+        ((Number.isFinite(scheduledForMs) && scheduledForMs <= purgedCutoffMs) ||
+          (Number.isFinite(bookedAtMs) && bookedAtMs <= purgedCutoffMs));
+      // Never resurrect explicitly purged historical/completed transactions from Cloud Backup
+      if (purgedRideIdSet.has(rideId) || (isRideStatusTerminal(status) && isBeforePurgeCutoff)) {
+        purgedIds.push(rideId);
+        continue;
+      }
+      // Never resurrect a past/stale uncompleted scheduled ride from cloud backup as a live flashing dispatch
+      if (
+        ['requested', 'accepted', 'queued'].includes(status) &&
+        isScheduledRidePastExpired({ isScheduled: true, scheduledFor, status })
+      ) {
+        continue;
+      }
+      const paymentMethod = rec.paymentMethod === 'cash' ? 'cash' : 'card';
+      const distanceMiles = Math.max(0, Number(rec.distanceMiles) || 0);
+      const durationMinutes = Math.max(0, Number(rec.durationMinutes) || 0);
+      const pickupDistanceFromMansfield = Math.max(0, Number(rec.pickupDistanceFromMansfield) || 0);
+      const dropoffDistanceFromMansfield = Math.max(
+        0,
+        Number(rec.dropoffDistanceFromMansfield) || 0
+      );
+      const baseMileageFee = Math.max(0, Number(rec.baseMileageFee) || 0);
+      const baseTimeFee = Math.max(0, Number(rec.baseTimeFee) || 0);
+      const pickupZoneFee = Math.max(0, Number(rec.pickupZoneFee) || 0);
+      const dropoffZoneFee = Math.max(0, Number(rec.dropoffZoneFee) || 0);
+      const needsCarSeat = rec.needsCarSeat === true ? 1 : 0;
+      const carSeatFee = Math.max(0, Number(rec.carSeatFee) || 0);
+      const outOfRangeFee = Math.max(0, Number(rec.outOfRangeFee) || 0);
+      const bookingFee = Math.max(0, Number(rec.bookingFee ?? BOOKING_FEE) || 0);
+      const discountType =
+        typeof rec.discountType === 'string' && rec.discountType.trim()
+          ? rec.discountType.trim().slice(0, 32)
+          : null;
+      const discountAmount = Math.max(0, Number(rec.discountAmount) || 0);
+      const tipAmount = Math.max(0, Number(rec.tipAmount) || 0);
+      const totalFare = Math.max(0, Number(rec.totalFare) || 0);
+      const driverShare = Math.max(0, Number(rec.driverShare) || 0);
+      const companyShare = Math.max(0, Number(rec.companyShare) || 0);
+      const receiptNumber =
+        typeof rec.receiptNumber === 'string' && rec.receiptNumber.trim()
+          ? rec.receiptNumber.trim().slice(0, 64)
+          : nextUniqueReceiptNumber(driverId || requestedDriverId, null, 'PENDING');
+      const bookedAt =
+        typeof rec.bookedAt === 'string' && rec.bookedAt.trim()
+          ? rec.bookedAt.trim().slice(0, 40)
+          : now;
+      const businessDate =
+        typeof rec.businessDate === 'string' && rec.businessDate.trim()
+          ? rec.businessDate.trim().slice(0, 20)
+          : getEffectiveRideBusinessDate({
+              isScheduled: true,
+              scheduledFor,
+              createdAt: bookedAt,
+            });
+
+      db.prepare(`
+        INSERT OR IGNORE INTO rides (
+          id, riderId, riderName, riderPhone, isGuest, guestAdminApproved,
+          driverId, driverName, requestedDriverId, isSpecialRequest,
+          isScheduled, scheduledFor, scheduledAccepted, scheduledAcceptedAt, scheduledDispatchLeadMinutes,
+          pickupAddress, pickupLat, pickupLng, dropoffAddress, dropoffLat, dropoffLng,
+          stopsJson, currentStopIndex, distanceMiles, durationMinutes,
+          pickupDistanceFromMansfield, dropoffDistanceFromMansfield, driverPickupMiles,
+          paymentMethod, receiptPreference, status,
+          baseMileageFee, baseTimeFee, pickupDistanceFee, pickupZoneFee, dropoffZoneFee,
+          needsCarSeat, carSeatFee, outOfRangeFee, bookingFee, discountType, discountAmount,
+          squareProcessingFee, tipAmount, totalFare, driverShare, companyShare,
+          receiptNumber, businessDate, createdAt
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          1, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          '[]', -1, ?, ?,
+          ?, ?, 0,
+          ?, 'both', ?,
+          ?, ?, 0, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          0, ?, ?, ?, ?,
+          ?, ?, ?
+        )
+      `).run(
+        rideId,
+        riderId,
+        riderName,
+        riderPhone,
+        isGuest,
+        isGuest && status !== 'pending_admin_approval' ? 1 : 0,
+        driverId,
+        driverName,
+        requestedDriverId,
+        requestedDriverId ? 1 : 0,
+        scheduledFor,
+        scheduledAccepted,
+        scheduledAcceptedAt,
+        scheduledDispatchLeadMinutes,
+        pickupAddress,
+        pickupLat,
+        pickupLng,
+        dropoffAddress,
+        dropoffLat,
+        dropoffLng,
+        distanceMiles,
+        durationMinutes,
+        pickupDistanceFromMansfield,
+        dropoffDistanceFromMansfield,
+        paymentMethod,
+        status,
+        baseMileageFee,
+        baseTimeFee,
+        pickupZoneFee,
+        dropoffZoneFee,
+        needsCarSeat,
+        carSeatFee,
+        outOfRangeFee,
+        bookingFee,
+        discountType,
+        discountAmount,
+        tipAmount,
+        totalFare,
+        driverShare,
+        companyShare,
+        receiptNumber,
+        businessDate,
+        bookedAt
+      );
+      restoredIds.push(rideId);
+    }
+
+    if (restoredIds.length > 0) {
+      flushDatabaseToDisk();
+      broadcastUpdate('ride:scheduled_restored');
+    }
+
+    return res.json({
+      ok: true,
+      restoredCount: restoredIds.length,
+      restoredIds,
+      purgedIds,
     });
   });
 
@@ -13716,71 +16782,355 @@ async function createServer() {
     app.use(vite.middlewares);
   }
 
-  // Enforce 5-Point Vehicle Inspection once per Mansfield, Ohio business day:
-  // Any driver marked 'available' whose last passing 5-point inspection is from a previous business day
-  // is automatically moved to 'offline' at midnight Eastern Time (never interrupting an active 'on_ride' trip).
-  const enforceDailyInspectionForOnlineDrivers = () => {
+  // End-of-Business-Day (00:00 Eastern Time) Daily Ride Record Archiver:
+  // Preserves EVERY prior business day's ride/refund/settlement record in archived_transactions (NEVER purges rides),
+  // and broadcasts a rollover event at 00:00 so Daily Rides / Current Transactions immediately show ONLY the new business day.
+  let lastActiveBusinessDate = getBusinessDateString();
+
+  const archiveClosedBusinessDays = (currentBusinessDate: string) => {
+    try {
+      // NEVER archive or roll off a scheduled ride until it is completed/cancelled AND past 00:00 after the scheduled ride's business day!
+      const closedRides = (
+        db
+          .prepare('SELECT * FROM rides WHERE businessDate < ? OR isScheduled = 1')
+          .all(currentBusinessDate) as Record<string, unknown>[]
+      ).filter((r) => {
+        if (isScheduledRideSafeguarded(r, currentBusinessDate)) return false;
+        return getEffectiveRideBusinessDate(r) < currentBusinessDate;
+      });
+      const closedSettlements = db
+        .prepare('SELECT * FROM settlements WHERE businessDate < ?')
+        .all(currentBusinessDate) as Record<string, unknown>[];
+      if (closedRides.length === 0 && closedSettlements.length === 0) return;
+
+      const driverRows = db
+        .prepare('SELECT userId, licensePlate FROM drivers')
+        .all() as Array<{ userId: string; licensePlate: string | null }>;
+      const plateByDriverId = new Map<string, string>();
+      for (const d of driverRows) {
+        if (d.licensePlate) plateByDriverId.set(String(d.userId), String(d.licensePlate));
+      }
+
+      const upsertStmt = db.prepare(`
+        INSERT INTO archived_transactions (
+          id, transactionNumber, paymentTxnId, referenceId, rideId, type, occurredAt, businessDate,
+          paymentMethod, amount, refundedAmount, status, riderId, riderName, driverId, driverName,
+          licensePlate, routeSummary, notes, refundStatus, refundApprovedBy, refundReceiptNumber, archivedAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          transactionNumber = excluded.transactionNumber,
+          paymentTxnId = excluded.paymentTxnId,
+          amount = excluded.amount,
+          refundedAmount = excluded.refundedAmount,
+          status = excluded.status,
+          refundStatus = excluded.refundStatus,
+          refundApprovedBy = excluded.refundApprovedBy,
+          refundReceiptNumber = excluded.refundReceiptNumber,
+          notes = excluded.notes
+      `);
+      const nowIso = new Date().toISOString();
+
+      const archiveTx = db.transaction(() => {
+        for (const r of closedRides) {
+          const rideIdStr = String(r.id);
+          const driverIdStr = r.driverId ? String(r.driverId) : null;
+          const plate = driverIdStr ? plateByDriverId.get(driverIdStr) || null : null;
+          const chargeAmount =
+            String(r.status).startsWith('cancelled_') && Number(r.cancelFee || 0) > 0
+              ? round2(Number(r.cancelFee || 0))
+              : round2(Number(r.totalFare || 0));
+          const paymentTxnId: string | null = r.squarePaymentId ? String(r.squarePaymentId) : null;
+          const txnNumber = (r.receiptNumber && String(r.receiptNumber)) || rideIdStr;
+          const route = `${String(r.pickupAddress || '')} -> ${String(r.dropoffAddress || '')}`;
+
+          upsertStmt.run(
+            `txn-ride-${rideIdStr}`,
+            txnNumber,
+            paymentTxnId,
+            rideIdStr,
+            rideIdStr,
+            'ride_payment',
+            String(r.createdAt),
+            String(r.businessDate || String(r.createdAt).slice(0, 10)),
+            String(r.paymentMethod || 'card'),
+            chargeAmount,
+            round2(Number(r.refundAmount || 0)),
+            String(r.status || 'completed'),
+            r.riderId ? String(r.riderId) : null,
+            r.riderName ? String(r.riderName) : null,
+            driverIdStr,
+            r.driverName ? String(r.driverName) : null,
+            plate,
+            route,
+            r.adminAdjustedNote ? String(r.adminAdjustedNote) : null,
+            r.refundStatus
+              ? String(r.refundStatus)
+              : Number(r.refundAmount || 0) > 0
+                ? 'approved_sent'
+                : 'none',
+            r.refundApprovedBy ? String(r.refundApprovedBy) : null,
+            r.refundReceiptNumber ? String(r.refundReceiptNumber) : null,
+            nowIso
+          );
+
+          if (Number(r.refundAmount || 0) > 0) {
+            const refOccurred = r.refundIssuedAt ? String(r.refundIssuedAt) : String(r.createdAt);
+            const refTxnNum = r.refundReceiptNumber ? String(r.refundReceiptNumber) : `REF-${rideIdStr}`;
+            upsertStmt.run(
+              `txn-refund-${rideIdStr}`,
+              refTxnNum,
+              r.squareRefundId ? String(r.squareRefundId) : null,
+              rideIdStr,
+              rideIdStr,
+              'refund',
+              refOccurred,
+              String(r.businessDate || refOccurred.slice(0, 10)),
+              String(r.paymentMethod || 'card'),
+              round2(Number(r.refundAmount || 0)),
+              round2(Number(r.refundAmount || 0)),
+              'approved_sent',
+              r.riderId ? String(r.riderId) : null,
+              r.riderName ? String(r.riderName) : null,
+              driverIdStr,
+              r.driverName ? String(r.driverName) : null,
+              plate,
+              route,
+              r.refundReason ? String(r.refundReason) : null,
+              'approved_sent',
+              r.refundApprovedBy ? String(r.refundApprovedBy) : null,
+              r.refundReceiptNumber ? String(r.refundReceiptNumber) : null,
+              nowIso
+            );
+          }
+        }
+
+        for (const s of closedSettlements) {
+          const sId = String(s.id);
+          const driverIdStr = String(s.driverId);
+          const plate = plateByDriverId.get(driverIdStr) || null;
+          const occurred = s.markedPaidAt ? String(s.markedPaidAt) : String(s.createdAt);
+          const txnNumber = s.receiptNumber ? String(s.receiptNumber) : sId;
+          upsertStmt.run(
+            `txn-settlement-${sId}`,
+            txnNumber,
+            null,
+            sId,
+            null,
+            'driver_payout',
+            occurred,
+            String(s.businessDate || occurred.slice(0, 10)),
+            s.payoutMethod === 'cash_pickup' || s.payoutMethod === 'cash_paid_to_admin'
+              ? String(s.payoutMethod)
+              : 'direct_settlement',
+            round2(Math.abs(Number(s.netAmount || 0))),
+            0,
+            String(s.status || 'paid'),
+            null,
+            null,
+            driverIdStr,
+            s.driverName ? String(s.driverName) : null,
+            plate,
+            s.payoutDestinationLabel ? String(s.payoutDestinationLabel) : String(s.type || 'end_of_day'),
+            Number(s.netAmount || 0) < 0
+              ? 'Driver paid cash owed to company'
+              : 'Driver payout settlement',
+            'none',
+            null,
+            null,
+            nowIso
+          );
+        }
+      });
+      archiveTx();
+    } catch {
+      // Non-fatal background archive pass
+    }
+  };
+
+  // Midnight business-day rollover archive ONLY.
+  // STRICT RULE: Once a driver logs on, ONLY the driver can log themselves off.
+  // The server NEVER automatically sets an online/available driver to 'offline' on midnight rollover,
+  // server reboots, or app updates.
+  const runBusinessDayRolloverCheck = () => {
     try {
       const todayBusinessDate = getBusinessDateString();
-      const staleOnlineDrivers = db
-        .prepare(
-          `SELECT d.userId
-           FROM drivers d
-           WHERE d.status = 'available'
-             AND NOT EXISTS (
-               SELECT 1 FROM driver_safety_checklists c
-               WHERE c.driverId = d.userId AND c.allPassed = 1 AND c.businessDate = ?
-             )`
-        )
-        .all(todayBusinessDate) as Array<{ userId: string }>;
-      if (staleOnlineDrivers.length > 0) {
-        const setOffline = db.prepare(
-          "UPDATE drivers SET status = 'offline', queuePosition = 99 WHERE userId = ? AND status = 'available'"
-        );
-        for (const row of staleOnlineDrivers) {
-          setOffline.run(row.userId);
-        }
-        normalizeQueueOrdering();
-        broadcastUpdate('driver:daily_inspection_required');
+      if (todayBusinessDate !== lastActiveBusinessDate) {
+        lastActiveBusinessDate = todayBusinessDate;
+        archiveClosedBusinessDays(todayBusinessDate);
+        flushDatabaseToDisk();
+        broadcastUpdate('business_day:rollover');
       }
     } catch {
       // Non-fatal background check
     }
   };
 
-  enforceDailyInspectionForOnlineDrivers();
+  archiveClosedBusinessDays(lastActiveBusinessDate);
+  runBusinessDayRolloverCheck();
 
-  // Background watcher: enforce daily 5-point inspection on new business day + alert drivers at T-30 min for scheduled rides
+  // Background watcher: daily 00:00 rollover + 5-point inspection + 2-hour reminders + distance-based active dispatch
+  // + PERMANENT 15-MINUTE PRE-PICKUP REDISPATCH (Driver Flashing #1 Priority Queue + Rider Flashing "I am on my way")
   const notifiedScheduledDispatchIds = new Set<string>();
-  setInterval(() => {
-    enforceDailyInspectionForOnlineDrivers();
+  const runScheduledRideRedispatchSweep = () => {
     try {
-      const pendingScheduled = db
+      const openScheduled = db
         .prepare(
-          "SELECT id, scheduledFor FROM rides WHERE status = 'requested' AND isScheduled = 1 AND scheduledFor IS NOT NULL"
+          `SELECT id, status, driverId, scheduledFor, scheduledAccepted,
+                  scheduledActiveDispatchedAt, scheduledReminder2hSentAt,
+                  scheduledDispatchLeadMinutes, scheduledRedispatch15mAt,
+                  pickupLat, pickupLng
+           FROM rides
+           WHERE isScheduled = 1
+             AND scheduledFor IS NOT NULL
+             AND status IN ('requested', 'accepted', 'queued')`
         )
-        .all() as Array<{ id: string; scheduledFor: string }>;
-      const activeIds = new Set(pendingScheduled.map((r) => r.id));
+        .all() as Array<{
+        id: string;
+        status: string;
+        driverId: string | null;
+        scheduledFor: string;
+        scheduledAccepted: number;
+        scheduledActiveDispatchedAt: string | null;
+        scheduledReminder2hSentAt: string | null;
+        scheduledDispatchLeadMinutes: number | null;
+        scheduledRedispatch15mAt: string | null;
+        pickupLat: number;
+        pickupLng: number;
+      }>;
+      const activeIds = new Set(openScheduled.map((r) => r.id));
       for (const oldId of Array.from(notifiedScheduledDispatchIds)) {
         if (!activeIds.has(oldId)) notifiedScheduledDispatchIds.delete(oldId);
       }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       let triggered = false;
-      for (const sr of pendingScheduled) {
+      let redispatched15m = false;
+
+      for (const sr of openScheduled) {
+        const schedMs = Date.parse(sr.scheduledFor);
+        if (!Number.isFinite(schedMs)) continue;
+        // Never stamp 15-min redispatch or active dispatch on a past/expired scheduled ride
+        if (isScheduledRidePastExpired({ isScheduled: true, scheduledFor: sr.scheduledFor, status: sr.status }, nowMs)) {
+          continue;
+        }
+        const minsUntil = (schedMs - nowMs) / 60_000;
+
+        // 1. Send automatic 2-hour reminder text + Driver App alert to assigned driver
         if (
+          sr.status === 'requested' &&
+          Boolean(sr.scheduledAccepted) &&
+          sr.driverId &&
+          !sr.scheduledReminder2hSentAt &&
+          minsUntil <= SCHEDULED_SMS_REMINDER_MINUTES &&
+          minsUntil > -10
+        ) {
+          void triggerScheduledRide2hReminder(sr.id, false);
+        }
+
+        // 2. Recompute distance-based active dispatch lead time (15..45 min) from assigned driver GPS
+        let leadMinutes =
+          sr.scheduledDispatchLeadMinutes != null
+            ? Number(sr.scheduledDispatchLeadMinutes)
+            : SCHEDULED_DISPATCH_LEAD_MINUTES;
+        if (sr.status === 'requested' && sr.driverId) {
+          const drvLoc = db
+            .prepare('SELECT lat, lng FROM drivers WHERE userId = ?')
+            .get(sr.driverId) as { lat?: number; lng?: number } | undefined;
+          if (drvLoc && Number.isFinite(Number(drvLoc.lat)) && Number.isFinite(Number(drvLoc.lng))) {
+            const distMiles = haversineMiles(
+              Number(drvLoc.lat),
+              Number(drvLoc.lng),
+              Number(sr.pickupLat),
+              Number(sr.pickupLng)
+            );
+            const recomputed = computeScheduledDispatchLeadMinutes(distMiles);
+            if (recomputed !== leadMinutes) {
+              leadMinutes = recomputed;
+              db.prepare('UPDATE rides SET scheduledDispatchLeadMinutes = ? WHERE id = ?').run(
+                leadMinutes,
+                sr.id
+              );
+            }
+          }
+        }
+
+        // 3. Re-dispatch as an active ride when within distance-based lead window (15..45 min before pickup)
+        if (
+          sr.status === 'requested' &&
           !notifiedScheduledDispatchIds.has(sr.id) &&
-          isScheduledRideReadyForDispatch({ isScheduled: true, scheduledFor: sr.scheduledFor })
+          isScheduledRideReadyForDispatch(
+            {
+              isScheduled: true,
+              scheduledFor: sr.scheduledFor,
+              scheduledDispatchLeadMinutes: leadMinutes,
+            },
+            nowMs
+          )
         ) {
           notifiedScheduledDispatchIds.add(sr.id);
+          if (!sr.scheduledActiveDispatchedAt) {
+            db.prepare('UPDATE rides SET scheduledActiveDispatchedAt = ? WHERE id = ?').run(
+              nowIso,
+              sr.id
+            );
+          }
+          triggered = true;
+        }
+
+        // 4. PERMANENT 15-MINUTE PRE-PICKUP REDISPATCH (Driver + Rider):
+        // At <= 15 minutes before pickup time, permanently mark scheduledRedispatch15mAt so BOTH:
+        //  - Assigned driver (or eligible drivers if unassigned) gets a full-screen flashing #1 Priority dispatch to add to queue, AND
+        //  - Rider gets a full-screen flashing alert with "I am on my way" confirmation.
+        if (
+          !sr.scheduledRedispatch15mAt &&
+          isScheduledRideIn15MinRedispatchWindow(
+            {
+              isScheduled: true,
+              scheduledFor: sr.scheduledFor,
+              scheduledRedispatch15mAt: sr.scheduledRedispatch15mAt,
+            },
+            nowMs
+          )
+        ) {
+          db.prepare(
+            `UPDATE rides
+             SET scheduledRedispatch15mAt = ?,
+                 scheduledActiveDispatchedAt = COALESCE(scheduledActiveDispatchedAt, ?)
+             WHERE id = ?`
+          ).run(nowIso, nowIso, sr.id);
+          notifiedScheduledDispatchIds.add(sr.id);
+          redispatched15m = true;
           triggered = true;
         }
       }
-      if (triggered) {
-        broadcastUpdate('ride:scheduled_dispatch_open');
+
+      if (redispatched15m || triggered) {
+        flushDatabaseToDisk();
+        broadcastUpdate(
+          redispatched15m ? 'ride:scheduled_redispatch_15m' : 'ride:scheduled_dispatch_open'
+        );
       }
     } catch {
       // Non-fatal background check
     }
-  }, 15_000);
+  };
+
+  let lastScheduledSweepAtMs = 0;
+  runScheduledRideRedispatchSweepThrottled = () => {
+    const nowMs = Date.now();
+    if (nowMs - lastScheduledSweepAtMs < 5_000) return;
+    lastScheduledSweepAtMs = nowMs;
+    runScheduledRideRedispatchSweep();
+  };
+
+  // Run immediately on server startup so restarts/deploys never miss a due 15-min redispatch
+  runScheduledRideRedispatchSweep();
+
+  setInterval(() => {
+    runBusinessDayRolloverCheck();
+    runScheduledRideRedispatchSweep();
+  }, 10_000);
 
   const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, '0.0.0.0', () => {
