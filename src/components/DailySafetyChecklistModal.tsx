@@ -10,6 +10,11 @@ import {
   type DailySafetyChecklistKey,
   type DriverProfile,
 } from '../shared/types';
+import {
+  captureDailySafetyTokenFromResponse,
+  getSessionRequestHeaders,
+  saveDailySafetyReceipt,
+} from '../utils/sessionHeaders';
 
 interface DailySafetyChecklistModalProps {
   driver: DriverProfile;
@@ -63,24 +68,34 @@ export const DailySafetyChecklistModal: React.FC<DailySafetyChecklistModalProps>
       const resp = await fetch(`/api/drivers/${encodeURIComponent(driver.userId)}/safety-checklist`, {
         method: 'POST',
         credentials: 'same-origin',
-        headers: {
+        headers: getSessionRequestHeaders({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
-        },
+        }),
         body: JSON.stringify({
           ...checks,
           notes: notes.trim() || undefined,
           goAvailable: goAvailableOnSubmit,
         }),
       });
+      captureDailySafetyTokenFromResponse(resp);
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         setError(data.error || 'Could not save daily vehicle safety checklist.');
         return;
       }
+      const completedAt = String(data.checklist?.completedAt || new Date().toISOString());
+      saveDailySafetyReceipt(
+        typeof data.dailySafetyToken === 'string' ? data.dailySafetyToken : null,
+        {
+          driverId: driver.userId,
+          businessDate: String(data.checklist?.businessDate || businessDate),
+          completedAt,
+        }
+      );
       onCompleted({
         statusChangedToAvailable: Boolean(data.statusChangedToAvailable),
-        completedAt: String(data.checklist?.completedAt || new Date().toISOString()),
+        completedAt,
       });
     } catch {
       setError('Network error saving daily safety checklist. Please try again.');

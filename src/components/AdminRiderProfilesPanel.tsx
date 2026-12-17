@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -17,6 +17,12 @@ import {
 import type { BlockedAddress, UserAccount } from '../shared/types';
 import { matchesPhoneSearch } from '../shared/passwordPolicy';
 import { useFirebase } from '../contexts/FirebaseContext';
+import {
+  DELETED_ACCOUNTS_UPDATED_EVENT,
+  readLocalDeletedAccounts,
+  recordLocalDeletedAccount,
+} from '../utils/deletedAccountsStore';
+import { getSessionRequestHeaders } from '../utils/sessionHeaders';
 
 type RiderListTab = 'all' | 'current' | 'discounts' | 'blocked';
 
@@ -60,7 +66,26 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   callAdminApi,
 }) => {
   const isJackMainAdmin = activeAdminId === 'admin-2';
-  const { isCloudAdminVerified, saveCloudRiderRecord, deleteCloudRiderRecord } = useFirebase();
+  const {
+    isCloudAdminVerified,
+    cloudRiderDirectory,
+    cloudDeletedAccounts,
+    saveCloudRiderRecord,
+    deleteCloudRiderRecord,
+    saveCloudDeletedAccountTombstone,
+  } = useFirebase();
+  const [localDeletedAccounts, setLocalDeletedAccounts] = useState(() =>
+    readLocalDeletedAccounts()
+  );
+  useEffect(() => {
+    const syncLocal = () => setLocalDeletedAccounts(readLocalDeletedAccounts());
+    window.addEventListener(DELETED_ACCOUNTS_UPDATED_EVENT, syncLocal);
+    window.addEventListener('storage', syncLocal);
+    return () => {
+      window.removeEventListener(DELETED_ACCOUNTS_UPDATED_EVENT, syncLocal);
+      window.removeEventListener('storage', syncLocal);
+    };
+  }, []);
   const [listTab, setListTab] = useState<RiderListTab>('all');
   const [search, setSearch] = useState('');
   const [vipFilterOnly, setVipFilterOnly] = useState(false);
@@ -118,19 +143,44 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
     return Boolean(r.isBlocked || r.isBanned || addrBlocks.length > 0);
   };
 
+  // Filter out any rider that has a local or Cloud Firestore permanent deletion tombstone
+  // so an erased rider NEVER flashes back during container restarts or SSE refreshes.
+  const visibleRiders = useMemo(() => {
+    const tombIds = new Set<string>();
+    const tombPhones = new Set<string>();
+    for (const t of localDeletedAccounts) {
+      if (t.accountType !== 'rider') continue;
+      if (t.accountId) tombIds.add(t.accountId);
+      if (t.phoneDigits && t.phoneDigits.length >= 7) tombPhones.add(t.phoneDigits);
+    }
+    for (const t of cloudDeletedAccounts) {
+      if (t.accountType !== 'rider') continue;
+      if (t.accountId) tombIds.add(t.accountId);
+      if (t.phoneDigits && t.phoneDigits.length >= 7) tombPhones.add(t.phoneDigits);
+    }
+    if (tombIds.size === 0 && tombPhones.size === 0) return riders;
+    return riders.filter((r) => {
+      if (tombIds.has(r.id)) return false;
+      const digits = String(r.phone || '').replace(/\D/g, '');
+      const phone10 = digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : digits.slice(-10);
+      if (phone10.length >= 7 && tombPhones.has(phone10)) return false;
+      return true;
+    });
+  }, [riders, localDeletedAccounts, cloudDeletedAccounts]);
+
   const currentRiders = useMemo(
-    () => riders.filter((r) => !isRiderCurrentlyBlocked(r)),
-    [riders, activeBlocksByRider]
+    () => visibleRiders.filter((r) => !isRiderCurrentlyBlocked(r)),
+    [visibleRiders, activeBlocksByRider]
   );
 
   const blockedRiders = useMemo(
-    () => riders.filter((r) => isRiderCurrentlyBlocked(r)),
-    [riders, activeBlocksByRider]
+    () => visibleRiders.filter((r) => isRiderCurrentlyBlocked(r)),
+    [visibleRiders, activeBlocksByRider]
   );
 
   const selectedRider = useMemo(
-    () => (selectedRiderId ? riders.find((r) => r.id === selectedRiderId) || null : null),
-    [riders, selectedRiderId]
+    () => (selectedRiderId ? visibleRiders.find((r) => r.id === selectedRiderId) || null : null),
+    [visibleRiders, selectedRiderId]
   );
 
   const openCustomerRecord = (r: UserAccount) => {
@@ -540,17 +590,44 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
       const resp = await fetch(`/api/admin/riders/${encodeURIComponent(r.id)}`, {
         method: 'DELETE',
         credentials: 'same-origin',
-        headers: {
+        headers: getSessionRequestHeaders({
           Authorization: `Bearer ${authToken}`,
-        },
+        }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         onError(data.error || `Unable to delete rider account ${r.name}.`);
         return;
       }
+      // Record local tombstone IMMEDIATELY (before Firestore snapshot or state refresh) so
+      // AdminPortal Cloud Sync can NEVER race and re-upload or resurrect this erased rider.
+      recordLocalDeletedAccount({
+        accountId: r.id,
+        accountType: 'rider',
+        phone: r.phone,
+        name: r.name,
+      });
       if (isCloudAdminVerified) {
-        await deleteCloudRiderRecord(r.id);
+        await saveCloudDeletedAccountTombstone({
+          accountId: r.id,
+          accountType: 'rider',
+          phone: r.phone,
+          name: r.name,
+          deletedBy: activeAdminId,
+        });
+        const targetPhoneDigits = String(r.phone || '').replace(/\D/g, '').slice(-10);
+        const idsToDelete = new Set<string>([r.id]);
+        if (targetPhoneDigits.length >= 7) {
+          for (const rec of cloudRiderDirectory) {
+            const recDigits = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+            if (recDigits && recDigits === targetPhoneDigits && rec.riderId) {
+              idsToDelete.add(rec.riderId);
+            }
+          }
+        }
+        for (const delId of idsToDelete) {
+          await deleteCloudRiderRecord(delId);
+        }
       }
       setConfirmDeleteRiderId(null);
       if (selectedRiderId === r.id) {
@@ -626,8 +703,8 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
   };
 
   const discountedRiders = useMemo(
-    () => riders.filter((r) => Boolean(r.isVip) || Boolean(r.mjsddsEnabled)),
-    [riders]
+    () => visibleRiders.filter((r) => Boolean(r.isVip) || Boolean(r.mjsddsEnabled)),
+    [visibleRiders]
   );
 
   const handleQuickToggleDiscount = async (r: UserAccount) => {
@@ -675,7 +752,7 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
         ? discountedRiders
         : listTab === 'current'
           ? currentRiders
-          : riders;
+          : visibleRiders;
   const vipCount = discountedRiders.length;
   const q = search.trim().toLowerCase();
   const filteredRiders = activeListSource.filter((r) => {

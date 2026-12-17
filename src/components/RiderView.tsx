@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BellRing,
   Calendar,
   Car,
   CheckCircle2,
@@ -52,9 +53,11 @@ import {
   AIRPORT_PRESETS,
   CASH_ROUNDING_NOTICE,
   DISTANCE_RATE_PER_MILE,
+  IN_ZONE_MILEAGE_RATE,
+  OUT_ZONE_MILEAGE_RATE,
   DRIVER_CASH_LIMIT_NOTICE,
   LONG_DISTANCE_PERIMETER_MAX_MILES,
-  MID_RIDE_CANCEL_FEE,
+  MID_RIDE_CANCEL_RATE,
   RIDER_KEEP_APP_OPEN_NOTICE,
   RIDER_NO_FACIAL_COVERINGS_NOTICE,
   RIDER_VIDEO_RECORDING_NOTICE,
@@ -66,15 +69,15 @@ import {
   calculateEstimatedTripFare,
   calculateRideQuote,
   canDriverReceiveRide,
-  combineHouseStreetZip,
   estimateLegMetrics,
   extractZipCode,
   getMinutesUntilScheduledDispatch,
   getScheduledDispatchOpenAt,
+  isRideStatusTerminal,
   isScheduledRideIn15MinRedispatchWindow,
+  isScheduledRidePastExpired,
   isScheduledRideReadyForDispatch,
   normalizeAddress,
-  parseHouseStreetZip,
   resolveAddressCoordinates,
 } from '../shared/pricing';
 import {
@@ -155,10 +158,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const riderOsNavApp = useMemo(() => getOsDefaultNavApp(), []);
   const riderDefaultMapName = useMemo(() => getOsDefaultMapLabel(riderDeviceOs), [riderDeviceOs]);
 
-  // Booking form state — Structured GPS Address Entry (House Number, Street, ZIP Code) synced with full address
-  const [pickupHouse, setPickupHouse] = useState('');
-  const [pickupStreet, setPickupStreet] = useState('');
-  const [pickupZip, setPickupZip] = useState('');
+  // Booking form state — PERMANENT SETTING: Single-line Pickup Address & Single-line Destination entry
+  // (NEVER separate house number, street, and ZIP into multiple boxes)
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupLocated, setPickupLocated] = useState<GeocodedLocation | null>(null);
   const [pickupLocating, setPickupLocating] = useState(false);
@@ -172,9 +173,6 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const [deviceGpsDetectStatus, setDeviceGpsDetectStatus] = useState<
     'idle' | 'detecting' | 'ready' | 'unavailable'
   >('idle');
-  const [dropoffHouse, setDropoffHouse] = useState('');
-  const [dropoffStreet, setDropoffStreet] = useState('');
-  const [dropoffZip, setDropoffZip] = useState('');
   const [dropoffAddress, setDropoffAddress] = useState('');
   const [dropoffLocated, setDropoffLocated] = useState<GeocodedLocation | null>(null);
   const [dropoffLocating, setDropoffLocating] = useState(false);
@@ -183,6 +181,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const [dropoffSearching, setDropoffSearching] = useState(false);
   const [stops, setStops] = useState<string[]>([]);
   const [stopCoordsMap, setStopCoordsMap] = useState<Record<string, { lat: number; lng: number }>>({});
+  const dropoffStreetInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedDriverId, setSelectedDriverId] = useState<string>(
     currentRider?.preferredDriverId || ''
   );
@@ -513,34 +512,20 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
   const syncPickupFromFull = (fullAddr: string) => {
     setPickupAddress(fullAddr);
-    const parts = parseHouseStreetZip(fullAddr);
-    setPickupHouse(parts.houseNumber);
-    setPickupStreet(parts.street);
-    setPickupZip(parts.zip);
   };
 
   const syncDropoffFromFull = (fullAddr: string) => {
     setDropoffAddress(fullAddr);
-    const parts = parseHouseStreetZip(fullAddr);
-    setDropoffHouse(parts.houseNumber);
-    setDropoffStreet(parts.street);
-    setDropoffZip(parts.zip);
   };
 
-  const handlePickupPartChange = (house: string, street: string, zip: string) => {
-    setPickupHouse(house);
-    setPickupStreet(street);
-    setPickupZip(zip);
-    setPickupAddress(combineHouseStreetZip(house, street, zip));
+  const handlePickupInputChange = (value: string) => {
+    setPickupAddress(value);
     setPickupLocated(null);
     setPickupShowSuggestions(true);
   };
 
-  const handleDropoffPartChange = (house: string, street: string, zip: string) => {
-    setDropoffHouse(house);
-    setDropoffStreet(street);
-    setDropoffZip(zip);
-    setDropoffAddress(combineHouseStreetZip(house, street, zip));
+  const handleDropoffInputChange = (value: string) => {
+    setDropoffAddress(value);
     setDropoffLocated(null);
     setDropoffShowSuggestions(true);
   };
@@ -584,16 +569,16 @@ export const RiderView: React.FC<RiderViewProps> = ({
   };
 
   const handleLocatePickupByAddress = async () => {
-    const combined = combineHouseStreetZip(pickupHouse, pickupStreet, pickupZip) || pickupAddress.trim();
+    const combined = pickupAddress.trim();
     if (!combined) {
-      setGpsErrorMsg('Enter house number, street, and ZIP code to locate pickup by GPS.');
+      setGpsErrorMsg('Enter your pickup address to locate by GPS.');
       return;
     }
     setGpsErrorMsg(null);
     setGpsStatusMsg(null);
     setPickupLocating(true);
     try {
-      const zip = pickupZip.trim() || extractZipCode(combined) || '';
+      const zip = extractZipCode(combined) || '';
       const located = await geocodeStreetAndZip(combined, zip);
       setPickupLocated(located);
       syncPickupFromFull(located.formattedAddress);
@@ -649,15 +634,15 @@ export const RiderView: React.FC<RiderViewProps> = ({
   };
 
   const handleLocateDropoff = async () => {
-    const combined = combineHouseStreetZip(dropoffHouse, dropoffStreet, dropoffZip) || dropoffAddress.trim();
+    const combined = dropoffAddress.trim();
     if (!combined) {
-      setGpsErrorMsg('Enter house number, street, and ZIP code to locate destination by GPS.');
+      setGpsErrorMsg('Enter your destination address to locate by GPS.');
       return;
     }
     setGpsErrorMsg(null);
     setDropoffLocating(true);
     try {
-      const zip = dropoffZip.trim() || extractZipCode(combined) || '';
+      const zip = extractZipCode(combined) || '';
       const located = await geocodeStreetAndZip(combined, zip);
       setDropoffLocated(located);
       syncDropoffFromFull(located.formattedAddress);
@@ -686,6 +671,59 @@ export const RiderView: React.FC<RiderViewProps> = ({
     } catch (err) {
       setGpsErrorMsg(err instanceof Error ? err.message : 'Unable to locate stop address.');
     }
+  };
+
+  const handleAddDestination = () => {
+    if (stops.length >= 6) return;
+    setGpsErrorMsg(null);
+    const currentDest = dropoffAddress.trim();
+    if (currentDest) {
+      const preservedCoords = dropoffLocated
+        ? { lat: dropoffLocated.lat, lng: dropoffLocated.lng }
+        : dropoffCoords;
+      setStops((prev) => [...prev, currentDest]);
+      setStopCoordsMap((prev) => ({
+        ...prev,
+        [currentDest]: preservedCoords,
+      }));
+      setDropoffAddress('');
+      setDropoffLocated(null);
+      setDropoffSuggestions([]);
+      setDropoffShowSuggestions(false);
+      setGpsStatusMsg(
+        `Added Destination ${stops.length + 1}: ${currentDest}. Enter your next destination below.`
+      );
+      window.setTimeout(() => {
+        dropoffStreetInputRef.current?.focus();
+      }, 40);
+    } else {
+      setStops((prev) => [...prev, '']);
+    }
+  };
+
+  const handleAddReturnToPickup = () => {
+    if (stops.length >= 6) return;
+    const currentDest = dropoffAddress.trim();
+    const currentPickup = pickupAddress.trim();
+    if (!currentDest || !currentPickup) return;
+    const preservedDestCoords = dropoffLocated
+      ? { lat: dropoffLocated.lat, lng: dropoffLocated.lng }
+      : dropoffCoords;
+    setStops((prev) => [...prev, currentDest]);
+    setStopCoordsMap((prev) => ({
+      ...prev,
+      [currentDest]: preservedDestCoords,
+    }));
+    syncDropoffFromFull(currentPickup);
+    if (pickupLocated) {
+      setDropoffLocated(pickupLocated);
+    } else {
+      setDropoffLocated(null);
+    }
+    setDropoffShowSuggestions(false);
+    setGpsStatusMsg(
+      `Round trip added: ${currentDest} → returning to ${currentPickup}.`
+    );
   };
 
   const handleUsePhoneGpsForDropoff = async () => {
@@ -783,6 +821,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
     pickupCoords,
     dropoffCoords,
     stops,
+    stopCoordsMap,
     paymentMethod,
     tipMode,
     customTip,
@@ -805,20 +844,25 @@ export const RiderView: React.FC<RiderViewProps> = ({
         .filter(
           (r) =>
             r.isScheduled &&
-            !['completed', 'cancelled_rider', 'cancelled_driver'].includes(r.status)
+            !isRideStatusTerminal(r.status) &&
+            !r.completedAt &&
+            !isScheduledRidePastExpired(r, nowMs)
         )
         .sort(
           (a, b) =>
             Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt)
         ),
-    [myRides]
+    [myRides, nowMs]
   );
 
   const activeRide: RideRecord | null = useMemo(() => {
-    const openRides = myRides.filter((r) =>
-      ['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived', 'in_progress', 'at_stop'].includes(
-        r.status
-      )
+    const openRides = myRides.filter(
+      (r) =>
+        ['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived', 'in_progress', 'at_stop'].includes(
+          r.status
+        ) &&
+        !r.completedAt &&
+        !isScheduledRidePastExpired(r, nowMs)
     );
     if (openRides.length === 0) return null;
     // Prioritize an active in-progress/accepted/immediate ride first so future scheduled rides never vanish or block it
@@ -830,6 +874,238 @@ export const RiderView: React.FC<RiderViewProps> = ({
     );
     return immediateOrDispatched || openRides[0] || null;
   }, [myRides, nowMs]);
+
+  // Browser notification permission for Rider driver-arrival & status alerts
+  const [riderNotifPermission, setRiderNotifPermission] = useState<
+    'default' | 'granted' | 'denied' | 'unsupported'
+  >(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    return window.Notification.permission;
+  });
+
+  const handleEnableRiderAlerts = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const perm = await window.Notification.requestPermission();
+      setRiderNotifPermission(perm);
+    } catch {
+      // Ignore browser permission prompt error
+    }
+  };
+
+  // Real assigned driver for the active ride (NEVER falls back to fake unaccepted Downtown Mansfield coords)
+  const activeAssignedDriver = useMemo(() => {
+    if (!activeRide?.driverId) return null;
+    return state.drivers.find((d) => d.userId === activeRide.driverId) || null;
+  }, [activeRide?.driverId, state.drivers]);
+
+  // Target point for live driver GPS route & road ETA (supports pickup, intermediate stops, and dropoff)
+  const activeDriverTarget = useMemo(() => {
+    if (!activeRide) return null;
+    const isApproachingPickup =
+      activeRide.status === 'accepted' ||
+      activeRide.status === 'queued' ||
+      activeRide.status === 'arrived';
+    if (isApproachingPickup) {
+      return {
+        lat: activeRide.pickupLat,
+        lng: activeRide.pickupLng,
+        label: 'Pickup',
+        address: activeRide.pickupAddress,
+        isApproachingPickup: true,
+      };
+    }
+    const nextStopIdx = activeRide.currentStopIndex + 1;
+    if (
+      activeRide.status === 'in_progress' &&
+      Array.isArray(activeRide.stops) &&
+      nextStopIdx >= 0 &&
+      nextStopIdx < activeRide.stops.length
+    ) {
+      const nextStop = activeRide.stops[nextStopIdx];
+      return {
+        lat: nextStop.lat,
+        lng: nextStop.lng,
+        label: `Stop ${nextStopIdx + 1}`,
+        address: nextStop.address,
+        isApproachingPickup: false,
+      };
+    }
+    return {
+      lat: activeRide.dropoffLat,
+      lng: activeRide.dropoffLng,
+      label: 'Destination',
+      address: activeRide.dropoffAddress,
+      isApproachingPickup: false,
+    };
+  }, [activeRide]);
+
+  // Live Road-Driving ETA (queries /api/routing/eta backed by OSRM with calibrated fallback)
+  const [liveRoadEta, setLiveRoadEta] = useState<{
+    key: string;
+    distanceMiles: number;
+    durationMinutes: number;
+    source: 'osrm' | 'estimate';
+  } | null>(null);
+
+  const liveEtaQueryKey = useMemo(() => {
+    if (
+      !activeRide ||
+      !activeAssignedDriver ||
+      activeAssignedDriver.locationVisible !== true ||
+      !activeDriverTarget ||
+      activeRide.status === 'arrived' ||
+      activeRide.status === 'at_stop'
+    ) {
+      return null;
+    }
+    return `${activeAssignedDriver.lat.toFixed(4)},${activeAssignedDriver.lng.toFixed(4)}->${activeDriverTarget.lat.toFixed(4)},${activeDriverTarget.lng.toFixed(4)}`;
+  }, [activeRide, activeAssignedDriver, activeDriverTarget]);
+
+  useEffect(() => {
+    if (!liveEtaQueryKey || !activeAssignedDriver || !activeDriverTarget) {
+      return;
+    }
+    let cancelled = false;
+    const fetchLiveEta = async () => {
+      try {
+        const params = new URLSearchParams({
+          fromLat: String(activeAssignedDriver.lat),
+          fromLng: String(activeAssignedDriver.lng),
+          toLat: String(activeDriverTarget.lat),
+          toLng: String(activeDriverTarget.lng),
+        });
+        const resp = await fetch(`/api/routing/eta?${params.toString()}`, {
+          credentials: 'same-origin',
+        });
+        if (!resp.ok || cancelled) return;
+        const data = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          distanceMiles?: number;
+          durationMinutes?: number;
+          source?: 'osrm' | 'estimate';
+        } | null;
+        if (
+          !cancelled &&
+          data?.ok &&
+          typeof data.distanceMiles === 'number' &&
+          typeof data.durationMinutes === 'number'
+        ) {
+          setLiveRoadEta({
+            key: liveEtaQueryKey,
+            distanceMiles: data.distanceMiles,
+            durationMinutes: data.durationMinutes,
+            source: data.source === 'osrm' ? 'osrm' : 'estimate',
+          });
+        }
+      } catch {
+        // Fallback leg estimate remains shown smoothly
+      }
+    };
+    void fetchLiveEta();
+    const timer = window.setInterval(() => {
+      void fetchLiveEta();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [liveEtaQueryKey, activeAssignedDriver?.lat, activeAssignedDriver?.lng, activeDriverTarget?.lat, activeDriverTarget?.lng]);
+
+  // Trigger browser notification on key driver status transitions (Accepted / Arrived / At Stop)
+  const lastNotifiedRideStatusRef = useRef<string>('');
+  useEffect(() => {
+    if (!activeRide) {
+      lastNotifiedRideStatusRef.current = '';
+      return;
+    }
+    const sig = `${activeRide.id}:${activeRide.status}`;
+    if (lastNotifiedRideStatusRef.current === sig) return;
+    const prevSig = lastNotifiedRideStatusRef.current;
+    lastNotifiedRideStatusRef.current = sig;
+    if (!prevSig) return; // Don't re-notify on initial page load
+
+    if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+      const driverLabel = activeRide.driverName || 'Your driver';
+      if (activeRide.status === 'accepted') {
+        try {
+          new window.Notification('Driver Accepted Your Ride — 24/7 Rides', {
+            body: `${driverLabel} is heading to your pickup. Keep the app open for live GPS & ETA updates.`,
+            tag: `247rides-rider-${activeRide.id}-accepted`,
+          });
+        } catch {
+          // Ignore Notification constructor errors on restricted mobile WebViews
+        }
+      } else if (activeRide.status === 'arrived') {
+        try {
+          new window.Notification('Your Driver Has Arrived! — 24/7 Rides', {
+            body: `${driverLabel} is waiting outside your pickup location now.`,
+            tag: `247rides-rider-${activeRide.id}-arrived`,
+          });
+        } catch {
+          // Ignore
+        }
+      } else if (activeRide.status === 'at_stop') {
+        try {
+          new window.Notification('Arrived at Stop — 24/7 Rides', {
+            body: `${driverLabel} has arrived at your scheduled stop.`,
+            tag: `247rides-rider-${activeRide.id}-stop`,
+          });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }, [activeRide?.id, activeRide?.status, activeRide?.driverName]);
+
+  const activeRideLiveMetrics = useMemo(() => {
+    if (!activeRide || !activeAssignedDriver || !activeDriverTarget) return null;
+    if (activeAssignedDriver.locationVisible !== true) return null;
+    const isArrived = activeRide.status === 'arrived' || activeRide.status === 'at_stop';
+    const fallbackLeg = estimateLegMetrics(
+      activeAssignedDriver.lat,
+      activeAssignedDriver.lng,
+      activeDriverTarget.lat,
+      activeDriverTarget.lng
+    );
+    const matchingRoadEta = liveRoadEta && liveRoadEta.key === liveEtaQueryKey ? liveRoadEta : null;
+    const distanceMiles = isArrived
+      ? 0
+      : matchingRoadEta
+        ? matchingRoadEta.distanceMiles
+        : fallbackLeg.miles;
+    const baseMinutes = isArrived
+      ? 0
+      : Math.max(1, matchingRoadEta ? matchingRoadEta.durationMinutes : fallbackLeg.minutes);
+    const queuedBuffer = activeRide.status === 'queued' ? 8 : 0;
+    const etaMinutes = isArrived ? 0 : baseMinutes + queuedBuffer;
+    const etaClockText =
+      etaMinutes > 0
+        ? new Date(nowMs + etaMinutes * 60_000).toLocaleTimeString([], {
+            hour: 'numeric',
+            minute: '2-digit',
+          })
+        : null;
+    return {
+      distanceMiles,
+      etaMinutes,
+      etaClockText,
+      source: matchingRoadEta?.source || 'estimate',
+      isArrived,
+      routeOverlay: {
+        driverId: activeAssignedDriver.userId,
+        driverLat: activeAssignedDriver.lat,
+        driverLng: activeAssignedDriver.lng,
+        driverName: activeAssignedDriver.name,
+        targetLat: activeDriverTarget.lat,
+        targetLng: activeDriverTarget.lng,
+        targetLabel: activeDriverTarget.label,
+        etaMinutes,
+        distanceMiles,
+        isApproachingPickup: activeDriverTarget.isApproachingPickup,
+      },
+    };
+  }, [activeRide, activeAssignedDriver, activeDriverTarget, liveRoadEta, liveEtaQueryKey, nowMs]);
 
   // Live Rider Route / Destination / Mid-Trip Stop Editor (available at all times during an active ride)
   const [editingRouteRideId, setEditingRouteRideId] = useState<string | null>(null);
@@ -1047,9 +1323,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
     return null;
   }, [activeRide, nowMs]);
 
+  const bookingSubmitLockRef = useRef(false);
+
   const submitRideRequest = async () => {
+    if (bookingSubmitLockRef.current || submitting) return;
     setBookingError(null);
     setBookingSuccess(null);
+
+    if (!isScheduled && activeRide) {
+      setBookingError(
+        'You already have an active ride awaiting pickup or in progress. Complete or cancel it before ordering another on-demand ride.'
+      );
+      return;
+    }
 
     if (!childSeatAck) {
       setBookingError(
@@ -1093,6 +1379,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
       scheduledForIso = parsed.toISOString();
     }
 
+    bookingSubmitLockRef.current = true;
     setSubmitting(true);
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -1295,6 +1582,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
         err instanceof Error ? err.message : 'Payment or booking failed. Please verify your card.'
       );
     } finally {
+      bookingSubmitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -2358,6 +2646,38 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 </div>
               </div>
 
+              {/* Prominent Keep-App-Open Banner for Live Driver Location, ETA & Arrival Notifications */}
+              <div className="rounded-xl border-2 border-amber-400 bg-amber-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-start gap-2 text-xs text-amber-950 min-w-0 flex-1">
+                  <Smartphone className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-extrabold text-amber-950">
+                      Please Keep This App Open During Your Ride
+                    </div>
+                    <p className="text-[11px] font-medium text-amber-900 mt-0.5">
+                      Leave this screen open so you receive live driver GPS updates, accurate ETA,
+                      and an instant notification the moment your driver arrives.
+                    </p>
+                  </div>
+                </div>
+                {riderNotifPermission === 'default' && (
+                  <button
+                    type="button"
+                    onClick={handleEnableRiderAlerts}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-amber-700 whitespace-nowrap cursor-pointer shrink-0"
+                  >
+                    <BellRing className="h-3.5 w-3.5" />
+                    Enable Arrival Alerts
+                  </button>
+                )}
+                {riderNotifPermission === 'granted' && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-100 border border-emerald-300 px-2.5 py-1 text-[11px] font-extrabold text-emerald-900 whitespace-nowrap shrink-0">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+                    Arrival Alerts On
+                  </span>
+                )}
+              </div>
+
               <RideProgressIndicator ride={activeRide} perspective="rider" />
 
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm space-y-2">
@@ -2377,7 +2697,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     <Plus className="h-3.5 w-3.5" />
                     {editingRouteRideId === activeRide.id
                       ? 'Close Route Editor'
-                      : 'Change Destination / Add Stop'}
+                      : 'Change / Add Destination'}
                   </button>
                 </div>
 
@@ -2434,7 +2754,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-extrabold text-amber-950 hover:bg-amber-100 cursor-pointer"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          Add Mid-Trip Stop
+                          Add Destination / Stop
                         </button>
                       </div>
 
@@ -2642,22 +2962,10 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 })()}
               </div>
 
-              {/* Live Driver Location Tracker (Free Google Maps & Apple Maps Links — Shown Immediately After Ride Is Requested) */}
+              {/* Live Driver Location, Real Road-Driving ETA & Embedded Live Map */}
               {(() => {
-                const assignedDriver = activeRide.driverId
-                  ? state.drivers.find((d) => d.userId === activeRide.driverId) || null
-                  : null;
-                const dispatchingDriver =
-                  !assignedDriver && activeRide.requestedDriverId
-                    ? state.drivers.find((d) => d.userId === activeRide.requestedDriverId) || null
-                    : !assignedDriver
-                      ? state.drivers
-                          .filter((d) => d.isApproved && (d.status === 'available' || d.status === 'on_ride'))
-                          .sort((a, b) => a.queuePosition - b.queuePosition)[0] || null
-                      : null;
-                const trackedDriver = assignedDriver || dispatchingDriver;
-
-                if (!trackedDriver) {
+                // Case 1: No driver assigned yet — NEVER display fake Downtown Mansfield coordinates or fake ETAs
+                if (!activeAssignedDriver || !activeDriverTarget) {
                   const pickupLinks = buildGoogleMapsLocationUrls(
                     activeRide.pickupLat,
                     activeRide.pickupLng,
@@ -2668,28 +2976,29 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     pickupLinks.appleMapsUrl,
                     riderOsNavApp
                   );
+                  const isFutureScheduled =
+                    activeRide.isScheduled &&
+                    activeRide.scheduledFor &&
+                    !isScheduledRideReadyForDispatch(activeRide, nowMs);
                   return (
-                    <div className="rounded-xl border-2 border-blue-200 bg-blue-50/70 p-3.5 space-y-2 text-xs">
+                    <div className="rounded-xl border-2 border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 font-extrabold text-blue-950">
                           <Radio className="h-4 w-4 text-blue-600 animate-pulse shrink-0" />
                           <span>
-                            {activeRide.isScheduled &&
-                            activeRide.scheduledFor &&
-                            !isScheduledRideReadyForDispatch(activeRide, nowMs)
-                              ? 'Scheduled Ride Queued — Auto-Dispatches 30 Min Before Pickup'
-                              : 'Ride Requested — Searching for Next Available Driver'}
+                            {isFutureScheduled
+                              ? 'Scheduled Ride Confirmed — Auto-Dispatches 30 Min Before Pickup'
+                              : 'Ride Ordered — Matching With Your Driver Now'}
                           </span>
                         </div>
                         <span className="rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-bold text-white">
-                          {activeRide.isScheduled && !isScheduledRideReadyForDispatch(activeRide, nowMs)
-                            ? 'SCHEDULED'
-                            : 'LIVE DISPATCH'}
+                          {isFutureScheduled ? 'SCHEDULED' : 'DISPATCHING LIVE'}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-700">
-                        As soon as a driver accepts, their live GPS pin will update here automatically for your device&apos;s free{' '}
-                        <strong>{riderDefaultMapName}</strong> ({riderOsName}).
+                      <p className="text-[11px] text-slate-700 leading-relaxed">
+                        <strong>Live driver map &amp; exact road ETA</strong> will appear right here
+                        automatically the moment your driver accepts. Keep this app open for instant
+                        pickup updates and arrival alerts.
                       </p>
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <a
@@ -2699,7 +3008,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800"
                         >
                           <MapPin className="h-3.5 w-3.5" />
-                          Pickup in {pickupOsLinks.primaryAppName} (Free · {riderOsName})
+                          Pickup in {pickupOsLinks.primaryAppName} ({riderOsName})
                           <ExternalLink className="h-3 w-3" />
                         </a>
                         <a
@@ -2709,7 +3018,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
                         >
                           <MapPin className="h-3.5 w-3.5" />
-                          {pickupOsLinks.secondaryAppName} (Free)
+                          {pickupOsLinks.secondaryAppName}
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       </div>
@@ -2717,127 +3026,213 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   );
                 }
 
-                const isPendingAccept = !assignedDriver;
-                const headingToPickup =
-                  isPendingAccept ||
-                  activeRide.status === 'accepted' ||
-                  activeRide.status === 'queued' ||
-                  activeRide.status === 'arrived';
-                const targetLat = headingToPickup ? activeRide.pickupLat : activeRide.dropoffLat;
-                const targetLng = headingToPickup ? activeRide.pickupLng : activeRide.dropoffLng;
-                const liveLeg = estimateLegMetrics(
-                  trackedDriver.lat,
-                  trackedDriver.lng,
-                  targetLat,
-                  targetLng
-                );
-                const approxMins =
+                // Case 2: Driver is assigned — show real live GPS, real road ETA, arrival clock time & embedded LiveMap
+                const hasLiveGps =
+                  activeAssignedDriver.locationVisible === true && Boolean(activeRideLiveMetrics);
+                const updatedSecAgo = activeAssignedDriver.lastLocationUpdatedAt
+                  ? Math.max(
+                      0,
+                      Math.round(
+                        (nowMs - Date.parse(activeAssignedDriver.lastLocationUpdatedAt)) / 1000
+                      )
+                    )
+                  : null;
+                const freshnessLabel =
+                  updatedSecAgo === null
+                    ? 'Connecting to driver GPS...'
+                    : updatedSecAgo <= 5
+                      ? 'Live · Just now'
+                      : updatedSecAgo < 60
+                        ? `Live · Updated ${updatedSecAgo}s ago`
+                        : `Updated ${Math.floor(updatedSecAgo / 60)}m ago`;
+
+                const statusHeadline =
                   activeRide.status === 'arrived'
-                    ? 0
-                    : Math.max(1, liveLeg.minutes + (activeRide.status === 'queued' ? 8 : 0));
-                const trackerLinks = buildGoogleMapsLocationUrls(
-                  trackedDriver.lat,
-                  trackedDriver.lng,
-                  `24/7 Rides Driver: ${trackedDriver.name}`
-                );
-                const dirLinks = buildGoogleMapsAppUrls({
-                  originLat: trackedDriver.lat,
-                  originLng: trackedDriver.lng,
-                  destinationAddress: headingToPickup
-                    ? activeRide.pickupAddress
-                    : activeRide.dropoffAddress,
-                  lat: targetLat,
-                  lng: targetLng,
-                });
+                    ? 'Driver Has Arrived at Your Pickup!'
+                    : activeRide.status === 'at_stop'
+                      ? 'Arrived at Scheduled Stop'
+                      : activeRide.status === 'queued'
+                        ? 'Driver Queued — Finishing Current Ride'
+                        : activeDriverTarget.isApproachingPickup
+                          ? 'Driver En Route to Your Pickup'
+                          : `En Route to ${activeDriverTarget.label}`;
+
+                const trackerLinks = hasLiveGps
+                  ? buildGoogleMapsLocationUrls(
+                      activeAssignedDriver.lat,
+                      activeAssignedDriver.lng,
+                      `24/7 Rides Driver: ${activeAssignedDriver.name}`
+                    )
+                  : null;
+                const dirLinks = hasLiveGps
+                  ? buildGoogleMapsAppUrls({
+                      originLat: activeAssignedDriver.lat,
+                      originLng: activeAssignedDriver.lng,
+                      destinationAddress: activeDriverTarget.address,
+                      lat: activeDriverTarget.lat,
+                      lng: activeDriverTarget.lng,
+                    })
+                  : null;
 
                 return (
-                  <div className="rounded-xl border-2 border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-extrabold text-blue-950">
-                        <Radio className="h-4 w-4 text-emerald-600 animate-pulse shrink-0" />
-                        <span>
-                          {isPendingAccept ? 'Dispatching Nearest Driver' : 'Live Driver Location'} —{' '}
-                          {trackedDriver.name} ({trackedDriver.vehicleColor}{' '}
-                          {trackedDriver.vehicleMake} {trackedDriver.vehicleModel})
-                        </span>
-                      </div>
-                      <div className="rounded-lg bg-blue-700 px-2.5 py-1 font-mono text-xs font-extrabold text-white tabular-nums">
-                        {activeRide.status === 'arrived'
-                          ? 'ARRIVED AT PICKUP'
-                          : `ETA ~${approxMins} min · ${liveLeg.miles.toFixed(1)} mi`}
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
-                      <span className="font-mono">
-                        Driver GPS: {trackedDriver.lat.toFixed(5)}, {trackedDriver.lng.toFixed(5)}
-                        {trackedDriver.lastLocationUpdatedAt
-                          ? ` · Updated ${new Date(trackedDriver.lastLocationUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
-                          : ' · Live GPS tracking active'}
-                      </span>
-                      <span className="font-semibold text-blue-800">
-                        {isPendingAccept
-                          ? 'Awaiting driver acceptance'
-                          : headingToPickup
-                            ? 'Approaching your pickup'
-                            : 'En route to destination'}
-                      </span>
-                    </div>
-                    {(() => {
-                      const pinOsLinks = resolveOsFreeMapLinks(
-                        trackerLinks.universalUrl,
-                        trackerLinks.appleMapsUrl,
-                        riderOsNavApp
-                      );
-                      const routeOsLinks = resolveOsFreeMapLinks(
-                        dirLinks.universalUrl,
-                        dirLinks.appleMapsUrl,
-                        riderOsNavApp
-                      );
-                      return (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <a
-                            href={pinOsLinks.primaryUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800"
-                            title={`Open driver live GPS pin in free ${pinOsLinks.primaryAppName} (${riderOsName} default)`}
-                          >
-                            <MapPin className="h-3.5 w-3.5" />
-                            Driver in {pinOsLinks.primaryAppName} (Free · {riderOsName})
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
-                          <a
-                            href={pinOsLinks.secondaryUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
-                            title={`Open driver live GPS pin in free ${pinOsLinks.secondaryAppName}`}
-                          >
-                            <MapPin className="h-3.5 w-3.5" />
-                            {pinOsLinks.secondaryAppName} (Free)
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
-                          <a
-                            href={routeOsLinks.primaryUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-blue-900 hover:bg-blue-50"
-                          >
-                            <Navigation className="h-3.5 w-3.5 text-blue-700" />
-                            Route ({routeOsLinks.primaryAppName})
-                          </a>
-                          <a
-                            href={routeOsLinks.secondaryUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
-                          >
-                            <Navigation className="h-3.5 w-3.5 text-slate-700" />
-                            Route ({routeOsLinks.secondaryAppName})
-                          </a>
+                  <div
+                    className={`rounded-xl border-2 p-3.5 space-y-3 text-xs ${
+                      activeRide.status === 'arrived'
+                        ? 'border-emerald-500 bg-emerald-50/90'
+                        : 'border-blue-300 bg-blue-50/60'
+                    }`}
+                  >
+                    {/* Live ETA Hero Strip */}
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 font-extrabold text-slate-900">
+                          <Radio
+                            className={`h-4 w-4 shrink-0 animate-pulse ${
+                              activeRide.status === 'arrived'
+                                ? 'text-emerald-600'
+                                : 'text-blue-700'
+                            }`}
+                          />
+                          <span>{statusHeadline}</span>
                         </div>
-                      );
-                    })()}
+                        <div className="mt-0.5 text-[11px] font-semibold text-slate-700">
+                          {activeAssignedDriver.name} · {activeAssignedDriver.vehicleColor}{' '}
+                          {activeAssignedDriver.vehicleMake} {activeAssignedDriver.vehicleModel}
+                          {activeAssignedDriver.licensePlate
+                            ? ` · Plate ${activeAssignedDriver.licensePlate}`
+                            : ''}
+                        </div>
+                      </div>
+
+                      {hasLiveGps && activeRideLiveMetrics ? (
+                        <div
+                          className={`rounded-xl px-3 py-1.5 text-right text-white shadow-xs shrink-0 ${
+                            activeRideLiveMetrics.isArrived
+                              ? 'bg-emerald-600'
+                              : activeDriverTarget.isApproachingPickup
+                                ? 'bg-emerald-700'
+                                : 'bg-blue-700'
+                          }`}
+                        >
+                          <div className="font-mono text-sm font-extrabold tabular-nums">
+                            {activeRideLiveMetrics.isArrived
+                              ? activeRide.status === 'arrived'
+                                ? 'ARRIVED NOW'
+                                : 'AT STOP'
+                              : `ETA ~${activeRideLiveMetrics.etaMinutes} min`}
+                          </div>
+                          <div className="text-[10px] font-bold text-white/90 tabular-nums">
+                            {activeRideLiveMetrics.isArrived
+                              ? 'Driver is outside'
+                              : `${activeRideLiveMetrics.distanceMiles.toFixed(1)} mi${
+                                  activeRideLiveMetrics.etaClockText
+                                    ? ` · Est. ${activeRideLiveMetrics.etaClockText}`
+                                    : ''
+                                }`}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-bold text-white">
+                          Syncing Driver GPS...
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Live Freshness & Distance Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700 border-t border-blue-200/80 pt-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+                        <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                        {freshnessLabel}
+                      </span>
+                      {hasLiveGps && activeRideLiveMetrics && (
+                        <span className="font-mono text-[10px] text-slate-600">
+                          {activeRideLiveMetrics.source === 'osrm'
+                            ? 'Live Road Route ETA'
+                            : 'Live GPS ETA'}{' '}
+                          · {activeAssignedDriver.lat.toFixed(4)},{' '}
+                          {activeAssignedDriver.lng.toFixed(4)}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Embedded Live Driver Location & ETA Map (Shows Driver Location + ETA, NOT Rider's GPS) */}
+                    {hasLiveGps && activeRideLiveMetrics && (
+                      <LiveMap
+                        drivers={[activeAssignedDriver]}
+                        pickupPoint={
+                          activeDriverTarget.isApproachingPickup
+                            ? {
+                                lat: activeRide.pickupLat,
+                                lng: activeRide.pickupLng,
+                                address: activeRide.pickupAddress,
+                              }
+                            : null
+                        }
+                        dropoffPoint={
+                          !activeDriverTarget.isApproachingPickup
+                            ? {
+                                lat: activeDriverTarget.lat,
+                                lng: activeDriverTarget.lng,
+                                address: activeDriverTarget.address,
+                              }
+                            : null
+                        }
+                        originPoint={null}
+                        activeDriverRoute={activeRideLiveMetrics.routeOverlay}
+                        navApp={riderOsNavApp}
+                        heightClass={phone.isPhone ? 'h-[215px]' : 'h-[255px]'}
+                        hideNavLinks
+                      />
+                    )}
+
+                    {/* Free External Map Links */}
+                    {trackerLinks &&
+                      dirLinks &&
+                      (() => {
+                        const pinOsLinks = resolveOsFreeMapLinks(
+                          trackerLinks.universalUrl,
+                          trackerLinks.appleMapsUrl,
+                          riderOsNavApp
+                        );
+                        const routeOsLinks = resolveOsFreeMapLinks(
+                          dirLinks.universalUrl,
+                          dirLinks.appleMapsUrl,
+                          riderOsNavApp
+                        );
+                        return (
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <a
+                              href={pinOsLinks.primaryUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800"
+                            >
+                              <MapPin className="h-3.5 w-3.5" />
+                              Driver in {pinOsLinks.primaryAppName} ({riderOsName})
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                            <a
+                              href={routeOsLinks.primaryUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-blue-900 hover:bg-blue-50"
+                            >
+                              <Navigation className="h-3.5 w-3.5 text-blue-700" />
+                              Live Route ({routeOsLinks.primaryAppName})
+                            </a>
+                            <a
+                              href={pinOsLinks.secondaryUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+                            >
+                              <MapPin className="h-3.5 w-3.5 text-slate-700" />
+                              {pinOsLinks.secondaryAppName}
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          </div>
+                        );
+                      })()}
                   </div>
                 );
               })()}
@@ -2901,9 +3296,17 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   activeRide.status === 'in_progress' || activeRide.status === 'at_stop';
                 const estTrip = calculateEstimatedTripFare(
                   activeRide.distanceMiles,
-                  activeRide.durationMinutes
+                  activeRide.durationMinutes,
+                  {
+                    baseMileageFee: activeRide.baseMileageFee,
+                    isOutOfZone:
+                      activeRide.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES ||
+                      activeRide.dropoffDistanceFromMansfield > SERVICE_RADIUS_MILES,
+                  }
                 );
                 const afterArrival90 = (estTrip * 0.9).toFixed(2);
+                const midRideFareBase = Math.max(estTrip, Number(activeRide.totalFare || 0));
+                const midRide50 = Math.round(midRideFareBase * MID_RIDE_CANCEL_RATE).toFixed(2);
                 const distFeeLabel =
                   activeRide.pickupDistanceFromMansfield <= SERVICE_RADIUS_MILES
                     ? '$10.00 (within 30 mi)'
@@ -2914,7 +3317,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
                     <span className="text-xs text-slate-600">
                       {isMidRide
-                        ? `Active ride in progress — cancelling during the ride charges a $${MID_RIDE_CANCEL_FEE.toFixed(2)} fee and alerts your driver to pull over safely.`
+                        ? `Active ride in progress — cancelling mid-ride charges a 50% cancellation fee ($${midRide50}) to your card or from cash accepted and alerts your driver to drop you where you are.`
                         : activeRide.status === 'arrived'
                           ? `Driver has arrived — cancelling after arrival charges 90% of the estimated fare ($${afterArrival90}).`
                           : ['pending_admin_approval', 'requested'].includes(activeRide.status)
@@ -2928,7 +3331,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800 hover:bg-red-100 cursor-pointer"
                       >
                         <XCircle className="h-4 w-4" />
-                        {isMidRide ? 'Cancel Ride (Active Ride — $50 Fee)' : 'Cancel Ride'}
+                        {isMidRide ? `Cancel Ride (Mid-Ride — 50% / $${midRide50} Fee)` : 'Cancel Ride'}
                       </button>
                     </div>
                   </div>
@@ -2947,7 +3350,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 Book a Ride — 24/7 Rides Mansfield
               </h2>
               <span className="text-xs font-mono text-slate-500">
-                ${DISTANCE_RATE_PER_MILE.toFixed(2)}/mi · ${TIME_RATE_PER_MIN.toFixed(2)}/min · 0% card fee
+                ${IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi (≤{SERVICE_RADIUS_MILES} mi) · ${OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi (&gt;{SERVICE_RADIUS_MILES} mi) · ${TIME_RATE_PER_MIN.toFixed(2)}/min · 0% card fee
               </span>
             </div>
 
@@ -3071,12 +3474,12 @@ export const RiderView: React.FC<RiderViewProps> = ({
               </div>
             </div>
 
-            {/* Section 7.0 Req 18: GPS Address Entry using House Number, Street, and ZIP Code */}
+            {/* PERMANENT SETTING: Single-line Pickup Address & Single-line Destination entry (never split house # and ZIP) */}
             <div className="space-y-3">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-bold text-slate-700">
-                    Pickup Address — Located by GPS (House #, Street, and ZIP Code)
+                    Pickup Address
                   </label>
                   <button
                     type="button"
@@ -3089,54 +3492,24 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </button>
                 </div>
                 <div className="relative">
-                  <div className="grid grid-cols-12 gap-2">
+                  <div className="flex items-center gap-2">
                     <input
                       type="text"
-                      autoComplete="off"
-                      value={pickupHouse}
+                      required
+                      autoComplete="street-address"
+                      value={pickupAddress}
                       onFocus={() => setPickupShowSuggestions(true)}
                       onBlur={() => window.setTimeout(() => setPickupShowSuggestions(false), 180)}
-                      onChange={(e) =>
-                        handlePickupPartChange(e.target.value, pickupStreet, pickupZip)
-                      }
-                      placeholder="House #"
-                      aria-label="Pickup House Number"
-                      className="col-span-3 sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      required={!pickupAddress.trim()}
-                      autoComplete="off"
-                      value={pickupStreet}
-                      onFocus={() => setPickupShowSuggestions(true)}
-                      onBlur={() => window.setTimeout(() => setPickupShowSuggestions(false), 180)}
-                      onChange={(e) =>
-                        handlePickupPartChange(pickupHouse, e.target.value, pickupZip)
-                      }
-                      placeholder="Street Name"
-                      aria-label="Pickup Street Name"
-                      className="col-span-9 sm:col-span-5 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      maxLength={10}
-                      value={pickupZip}
-                      onFocus={() => setPickupShowSuggestions(true)}
-                      onBlur={() => window.setTimeout(() => setPickupShowSuggestions(false), 180)}
-                      onChange={(e) =>
-                        handlePickupPartChange(pickupHouse, pickupStreet, e.target.value)
-                      }
-                      placeholder="ZIP Code"
-                      aria-label="Pickup ZIP Code"
-                      className="col-span-6 sm:col-span-3 rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      onChange={(e) => handlePickupInputChange(e.target.value)}
+                      placeholder="Enter pickup address, place, or ZIP (e.g., 123 Main St, Mansfield, OH 44902)"
+                      aria-label="Pickup Address"
+                      className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                     <button
                       type="button"
                       disabled={pickupLocating || !pickupAddress.trim()}
                       onClick={handleLocatePickupByAddress}
-                      className="col-span-6 sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
                       <Search className="h-3.5 w-3.5" />
                       {pickupLocating ? 'GPS...' : 'GPS Locate'}
@@ -3311,62 +3684,50 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 )}
               </div>
 
-              {/* Multi-Stop Inputs (GPS located by House #, Street, ZIP) */}
+              {/* Multi-Destination / Stop Inputs (Single-Line Address Entry) */}
               {stops.map((stopVal, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={stopVal}
-                    onChange={(e) => {
-                      const next = [...stops];
-                      next[idx] = e.target.value;
-                      setStops(next);
-                    }}
-                    placeholder={`Stop ${idx + 1}: House #, Street, and ZIP (5 min free, then $0.75/min wait)`}
-                    className="flex-1 rounded-xl border border-amber-300 bg-amber-50/40 px-3.5 py-2 text-sm"
-                  />
-                  <button
-                    type="button"
-                    disabled={!stopVal.trim()}
-                    onClick={() => void handleLocateStopByGps(idx)}
-                    className="rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-2 text-[11px] font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                  >
-                    GPS
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStops(stops.filter((_, i) => i !== idx))}
-                    className="rounded-xl border border-slate-200 p-2 text-slate-500 hover:bg-red-50 hover:text-red-600 cursor-pointer"
-                    aria-label="Remove stop"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                <div key={idx} className="space-y-1">
+                  <div className="text-[11px] font-bold text-amber-900">
+                    Destination {idx + 1} (Stop {idx + 1} · 5 min free wait, then $0.75/min)
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={stopVal}
+                      onChange={(e) => {
+                        const next = [...stops];
+                        next[idx] = e.target.value;
+                        setStops(next);
+                      }}
+                      placeholder={`Enter Destination ${idx + 1} address, place, or ZIP`}
+                      className="flex-1 rounded-xl border border-amber-300 bg-amber-50/40 px-3.5 py-2 text-sm"
+                    />
+                    <button
+                      type="button"
+                      disabled={!stopVal.trim()}
+                      onClick={() => void handleLocateStopByGps(idx)}
+                      className="rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-2 text-[11px] font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    >
+                      GPS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStops(stops.filter((_, i) => i !== idx))}
+                      className="rounded-xl border border-slate-200 p-2 text-slate-500 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                      aria-label="Remove destination"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
               ))}
-
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setStops([...stops, ''])}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-700 hover:text-blue-800 cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Add Intermediate Stop ($0.75/min after 5 free min)
-                </button>
-                <button
-                  type="button"
-                  onClick={handleAddPhoneGpsAsStop}
-                  className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-100 cursor-pointer"
-                >
-                  <Crosshair className="h-3 w-3" />
-                  Add My GPS Location as Stop
-                </button>
-              </div>
 
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-bold text-slate-700">
-                    Destination / Drop-Off Address — Located by GPS (House #, Street, and ZIP Code)
+                    {stops.length > 0
+                      ? `Destination ${stops.length + 1} (Final Drop-Off)`
+                      : 'Destination / Drop-Off Address'}
                   </label>
                   <button
                     type="button"
@@ -3379,54 +3740,29 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </button>
                 </div>
                 <div className="relative">
-                  <div className="grid grid-cols-12 gap-2">
+                  <div className="flex items-center gap-2">
                     <input
+                      ref={dropoffStreetInputRef}
                       type="text"
-                      autoComplete="off"
-                      value={dropoffHouse}
+                      required
+                      autoComplete="street-address"
+                      value={dropoffAddress}
                       onFocus={() => setDropoffShowSuggestions(true)}
                       onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
-                      onChange={(e) =>
-                        handleDropoffPartChange(e.target.value, dropoffStreet, dropoffZip)
+                      onChange={(e) => handleDropoffInputChange(e.target.value)}
+                      placeholder={
+                        stops.length > 0
+                          ? `Enter Destination ${stops.length + 1} address, place, or ZIP`
+                          : 'Enter destination address, business, airport, or ZIP'
                       }
-                      placeholder="House #"
-                      aria-label="Destination House Number"
-                      className="col-span-3 sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      required={!dropoffAddress.trim()}
-                      autoComplete="off"
-                      value={dropoffStreet}
-                      onFocus={() => setDropoffShowSuggestions(true)}
-                      onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
-                      onChange={(e) =>
-                        handleDropoffPartChange(dropoffHouse, e.target.value, dropoffZip)
-                      }
-                      placeholder="Street Name"
-                      aria-label="Destination Street Name"
-                      className="col-span-9 sm:col-span-5 rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      maxLength={10}
-                      value={dropoffZip}
-                      onFocus={() => setDropoffShowSuggestions(true)}
-                      onBlur={() => window.setTimeout(() => setDropoffShowSuggestions(false), 180)}
-                      onChange={(e) =>
-                        handleDropoffPartChange(dropoffHouse, dropoffStreet, e.target.value)
-                      }
-                      placeholder="ZIP Code"
-                      aria-label="Destination ZIP Code"
-                      className="col-span-6 sm:col-span-3 rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      aria-label="Destination Address"
+                      className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                     <button
                       type="button"
                       disabled={dropoffLocating || !dropoffAddress.trim()}
                       onClick={handleLocateDropoff}
-                      className="col-span-6 sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2.5 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
                       <Search className="h-3.5 w-3.5" />
                       {dropoffLocating ? 'GPS...' : 'GPS Locate'}
@@ -3508,6 +3844,44 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     </div>
                   );
                 })()}
+
+                {/* Add Destination & Round Trip Controls */}
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={stops.length >= 6}
+                    onClick={handleAddDestination}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-extrabold text-blue-900 hover:bg-blue-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-blue-700" />
+                    Add Destination
+                    <span className="font-semibold text-[11px] text-blue-700">
+                      (5 min free wait, then $0.75/min)
+                    </span>
+                  </button>
+                  {hasPickup &&
+                    hasDropoff &&
+                    stops.length < 6 &&
+                    dropoffAddress.trim().toLowerCase() !== pickupAddress.trim().toLowerCase() && (
+                      <button
+                        type="button"
+                        onClick={handleAddReturnToPickup}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-emerald-700" />
+                        Return to Pickup (Round Trip)
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    disabled={stops.length >= 6}
+                    onClick={handleAddPhoneGpsAsStop}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Crosshair className="h-3 w-3 text-blue-700" />
+                    Add My GPS Location
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -3833,7 +4207,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       <strong>BEFORE the driver will head to your destination</strong> (or any
                       stops). <strong>{DRIVER_CASH_LIMIT_NOTICE}</strong> Cash fares are rounded to
                       the nearest whole dollar ($0.50 or more rounds up; $0.49 or less rounds down).
-                      All standard rates ($1.75/mi, $0.60/min, and applicable pickup/drop-off fees)
+                      All standard rates (${IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi within {SERVICE_RADIUS_MILES} mi of Mansfield, ${OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi outside {SERVICE_RADIUS_MILES} mi, ${TIME_RATE_PER_MIN.toFixed(2)}/min, and applicable pickup/drop-off fees)
                       apply. Failure to pay upfront blocks both your account
                       and pickup address until cleared by an Admin.
                     </p>
@@ -4284,15 +4658,65 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       <span>Driver Travel to Pickup (No Per-Mile / Per-Min Charge)</span>
                       <span className="font-mono tabular-nums">$0.00</span>
                     </div>
-                    <div className="flex justify-between text-slate-700">
-                      <span>
-                        Trip Distance ({liveQuote.distanceMiles.toFixed(1)} mi × $
-                        {DISTANCE_RATE_PER_MILE.toFixed(2)}/mi)
-                      </span>
-                      <span className="font-mono font-semibold tabular-nums">
-                        ${liveQuote.baseMileageFee.toFixed(2)}
-                      </span>
-                    </div>
+                    {(liveQuote.inZoneMiles ?? 0) > 0 && (liveQuote.outZoneMiles ?? 0) > 0 ? (
+                      liveQuote.isPickupOutOfRange && !liveQuote.isDropoffOutOfRange ? (
+                        <>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              Outside {SERVICE_RADIUS_MILES}-Mi Radius ({(liveQuote.outZoneMiles ?? 0).toFixed(1)} mi × $
+                              {OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold tabular-nums">
+                              ${(liveQuote.outZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              Last {SERVICE_RADIUS_MILES} Miles Inside Radius ({(liveQuote.inZoneMiles ?? 0).toFixed(1)} mi × $
+                              {IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold tabular-nums">
+                              ${(liveQuote.inZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              First {SERVICE_RADIUS_MILES} Miles Inside Radius ({(liveQuote.inZoneMiles ?? 0).toFixed(1)} mi × $
+                              {IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold tabular-nums">
+                              ${(liveQuote.inZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              Miles Outside {SERVICE_RADIUS_MILES}-Mi Radius ({(liveQuote.outZoneMiles ?? 0).toFixed(1)} mi × $
+                              {OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold tabular-nums">
+                              ${(liveQuote.outZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                        </>
+                      )
+                    ) : (
+                      <div className="flex justify-between text-slate-700">
+                        <span>
+                          Trip Distance ({liveQuote.distanceMiles.toFixed(1)} mi × $
+                          {liveQuote.mileageRatePerMile.toFixed(2)}/mi
+                          {(liveQuote.outZoneMiles ?? 0) > 0
+                            ? ` · outside ${SERVICE_RADIUS_MILES}-mi radius`
+                            : ` · within ${SERVICE_RADIUS_MILES}-mi radius`}
+                          )
+                        </span>
+                        <span className="font-mono font-semibold tabular-nums">
+                          ${liveQuote.baseMileageFee.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between text-slate-700">
                       <span>
                         Trip Time ({liveQuote.durationMinutes} min × ${TIME_RATE_PER_MIN.toFixed(2)}/min)
@@ -4454,9 +4878,30 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
                 <LiveMap
                   drivers={visibleDriversForRider}
-                  pickupPoint={hasPickup ? { ...pickupCoords, address: effectivePickupAddress } : null}
-                  dropoffPoint={hasDropoff ? { ...dropoffCoords, address: dropoffAddress } : null}
-                  originPoint={riderPhoneGps ? { lat: riderPhoneGps.lat, lng: riderPhoneGps.lng } : null}
+                  pickupPoint={
+                    activeRide
+                      ? {
+                          lat: activeRide.pickupLat,
+                          lng: activeRide.pickupLng,
+                          address: activeRide.pickupAddress,
+                        }
+                      : hasPickup
+                        ? { ...pickupCoords, address: effectivePickupAddress }
+                        : null
+                  }
+                  dropoffPoint={
+                    activeRide
+                      ? {
+                          lat: activeRide.dropoffLat,
+                          lng: activeRide.dropoffLng,
+                          address: activeRide.dropoffAddress,
+                        }
+                      : hasDropoff
+                        ? { ...dropoffCoords, address: dropoffAddress }
+                        : null
+                  }
+                  originPoint={null}
+                  activeDriverRoute={activeRideLiveMetrics?.routeOverlay || null}
                   selectedDriverId={selectedDriverId || selectedDriverObj?.userId || null}
                   onSelectDriver={(id) => setSelectedDriverId(id)}
                   navApp={riderOsNavApp}
@@ -4476,12 +4921,21 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
                       {onlineDrivers.map((d) => {
                         const canSeeDriverLoc = d.locationVisible === true;
-                        const leg = canSeeDriverLoc
-                          ? estimateLegMetrics(d.lat, d.lng, pickupCoords.lat, pickupCoords.lng)
-                          : null;
-                        const etaMin = leg
-                          ? leg.minutes + (d.status === 'on_ride' ? 10 : 0)
-                          : null;
+                        const isMyActiveDriver =
+                          Boolean(activeRide && activeRide.driverId === d.userId && activeRideLiveMetrics);
+                        const leg = isMyActiveDriver && activeRideLiveMetrics
+                          ? {
+                              miles: activeRideLiveMetrics.distanceMiles,
+                              minutes: activeRideLiveMetrics.etaMinutes,
+                            }
+                          : canSeeDriverLoc
+                            ? estimateLegMetrics(d.lat, d.lng, pickupCoords.lat, pickupCoords.lng)
+                            : null;
+                        const etaMin = isMyActiveDriver && activeRideLiveMetrics
+                          ? activeRideLiveMetrics.etaMinutes
+                          : leg
+                            ? leg.minutes + (d.status === 'on_ride' ? 10 : 0)
+                            : null;
                         const isPicked = selectedDriverId === d.userId;
                         const isPref = !isGuestMode && currentRider?.preferredDriverId === d.userId;
 
@@ -4625,10 +5079,19 @@ export const RiderView: React.FC<RiderViewProps> = ({
           pickupDistanceFromMansfield: cancelConfirmRide.pickupDistanceFromMansfield,
           distanceMiles: cancelConfirmRide.distanceMiles,
           durationMinutes: cancelConfirmRide.durationMinutes,
+          baseMileageFee: cancelConfirmRide.baseMileageFee,
+          isPickupOutOfRange: cancelConfirmRide.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES,
           estimatedTotalFare: calculateEstimatedTripFare(
             cancelConfirmRide.distanceMiles,
-            cancelConfirmRide.durationMinutes
+            cancelConfirmRide.durationMinutes,
+            {
+              baseMileageFee: cancelConfirmRide.baseMileageFee,
+              isOutOfZone:
+                cancelConfirmRide.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES ||
+                cancelConfirmRide.dropoffDistanceFromMansfield > SERVICE_RADIUS_MILES,
+            }
           ),
+          totalFare: cancelConfirmRide.totalFare,
         });
 
         return (
@@ -4639,15 +5102,15 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 <div className="space-y-1.5">
                   <h3 className="text-base font-extrabold text-red-900">
                     {isMidRide
-                      ? 'Warning: Active Ride In Progress — $50.00 Charge'
+                      ? `Warning: Active Ride In Progress — 50% Fee ($${preview.cancelFee.toFixed(2)})`
                       : 'Cancellation Fee Warning'}
                   </h3>
                   {isMidRide ? (
                     <p className="text-xs font-semibold text-red-900 leading-relaxed">
-                      You are currently in an <strong>active ride</strong>. Cancelling during the
-                      ride to avoid paying will immediately charge you{' '}
-                      <strong>${MID_RIDE_CANCEL_FEE.toFixed(2)}</strong> and alert your driver to
-                      pull over safely.
+                      You are currently in an <strong>active ride</strong>. Cancelling mid-ride will
+                      immediately alert your driver to drop you where you are, and you are still
+                      charged a <strong>50% cancellation fee (${preview.cancelFee.toFixed(2)})</strong>{' '}
+                      to your credit card or from the cash accepted upfront.
                     </p>
                   ) : preview.cancelFee > 0 ? (
                     <p className="text-xs font-semibold text-slate-800 leading-relaxed">
@@ -4662,7 +5125,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       No cancellation fee applies right now (before dispatch or within 5 minutes of
                       driver acceptance). Please note that cancelling more than 5 minutes after
                       dispatch charges $10 / $20 / $35 depending on distance, 90% after arrival, and
-                      $50 during an active ride.
+                      50% of the ride fare during an active ride.
                     </p>
                   )}
                 </div>

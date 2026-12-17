@@ -855,5 +855,232 @@ service cloud.firestore {
 
       allow delete: if isVerified() && isValidId(rideId) && isAdmin();
     }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINT: DeletedAccountTombstone
+    // =========================================================================
+    function isValidDeletedAccountTombstone(data, tombstoneId) {
+      return data.keys().hasAll([
+          'tombstoneId',
+          'accountId',
+          'accountType',
+          'phoneDigits',
+          'name',
+          'deletedBy',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'tombstoneId',
+          'accountId',
+          'accountType',
+          'phoneDigits',
+          'name',
+          'deletedBy',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.tombstoneId) &&
+        data.tombstoneId == tombstoneId &&
+        isValidId(data.accountId) &&
+        data.accountType is string &&
+        data.accountType.size() <= 16 &&
+        data.accountType in ['rider', 'staff'] &&
+        data.phoneDigits is string &&
+        data.phoneDigits.size() <= 20 &&
+        data.phoneDigits.matches('^[0-9]*$') &&
+        data.name is string &&
+        data.name.size() <= 120 &&
+        data.deletedBy is string &&
+        data.deletedBy.size() <= 120 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // COLLECTION: /deletedAccounts/{tombstoneId} (Admin-Only Permanent Deletion Tombstones)
+    // =========================================================================
+    match /deletedAccounts/{tombstoneId} {
+      allow get: if isVerified() && isValidId(tombstoneId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(tombstoneId) &&
+        isValidDeletedAccountTombstone(incoming(), tombstoneId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerified() &&
+        isValidId(tombstoneId) &&
+        isValidDeletedAccountTombstone(incoming(), tombstoneId) &&
+        incoming().tombstoneId == existing().tombstoneId &&
+        incoming().accountId == existing().accountId &&
+        incoming().accountType == existing().accountType &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'phoneDigits',
+          'name',
+          'deletedBy',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(tombstoneId) && isAdmin();
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINT: RideLedgerBackup
+    // =========================================================================
+    function isValidRideLedgerKeys(data) {
+      return data.keys().hasAll([
+          'rideId', 'riderId', 'riderName', 'riderPhone', 'isGuest',
+          'isScheduled', 'scheduledFor', 'driverId', 'driverName',
+          'pickupAddress', 'pickupLat', 'pickupLng',
+          'dropoffAddress', 'dropoffLat', 'dropoffLng',
+          'status', 'paymentMethod', 'paymentProvider',
+          'cardLast4', 'cardBrand', 'squarePaymentId', 'squareReceiptUrl',
+          'distanceMiles', 'durationMinutes',
+          'discountType', 'discountAmount', 'tipAmount',
+          'totalFare', 'driverShare', 'companyShare', 'refundAmount',
+          'receiptNumber', 'businessDate', 'bookedAt', 'completedAt',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'rideId', 'riderId', 'riderName', 'riderPhone', 'isGuest',
+          'isScheduled', 'scheduledFor', 'driverId', 'driverName',
+          'pickupAddress', 'pickupLat', 'pickupLng',
+          'dropoffAddress', 'dropoffLat', 'dropoffLng',
+          'status', 'paymentMethod', 'paymentProvider',
+          'cardLast4', 'cardBrand', 'squarePaymentId', 'squareReceiptUrl',
+          'distanceMiles', 'durationMinutes',
+          'discountType', 'discountAmount', 'tipAmount',
+          'totalFare', 'driverShare', 'companyShare', 'refundAmount',
+          'receiptNumber', 'businessDate', 'bookedAt', 'completedAt',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ]);
+    }
+
+    function isValidRideLedgerMeta(data, rideId) {
+      return isValidId(data.rideId) &&
+        data.rideId == rideId &&
+        isValidId(data.riderId) &&
+        data.riderName is string && data.riderName.size() >= 1 && data.riderName.size() <= 120 &&
+        data.riderPhone is string && data.riderPhone.size() <= 32 && data.riderPhone.matches('^[0-9+()\\-\\s]*$') &&
+        data.isGuest is bool &&
+        data.isScheduled is bool &&
+        data.scheduledFor is string && data.scheduledFor.size() <= 40 &&
+        data.driverId is string && data.driverId.size() <= 128 && data.driverId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.driverName is string && data.driverName.size() <= 120 &&
+        data.pickupAddress is string && data.pickupAddress.size() >= 1 && data.pickupAddress.size() <= 240 &&
+        data.pickupLat is number && data.pickupLat >= -90 && data.pickupLat <= 90 &&
+        data.pickupLng is number && data.pickupLng >= -180 && data.pickupLng <= 180 &&
+        data.dropoffAddress is string && data.dropoffAddress.size() >= 1 && data.dropoffAddress.size() <= 240 &&
+        data.dropoffLat is number && data.dropoffLat >= -90 && data.dropoffLat <= 90 &&
+        data.dropoffLng is number && data.dropoffLng >= -180 && data.dropoffLng <= 180;
+    }
+
+    function isValidRideLedgerPaymentAndTotals(data) {
+      return data.status is string && data.status.size() <= 32 &&
+        data.status in ['pending_admin_approval', 'requested', 'accepted', 'queued', 'arrived', 'in_progress', 'at_stop', 'completed', 'cancelled_rider', 'cancelled_driver'] &&
+        data.paymentMethod is string && data.paymentMethod.size() <= 16 && data.paymentMethod in ['card', 'cash'] &&
+        data.paymentProvider is string && data.paymentProvider.size() <= 16 && data.paymentProvider in ['card', 'cash', 'square'] &&
+        data.cardLast4 is string && data.cardLast4.size() <= 4 && data.cardLast4.matches('^[0-9]{0,4}$') &&
+        data.cardBrand is string && data.cardBrand.size() <= 40 &&
+        data.squarePaymentId is string && data.squarePaymentId.size() <= 128 && data.squarePaymentId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.squareReceiptUrl is string && data.squareReceiptUrl.size() <= 500 &&
+        data.distanceMiles is number && data.distanceMiles >= 0 && data.distanceMiles <= 2000 &&
+        data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 2000 &&
+        data.discountType is string && data.discountType.size() <= 32 &&
+        data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 10000 &&
+        data.tipAmount is number && data.tipAmount >= 0 && data.tipAmount <= 10000 &&
+        data.totalFare is number && data.totalFare >= 0 && data.totalFare <= 10000 &&
+        data.driverShare is number && data.driverShare >= 0 && data.driverShare <= 10000 &&
+        data.companyShare is number && data.companyShare >= 0 && data.companyShare <= 10000 &&
+        data.refundAmount is number && data.refundAmount >= 0 && data.refundAmount <= 10000 &&
+        data.receiptNumber is string && data.receiptNumber.size() <= 64 &&
+        data.businessDate is string && data.businessDate.size() <= 20 &&
+        data.bookedAt is string && data.bookedAt.size() <= 40 &&
+        data.completedAt is string && data.completedAt.size() <= 40 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRideLedgerBackup(data, rideId) {
+      return isValidRideLedgerKeys(data) &&
+        isValidRideLedgerMeta(data, rideId) &&
+        isValidRideLedgerPaymentAndTotals(data);
+    }
+
+    // =========================================================================
+    // COLLECTION: /rideLedger/{rideId} (Admin-Only Permanent Ride & Square Ledger Backup)
+    // =========================================================================
+    match /rideLedger/{rideId} {
+      allow get: if isVerified() && isValidId(rideId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(rideId) &&
+        isValidRideLedgerBackup(incoming(), rideId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerified() &&
+        isValidId(rideId) &&
+        isValidRideLedgerBackup(incoming(), rideId) &&
+        incoming().rideId == existing().rideId &&
+        incoming().riderId == existing().riderId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'riderName',
+          'riderPhone',
+          'isGuest',
+          'isScheduled',
+          'scheduledFor',
+          'driverId',
+          'driverName',
+          'pickupAddress',
+          'pickupLat',
+          'pickupLng',
+          'dropoffAddress',
+          'dropoffLat',
+          'dropoffLng',
+          'status',
+          'paymentMethod',
+          'paymentProvider',
+          'cardLast4',
+          'cardBrand',
+          'squarePaymentId',
+          'squareReceiptUrl',
+          'distanceMiles',
+          'durationMinutes',
+          'discountType',
+          'discountAmount',
+          'tipAmount',
+          'totalFare',
+          'driverShare',
+          'companyShare',
+          'refundAmount',
+          'receiptNumber',
+          'businessDate',
+          'bookedAt',
+          'completedAt',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(rideId) && isAdmin();
+    }
   }
 }

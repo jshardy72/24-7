@@ -14,6 +14,8 @@ export const ADMIN_ONLY_ALLOWED_CATEGORIES = [
 export interface AdminIdentityLike {
   id?: string | null;
   name?: string | null;
+  email?: string | null;
+  phone?: string | null;
   role?: string | null;
   adminTitle?: string | null;
   isAlsoDriver?: boolean | number | null;
@@ -21,12 +23,20 @@ export interface AdminIdentityLike {
 }
 
 /**
- * Main Admin Jack Hardy (admin-2).
+ * Main Admin / Owner Jack Hardy (admin-2) — Master Owner Override:
+ * Has unrestricted access to everything across the Admin Portal, overriding normal parameters
+ * (including Driver Payouts, Cash Owed Collection, all tabs, unlimited refunds, overrides, and deletions).
  */
 export function isJackAdmin(user?: AdminIdentityLike | null): boolean {
   if (!user) return false;
   if (user.role !== 'admin' && user.role !== 'co_admin') return false;
   if (user.id === 'admin-2') return true;
+  const email = String(user.email || '').trim().toLowerCase();
+  if (email === 'jshardy72@outlook.com' || email === 'jack.hardy@247ridesmansfield.com') {
+    return true;
+  }
+  const digits = String(user.phone || '').replace(/\D/g, '').slice(-10);
+  if (digits === '6145124390') return true;
   const name = String(user.name || '').trim();
   return /\bjack\b/i.test(name);
 }

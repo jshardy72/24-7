@@ -18,9 +18,9 @@ export const LONG_DISTANCE_PERIMETER_FEE = 15.00;
 export const EXTENDED_PERIMETER_FEE = 25.00;
 
 // Section 2.0: Ride Rates and Other Charges
-export const DISTANCE_RATE_PER_MILE = 1.75;
-export const IN_ZONE_MILEAGE_RATE = 1.75; // Kept for backwards compatibility across imports
-export const OUT_ZONE_MILEAGE_RATE = 1.75; // Kept for backwards compatibility across imports
+export const DISTANCE_RATE_PER_MILE = 1.25; // Default in-zone mileage rate (<= 30 mi from Downtown Mansfield)
+export const IN_ZONE_MILEAGE_RATE = 1.25; // $1.25/mi within 30-mile radius of Downtown Mansfield
+export const OUT_ZONE_MILEAGE_RATE = 1.50; // $1.50/mi outside 30-mile radius of Downtown Mansfield
 export const TIME_RATE_PER_MIN = 0.60;
 export const WAIT_RATE_PER_MIN = 0.75; // Unchanged: $0.75/min after 5 free minutes
 export const FREE_WAIT_MINUTES = 5;
@@ -44,9 +44,10 @@ export const RIDER_CANCEL_FREE_WINDOW_MINUTES = 5;
 export const RIDER_CANCEL_FEE_WITHIN_30_MI = 10.00;
 export const RIDER_CANCEL_FEE_30_TO_45_MI = 20.00;
 export const RIDER_CANCEL_FEE_OVER_45_MI = 35.00;
-export const AFTER_ARRIVAL_CANCEL_RATE = 0.90; // 90% of estimated fare (distance * $1.75 + time * $0.60)
-export const NO_SHOW_FEE_RATE = 0.75; // 75% of estimated fare (distance * $1.75 + time * $0.60)
-export const MID_RIDE_CANCEL_FEE = 50.00; // $50.00 flat (70% Driver / 30% Company)
+export const AFTER_ARRIVAL_CANCEL_RATE = 0.90; // 90% of estimated fare (mileage + time * $0.60)
+export const NO_SHOW_FEE_RATE = 0.75; // 75% of estimated fare (mileage + time * $0.60)
+export const MID_RIDE_CANCEL_RATE = 0.50; // 50% of ride fare (70% Driver / 30% Company)
+export const MID_RIDE_CANCEL_FEE = 50.00; // Legacy flat constant kept for compatibility
 export const NO_CHILD_SEAT_ARRIVAL_FEE = 50.00; // $50.00 flat (70% Driver / 30% Company)
 
 // Legacy constant aliases kept so existing references compile cleanly
@@ -368,12 +369,42 @@ export function split7030(totalDollars: number): { driverShare: number; companyS
 /**
  * Requirement 6 & 8 (Section 3.0):
  * Estimated fare for after-arrival (90%) and no-show (75%) cancellation charges:
- * distanceMiles * $1.75 + durationMinutes * $0.60
+ * mileage ($1.25/mi within 30 mi of Downtown Mansfield, $1.50/mi outside 30 mi) + durationMinutes * $0.60
  */
-export function calculateEstimatedTripFare(distanceMiles: number, durationMinutes: number): number {
+export function calculateEstimatedTripFare(
+  distanceMiles: number,
+  durationMinutes: number,
+  options?: { baseMileageFee?: number | null; isOutOfZone?: boolean }
+): number {
   const safeMiles = Math.max(0, Number.isFinite(distanceMiles) ? distanceMiles : 0);
   const safeMinutes = Math.max(0, Number.isFinite(durationMinutes) ? durationMinutes : 0);
-  return round2(safeMiles * DISTANCE_RATE_PER_MILE + safeMinutes * TIME_RATE_PER_MIN);
+  const mileageFee =
+    typeof options?.baseMileageFee === 'number' &&
+    Number.isFinite(options.baseMileageFee) &&
+    options.baseMileageFee > 0
+      ? options.baseMileageFee
+      : safeMiles * (options?.isOutOfZone ? OUT_ZONE_MILEAGE_RATE : IN_ZONE_MILEAGE_RATE);
+  return round2(mileageFee + safeMinutes * TIME_RATE_PER_MIN);
+}
+
+/**
+ * Splits a trip's total driving miles into:
+ * - First 30 miles at $1.25/mi when pickup or drop-off is within the 30-mile radius of Downtown Mansfield
+ * - Miles after 30 miles at $1.50/mi (and all miles at $1.50/mi if both pickup and drop-off are outside the 30-mile radius)
+ */
+export function splitTripMilesByZone(
+  distanceMiles: number,
+  isPickupOutOfRange: boolean,
+  isDropoffOutOfRange: boolean
+): { inZoneMiles: number; outZoneMiles: number } {
+  const safeMiles = round2(Math.max(0, Number.isFinite(distanceMiles) ? distanceMiles : 0));
+  if (safeMiles === 0) return { inZoneMiles: 0, outZoneMiles: 0 };
+  if (isPickupOutOfRange && isDropoffOutOfRange) {
+    return { inZoneMiles: 0, outZoneMiles: safeMiles };
+  }
+  const inZoneMiles = round2(Math.min(safeMiles, SERVICE_RADIUS_MILES));
+  const outZoneMiles = round2(Math.max(0, safeMiles - inZoneMiles));
+  return { inZoneMiles, outZoneMiles };
 }
 
 /**
@@ -651,7 +682,7 @@ export function getRiderCancellationFeeForDistance(distFromMansfieldMiles: numbe
  *     * >30 up to 45 mi: $15
  *     * >45 mi: $25
  *   (All other pickup/drop-off fees removed immediately.)
- * - Distance rate: $1.75 / mile
+ * - Distance rate: $1.25 / mile within 30-mile radius of Downtown Mansfield; $1.50 / mile outside 30-mile radius
  * - Time rate: $0.60 / minute
  * - Wait time rate: $0.75 / minute (after 5 free minutes)
  * - Booking fee: $0.00 (removed)
@@ -703,9 +734,27 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
   }
 
   distanceMiles = round2(distanceMiles);
-  const baseMileageFee = round2(distanceMiles * DISTANCE_RATE_PER_MILE);
+  const { inZoneMiles, outZoneMiles } = splitTripMilesByZone(
+    distanceMiles,
+    isPickupOutOfRange,
+    isDropoffOutOfRange
+  );
+  const inZoneMileageFee = round2(inZoneMiles * IN_ZONE_MILEAGE_RATE);
+  const outZoneMileageFee = round2(outZoneMiles * OUT_ZONE_MILEAGE_RATE);
+  const baseMileageFee = round2(inZoneMileageFee + outZoneMileageFee);
+  const effectiveMileageRate =
+    outZoneMiles <= 0
+      ? IN_ZONE_MILEAGE_RATE
+      : inZoneMiles <= 0
+        ? OUT_ZONE_MILEAGE_RATE
+        : distanceMiles > 0
+          ? round2(baseMileageFee / distanceMiles)
+          : IN_ZONE_MILEAGE_RATE;
   const baseTimeFee = round2(durationMinutes * TIME_RATE_PER_MIN);
-  const estimatedTripFare = calculateEstimatedTripFare(distanceMiles, durationMinutes);
+  const estimatedTripFare = calculateEstimatedTripFare(distanceMiles, durationMinutes, {
+    baseMileageFee,
+    isOutOfZone: outZoneMiles > 0 && inZoneMiles <= 0,
+  });
 
   // Zero per-minute & zero per-mile charge to pickup (all obsolete pickup/dropoff travel fees removed).
   const pickupDistanceFee = 0;
@@ -773,11 +822,11 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
       dropoffDistanceFromMansfield: dropoffDist,
       isPickupOutOfRange,
       isDropoffOutOfRange,
-      mileageRatePerMile: DISTANCE_RATE_PER_MILE,
-      inZoneMiles: distanceMiles,
-      outZoneMiles: 0,
-      inZoneMileageFee: baseMileageFee,
-      outZoneMileageFee: 0,
+      mileageRatePerMile: effectiveMileageRate,
+      inZoneMiles,
+      outZoneMiles,
+      inZoneMileageFee,
+      outZoneMileageFee,
       baseMileageFee: fixedCustomerPrice,
       baseTimeFee: 0,
       pickupDistanceFee: 0,
@@ -823,8 +872,18 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
 
     const flatFirst30Fee = SENIOR_VETERAN_FLAT_FARE;
     const extraMilesOver30 = round2(Math.max(0, distanceMiles - SENIOR_VETERAN_FLAT_MILES));
-    const extraMileageRatePerMile = round2(DISTANCE_RATE_PER_MILE * SENIOR_VETERAN_AFTER_30_MULTIPLIER);
-    const extraMileageFee = round2(extraMilesOver30 * extraMileageRatePerMile);
+    const inZoneCoveredByFlat = Math.min(inZoneMiles, SENIOR_VETERAN_FLAT_MILES);
+    const remainingFlatMiles = Math.max(0, SENIOR_VETERAN_FLAT_MILES - inZoneCoveredByFlat);
+    const extraInZoneMilesOver30 = round2(Math.max(0, inZoneMiles - inZoneCoveredByFlat));
+    const extraOutZoneMilesOver30 = round2(Math.max(0, outZoneMiles - remainingFlatMiles));
+    const extraMileageFee = round2(
+      extraInZoneMilesOver30 * IN_ZONE_MILEAGE_RATE * SENIOR_VETERAN_AFTER_30_MULTIPLIER +
+        extraOutZoneMilesOver30 * OUT_ZONE_MILEAGE_RATE * SENIOR_VETERAN_AFTER_30_MULTIPLIER
+    );
+    const extraMileageRatePerMile =
+      extraMilesOver30 > 0
+        ? round2(extraMileageFee / extraMilesOver30)
+        : round2(effectiveMileageRate * SENIOR_VETERAN_AFTER_30_MULTIPLIER);
     const discountedOutOfRangeFee =
       outOfRangeFee > 0 ? round2(outOfRangeFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER) : 0;
 
@@ -860,10 +919,10 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
       isPickupOutOfRange,
       isDropoffOutOfRange,
       mileageRatePerMile: extraMileageRatePerMile,
-      inZoneMiles: distanceMiles,
-      outZoneMiles: 0,
-      inZoneMileageFee: baseMileageFee,
-      outZoneMileageFee: 0,
+      inZoneMiles,
+      outZoneMiles,
+      inZoneMileageFee,
+      outZoneMileageFee,
       baseMileageFee: round2(flatFirst30Fee + extraMileageFee),
       baseTimeFee: 0,
       pickupDistanceFee: 0,
@@ -883,8 +942,8 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
       companyAssumedCharityFees: BOOKING_FEE,
       flatFirst30Fee,
       extraMilesOver30,
-      extraInZoneMilesOver30: extraMilesOver30,
-      extraOutZoneMilesOver30: 0,
+      extraInZoneMilesOver30,
+      extraOutZoneMilesOver30,
       extraMileageRatePerMile,
       extraMileageFee,
       subtotalBeforeCardFeeAndTip,
@@ -937,11 +996,11 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
     dropoffDistanceFromMansfield: dropoffDist,
     isPickupOutOfRange,
     isDropoffOutOfRange,
-    mileageRatePerMile: DISTANCE_RATE_PER_MILE,
-    inZoneMiles: distanceMiles,
-    outZoneMiles: 0,
-    inZoneMileageFee: baseMileageFee,
-    outZoneMileageFee: 0,
+    mileageRatePerMile: effectiveMileageRate,
+    inZoneMiles,
+    outZoneMiles,
+    inZoneMileageFee,
+    outZoneMileageFee,
     baseMileageFee,
     baseTimeFee,
     pickupDistanceFee,
@@ -973,8 +1032,8 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
  *     * <= 30 mi from Downtown Mansfield => $10.00
  *     * > 30 to 45 mi => $20.00
  *     * > 45 mi => $35.00
- * - Rider cancels after driver arrives (or asks driver to cancel after arrival) => 90% of estimated fare ($1.75/mi + $0.60/min)
- * - No-Show => 75% of estimated fare ($1.75/mi + $0.60/min)
+ * - Rider cancels after driver arrives (or asks driver to cancel after arrival) => 90% of estimated fare ($1.25/mi ≤30 mi, $1.50/mi >30 mi + $0.60/min)
+ * - No-Show => 75% of estimated fare ($1.25/mi ≤30 mi, $1.50/mi >30 mi + $0.60/min)
  * - Mid-ride cancellation (cancels during active ride to avoid paying) => $50.00
  * - Attempted entry without required car seat => $50.00
  * All of the above split 70% Driver / 30% Company using split7030 (half-cent rounds UP for Driver; Company gets exact remainder).
@@ -996,7 +1055,9 @@ export function calculateCancellationFee(params: {
   outOfRangePickupFee?: number;
   distanceMiles?: number;
   durationMinutes?: number;
+  baseMileageFee?: number;
   estimatedTotalFare: number;
+  totalFare?: number;
   childrenWithoutSeat?: number;
   isVipRide?: boolean;
   isMjsddsRide?: boolean;
@@ -1006,12 +1067,15 @@ export function calculateCancellationFee(params: {
   companyShare: number;
   splitLabel: string;
 } {
-  // Estimated trip fare from $1.75/mi + $0.60/min whenever distance & duration are available
+  // Estimated trip fare from $1.25/mi (<=30 mi) / $1.50/mi (>30 mi) + $0.60/min whenever distance & duration are available
   const estimatedFare =
     typeof params.distanceMiles === 'number' &&
     typeof params.durationMinutes === 'number' &&
     (params.distanceMiles > 0 || params.durationMinutes > 0)
-      ? calculateEstimatedTripFare(params.distanceMiles, params.durationMinutes)
+      ? calculateEstimatedTripFare(params.distanceMiles, params.durationMinutes, {
+          baseMileageFee: params.baseMileageFee,
+          isOutOfZone: params.isPickupOutOfRange,
+        })
       : round2(Math.max(0, Number(params.estimatedTotalFare || 0)));
 
   const build7030 = (total: number, label: string) => {
@@ -1033,9 +1097,14 @@ export function calculateCancellationFee(params: {
     };
   };
 
-  // 1. Mid-ride cancellation (rider cancels during active ride to avoid paying): $50 flat (70/30)
+  // 1. Mid-ride cancellation (rider cancels during active ride): 50% of ride fare (70/30)
   if (params.isMidRide || params.reason === 'rider_cancelled_in_motion') {
-    return build7030(MID_RIDE_CANCEL_FEE, 'Mid-Ride Cancellation Fee ($50.00)');
+    const rideFareBase = round2(Math.max(estimatedFare, Number(params.totalFare || 0)));
+    const fee50 = round2(rideFareBase * MID_RIDE_CANCEL_RATE);
+    return build7030(
+      fee50,
+      `Mid-Ride Cancellation Fee (50% of $${rideFareBase.toFixed(2)} Ride Fare = $${fee50.toFixed(2)})`
+    );
   }
 
   // 2. Driver cancellation reasons

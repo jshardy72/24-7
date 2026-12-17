@@ -841,6 +841,323 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "DeletedAccountTombstone": {
+      "title": "DeletedAccountTombstone",
+      "description": "Permanent admin-only tombstone record for explicitly deleted riders or staff so erased accounts never reappear across container restarts, devices, or app republishes.",
+      "type": "object",
+      "properties": {
+        "tombstoneId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique tombstone ID matching the Firestore document ID."
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Original account ID of the deleted rider or staff member."
+        },
+        "accountType": {
+          "type": "string",
+          "enum": ["rider", "staff"],
+          "description": "Account category that was permanently deleted."
+        },
+        "phoneDigits": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^[0-9]*$",
+          "description": "Normalized last-10 digits of the deleted account phone number."
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display label of the deleted account."
+        },
+        "deletedBy": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Admin name who performed the permanent deletion."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the verified Admin who synced this tombstone."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when tombstone was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when tombstone was updated."
+        }
+      },
+      "required": [
+        "tombstoneId",
+        "accountId",
+        "accountType",
+        "phoneDigits",
+        "name",
+        "deletedBy",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RideLedgerBackup": {
+      "title": "RideLedgerBackup",
+      "description": "Permanent admin-only cloud backup of all rides and Square transactions so paid rides and receipts survive server restarts and app republishes.",
+      "type": "object",
+      "properties": {
+        "rideId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique ride ID matching the Firestore document ID."
+        },
+        "riderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Rider account ID."
+        },
+        "riderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Rider full name."
+        },
+        "riderPhone": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[0-9+()\\-\\s]*$",
+          "description": "Rider phone number."
+        },
+        "isGuest": {
+          "type": "boolean",
+          "description": "Whether booked as guest."
+        },
+        "isScheduled": {
+          "type": "boolean",
+          "description": "Whether ride is scheduled."
+        },
+        "scheduledFor": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Scheduled pickup ISO timestamp or empty string."
+        },
+        "driverId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Assigned driver ID."
+        },
+        "driverName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Assigned driver name."
+        },
+        "pickupAddress": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Pickup address."
+        },
+        "pickupLat": {
+          "type": "number",
+          "description": "Pickup latitude."
+        },
+        "pickupLng": {
+          "type": "number",
+          "description": "Pickup longitude."
+        },
+        "dropoffAddress": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Dropoff address."
+        },
+        "dropoffLat": {
+          "type": "number",
+          "description": "Dropoff latitude."
+        },
+        "dropoffLng": {
+          "type": "number",
+          "description": "Dropoff longitude."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_admin_approval",
+            "requested",
+            "accepted",
+            "queued",
+            "arrived",
+            "in_progress",
+            "at_stop",
+            "completed",
+            "cancelled_rider",
+            "cancelled_driver"
+          ],
+          "description": "Ride lifecycle status."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["card", "cash"],
+          "description": "Payment method."
+        },
+        "paymentProvider": {
+          "type": "string",
+          "enum": ["card", "cash", "square"],
+          "description": "Payment processor provider."
+        },
+        "cardLast4": {
+          "type": "string",
+          "maxLength": 4,
+          "pattern": "^[0-9]{0,4}$",
+          "description": "Masked last 4 digits of card."
+        },
+        "cardBrand": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Card brand label."
+        },
+        "squarePaymentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Square payment ID if charged through Square."
+        },
+        "squareReceiptUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Square receipt URL if available."
+        },
+        "distanceMiles": {
+          "type": "number",
+          "description": "Trip distance in miles."
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Trip duration in minutes."
+        },
+        "discountType": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Applied discount type."
+        },
+        "discountAmount": {
+          "type": "number",
+          "description": "Discount amount in USD."
+        },
+        "tipAmount": {
+          "type": "number",
+          "description": "Tip amount in USD."
+        },
+        "totalFare": {
+          "type": "number",
+          "description": "Total ride fare in USD (including tip)."
+        },
+        "driverShare": {
+          "type": "number",
+          "description": "Driver share in USD."
+        },
+        "companyShare": {
+          "type": "number",
+          "description": "Company share in USD."
+        },
+        "refundAmount": {
+          "type": "number",
+          "description": "Total refunded amount in USD."
+        },
+        "receiptNumber": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Ride receipt number."
+        },
+        "businessDate": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Effective business date (YYYY-MM-DD)."
+        },
+        "bookedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when ride was created."
+        },
+        "completedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when ride completed or cancelled."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the verified Admin who synced this ledger record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud backup record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud backup record was last updated."
+        }
+      },
+      "required": [
+        "rideId",
+        "riderId",
+        "riderName",
+        "riderPhone",
+        "isGuest",
+        "isScheduled",
+        "scheduledFor",
+        "driverId",
+        "driverName",
+        "pickupAddress",
+        "pickupLat",
+        "pickupLng",
+        "dropoffAddress",
+        "dropoffLat",
+        "dropoffLng",
+        "status",
+        "paymentMethod",
+        "paymentProvider",
+        "cardLast4",
+        "cardBrand",
+        "squarePaymentId",
+        "squareReceiptUrl",
+        "distanceMiles",
+        "durationMinutes",
+        "discountType",
+        "discountAmount",
+        "tipAmount",
+        "totalFare",
+        "driverShare",
+        "companyShare",
+        "refundAmount",
+        "receiptNumber",
+        "businessDate",
+        "bookedAt",
+        "completedAt",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -875,6 +1192,14 @@
     "/scheduledRides/{rideId}": {
       "schema": { "$ref": "#/entities/ScheduledRideBackup" },
       "description": "Admin-only permanent cloud backup of scheduled rides so they survive server reboots, resets, and app updates until completed."
+    },
+    "/deletedAccounts/{tombstoneId}": {
+      "schema": { "$ref": "#/entities/DeletedAccountTombstone" },
+      "description": "Admin-only permanent deletion tombstones preventing erased riders or staff from ever reappearing across container restarts or devices."
+    },
+    "/rideLedger/{rideId}": {
+      "schema": { "$ref": "#/entities/RideLedgerBackup" },
+      "description": "Admin-only permanent cloud backup of all rides and Square transactions so paid rides survive server restarts and republishes."
     }
   }
 }

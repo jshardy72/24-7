@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getSessionRequestHeaders } from '../utils/sessionHeaders';
+import {
+  captureDailySafetyTokenFromResponse,
+  getSessionRequestHeaders,
+  hasLocalDailySafetyReceiptForToday,
+  saveDailySafetyReceipt,
+} from '../utils/sessionHeaders';
 import {
   AlertTriangle,
   Calendar,
@@ -28,6 +33,7 @@ import {
   Smartphone,
   Trash2,
   UserCheck,
+  Volume2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -54,9 +60,12 @@ import {
   split7030,
 } from '../shared/pricing';
 import {
+  MID_RIDE_DANGER_ANNOUNCEMENT,
   computeLiveWaitTimer,
   iphoneAlarm,
   launchFreeGoogleMapsDirections,
+  midRideDangerAlarm,
+  playRiderCancelledNotification,
 } from '../utils/alarmAudio';
 import {
   geocodeStreetAndZip,
@@ -68,8 +77,16 @@ import {
 import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
 import { DailySafetyChecklistModal } from './DailySafetyChecklistModal';
+import { DriverWeeklyEarningsChart } from './DriverWeeklyEarningsChart';
 import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
+import { triggerDriverForegroundAlert } from '../hooks/useDriverPhoneForeground';
 import { useFirebase } from '../contexts/FirebaseContext';
+import {
+  readLocalTerminalRides,
+  recordLocalTerminalRide,
+  TERMINAL_RIDES_UPDATED_EVENT,
+  type LocalTerminalRideEntry,
+} from '../utils/terminalRidesStore';
 import { isRideStatusTerminal } from '../shared/pricing';
 
 export interface InMotionCancelAlert {
@@ -77,6 +94,29 @@ export interface InMotionCancelAlert {
   driverId: string;
   riderName: string;
   cancelFee: number;
+  totalFare?: number;
+  paymentMethod?: 'card' | 'cash';
+  paidUpfront?: boolean;
+  isScheduled?: boolean;
+  scheduledFor?: string | null;
+  pickupAddress?: string;
+  dropoffAddress?: string;
+  timestamp: string;
+}
+
+export interface DriverRiderCancelNotice {
+  rideId: string;
+  driverId: string;
+  riderName: string;
+  cancelFee: number;
+  totalFare?: number;
+  paymentMethod?: 'card' | 'cash';
+  paidUpfront?: boolean;
+  isScheduled?: boolean;
+  scheduledFor?: string | null;
+  pickupAddress?: string;
+  dropoffAddress?: string;
+  wasStatus?: string;
   timestamp: string;
 }
 
@@ -86,6 +126,8 @@ interface DriverViewProps {
   authToken: string;
   inMotionCancelAlert?: InMotionCancelAlert | null;
   onDismissInMotionCancel?: () => void;
+  driverRiderCancelNotice?: DriverRiderCancelNotice | null;
+  onDismissDriverRiderCancelNotice?: () => void;
   onSignOut: () => void;
   onRefresh: () => Promise<void>;
   onOpenQR: () => void;
@@ -97,6 +139,8 @@ export const DriverView: React.FC<DriverViewProps> = ({
   authToken,
   inMotionCancelAlert = null,
   onDismissInMotionCancel,
+  driverRiderCancelNotice = null,
+  onDismissDriverRiderCancelNotice,
   onSignOut,
   onRefresh,
   onOpenQR,
@@ -214,10 +258,13 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
   };
 
+  const hasActiveOrQueuedRideRef = useRef(false);
+
   const pushDriverGpsToServer = useCallback(
     async (lat: number, lng: number, force = false) => {
       const now = Date.now();
-      if (!force && now - lastUploadedAtRef.current < 8000) return;
+      const minIntervalMs = hasActiveOrQueuedRideRef.current ? 3000 : 8000;
+      if (!force && now - lastUploadedAtRef.current < minIntervalMs) return;
       lastUploadedAtRef.current = now;
       try {
         await fetch(`/api/drivers/${driver.userId}/location`, {
@@ -252,7 +299,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
 
     let watchId: number | null = null;
-    let wakeLockSentinel: { release?: () => Promise<void> } | null = null;
 
     const handleCoords = (pos: GeolocationPosition, force = false) => {
       const reading: PhoneGpsReading = {
@@ -275,27 +321,24 @@ export const DriverView: React.FC<DriverViewProps> = ({
       // Fallback to interval poll below
     }
 
-    // Request Screen Wake Lock when available to keep background GPS alive while driving
-    const navWithWake = navigator as Navigator & {
-      wakeLock?: { request?: (type: 'screen') => Promise<{ release?: () => Promise<void> }> };
+    // Adaptive silent background heartbeat: 5s while on an active/queued ride so riders see smooth live GPS & ETA, 15s idle
+    let heartbeatTimer: number | null = null;
+    const scheduleNextHeartbeat = () => {
+      const delayMs = hasActiveOrQueuedRideRef.current ? 5000 : 15000;
+      heartbeatTimer = window.setTimeout(() => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => handleCoords(pos, true),
+          () => {},
+          {
+            enableHighAccuracy: true,
+            maximumAge: hasActiveOrQueuedRideRef.current ? 3000 : 10000,
+            timeout: 10000,
+          }
+        );
+        scheduleNextHeartbeat();
+      }, delayMs);
     };
-    if (navWithWake.wakeLock?.request) {
-      navWithWake.wakeLock
-        .request('screen')
-        .then((sentinel) => {
-          wakeLockSentinel = sentinel;
-        })
-        .catch(() => {});
-    }
-
-    // 15-second silent background heartbeat re-sync
-    const heartbeat = window.setInterval(() => {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => handleCoords(pos, true),
-        () => {},
-        { enableHighAccuracy: true, maximumAge: 10000, timeout: 12000 }
-      );
-    }, 15000);
+    scheduleNextHeartbeat();
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -310,11 +353,8 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
     return () => {
       if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-      window.clearInterval(heartbeat);
+      if (heartbeatTimer !== null) window.clearTimeout(heartbeatTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (wakeLockSentinel?.release) {
-        wakeLockSentinel.release().catch(() => {});
-      }
     };
   }, [pushDriverGpsToServer]);
 
@@ -367,21 +407,64 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
   };
 
+  const { isCloudAdminVerified, cloudScheduledRides, saveCloudScheduledRideRecord } = useFirebase();
+  const [localTerminalRides, setLocalTerminalRides] = useState<
+    Record<string, LocalTerminalRideEntry>
+  >(() => readLocalTerminalRides());
+
+  useEffect(() => {
+    const syncLocal = () => setLocalTerminalRides(readLocalTerminalRides());
+    window.addEventListener(TERMINAL_RIDES_UPDATED_EVENT, syncLocal);
+    window.addEventListener('storage', syncLocal);
+    return () => {
+      window.removeEventListener(TERMINAL_RIDES_UPDATED_EVENT, syncLocal);
+      window.removeEventListener('storage', syncLocal);
+    };
+  }, []);
+
+  const cloudTerminalScheduledRideIds = useMemo(() => {
+    const ids = new Set<string>(Object.keys(localTerminalRides));
+    for (const sr of cloudScheduledRides) {
+      if (sr.rideId && isRideStatusTerminal(sr.status)) {
+        ids.add(sr.rideId);
+      }
+    }
+    return ids;
+  }, [cloudScheduledRides, localTerminalRides]);
+
   const activeRide: RideRecord | null = useMemo(
     () =>
       state.rides.find(
         (r) =>
           r.driverId === driver.userId &&
+          !r.completedAt &&
+          !cloudTerminalScheduledRideIds.has(r.id) &&
+          !isScheduledRidePastExpired(r, nowMs) &&
           ['accepted', 'arrived', 'in_progress', 'at_stop'].includes(r.status)
       ) || null,
-    [state.rides, driver.userId]
+    [state.rides, driver.userId, cloudTerminalScheduledRideIds, nowMs]
   );
 
   const queuedRide: RideRecord | null = useMemo(
     () =>
-      state.rides.find((r) => r.driverId === driver.userId && r.status === 'queued') || null,
-    [state.rides, driver.userId]
+      state.rides.find(
+        (r) =>
+          r.driverId === driver.userId &&
+          !r.completedAt &&
+          !cloudTerminalScheduledRideIds.has(r.id) &&
+          !isScheduledRidePastExpired(r, nowMs) &&
+          r.status === 'queued'
+      ) || null,
+    [state.rides, driver.userId, cloudTerminalScheduledRideIds, nowMs]
   );
+
+  const hasActiveOrQueuedRide = Boolean(activeRide || queuedRide);
+  useEffect(() => {
+    hasActiveOrQueuedRideRef.current = hasActiveOrQueuedRide;
+    if (hasActiveOrQueuedRide) {
+      void syncSilentBackgroundGps();
+    }
+  }, [hasActiveOrQueuedRide, syncSilentBackgroundGps]);
 
   const todayRides = useMemo(
     () =>
@@ -394,25 +477,15 @@ export const DriverView: React.FC<DriverViewProps> = ({
     [state.rides, driver.userId, state.businessDate]
   );
 
-  const { cloudScheduledRides } = useFirebase();
-  const cloudTerminalScheduledRideIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const sr of cloudScheduledRides) {
-      if (sr.rideId && isRideStatusTerminal(sr.status)) {
-        ids.add(sr.rideId);
-      }
-    }
-    return ids;
-  }, [cloudScheduledRides]);
-
   const scheduledRides = useMemo(
     () =>
       state.rides
         .filter((r) => {
           if (!r.isScheduled) return false;
           if (['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)) return false;
+          if (r.completedAt) return false;
           if (cloudTerminalScheduledRideIds.has(r.id)) return false;
-          if (r.status === 'requested' && isScheduledRidePastExpired(r, nowMs)) return false;
+          if (isScheduledRidePastExpired(r, nowMs)) return false;
           if (r.driverId === driver.userId || r.requestedDriverId === driver.userId) return true;
           if (r.status !== 'requested' || r.driverId) return false;
           if (!canDriverReceiveRide(driver, r)) return false;
@@ -485,8 +558,17 @@ export const DriverView: React.FC<DriverViewProps> = ({
       ) / 100,
     [pendingManualPayouts]
   );
+  const totalPendingCashOwed = useMemo(
+    () =>
+      Math.round(
+        pendingCashOwedSettlements.reduce((sum, s) => sum + Math.abs(Math.min(0, s.netAmount)), 0) * 100
+      ) / 100,
+    [pendingCashOwedSettlements]
+  );
+  const effectiveSettlementBalance =
+    Math.round((netDailyBalance + totalPendingManualPayout - totalPendingCashOwed) * 100) / 100;
 
-  // Today's Gross Credit vs Cash 70/30 Collection Breakdown (excluding tips)
+  // Today's Gross Credit vs Cash 70/30 Collection Breakdown (with tips)
   const todayCollectionSummary = useMemo(() => {
     const completedToday = todayRides.filter((r) => r.status === 'completed');
     let grossCreditFares = 0;
@@ -510,6 +592,8 @@ export const DriverView: React.FC<DriverViewProps> = ({
     return {
       grossCreditFares: Math.round(grossCreditFares * 100) / 100,
       grossCashFares: Math.round(grossCashFares * 100) / 100,
+      grossCreditTotal: Math.round((grossCreditFares + cardTips) * 100) / 100,
+      grossCashTotal: Math.round((grossCashFares + cashTips) * 100) / 100,
       totalFaresExclTips: Math.round((grossCreditFares + grossCashFares) * 100) / 100,
       cardTips: Math.round(cardTips * 100) / 100,
       cashTips: Math.round(cashTips * 100) / 100,
@@ -583,63 +667,223 @@ export const DriverView: React.FC<DriverViewProps> = ({
     lastRouteSigRef.current = { rideId: activeRide.id, sig };
   }, [activeRide, driver.lat, driver.lng]);
 
-  // Fallback detector for In-Motion Rider Cancellation (complements instant WebSocket event)
-  const prevInMotionRideRef = useRef<{ id: string; riderName: string } | null>(null);
+  // State-based fallback detector for ANY Rider Cancellation of an accepted, queued, arrived, in-progress, or scheduled ride
+  const prevAssignedRidesRef = useRef<Map<string, RideRecord>>(new Map());
+  const notifiedCancelIdsRef = useRef<Set<string>>(new Set());
   const [localInMotionCancel, setLocalInMotionCancel] = useState<InMotionCancelAlert | null>(null);
+  const [localRiderCancelNotice, setLocalRiderCancelNotice] =
+    useState<DriverRiderCancelNotice | null>(null);
 
   useEffect(() => {
-    if (activeRide && (activeRide.status === 'in_progress' || activeRide.status === 'at_stop')) {
-      prevInMotionRideRef.current = { id: activeRide.id, riderName: activeRide.riderName };
-      return;
+    if (inMotionCancelAlert?.rideId) {
+      notifiedCancelIdsRef.current.add(inMotionCancelAlert.rideId);
     }
-    const prev = prevInMotionRideRef.current;
-    if (prev) {
-      const cancelledMatch = state.rides.find(
-        (r) =>
-          r.id === prev.id &&
-          r.status === 'cancelled_rider' &&
-          r.cancelReason === 'rider_cancelled_in_motion'
-      );
-      if (cancelledMatch) {
-        setLocalInMotionCancel({
-          rideId: cancelledMatch.id,
-          driverId: driver.userId,
-          riderName: cancelledMatch.riderName || prev.riderName,
-          cancelFee: cancelledMatch.cancelFee,
-          timestamp: cancelledMatch.completedAt || new Date().toISOString(),
-        });
+  }, [inMotionCancelAlert?.rideId]);
+
+  useEffect(() => {
+    if (driverRiderCancelNotice?.rideId) {
+      notifiedCancelIdsRef.current.add(driverRiderCancelNotice.rideId);
+    }
+  }, [driverRiderCancelNotice?.rideId]);
+
+  useEffect(() => {
+    const prevMap = prevAssignedRidesRef.current;
+    if (prevMap.size > 0) {
+      for (const [rideId, prevRide] of prevMap.entries()) {
+        if (notifiedCancelIdsRef.current.has(rideId)) continue;
+        const cancelledMatch = state.rides.find(
+          (r) => r.id === rideId && r.status === 'cancelled_rider'
+        );
+        if (!cancelledMatch) continue;
+        notifiedCancelIdsRef.current.add(rideId);
+
+        const wasMidRide =
+          cancelledMatch.cancelReason === 'rider_cancelled_in_motion' ||
+          prevRide.status === 'in_progress' ||
+          prevRide.status === 'at_stop';
+        const paidUpfront =
+          (cancelledMatch.paymentMethod === 'card' && Boolean(cancelledMatch.squarePaymentId)) ||
+          (cancelledMatch.paymentMethod === 'cash' && Boolean(cancelledMatch.cashPaidUpfront));
+
+        if (wasMidRide) {
+          setLocalInMotionCancel({
+            rideId: cancelledMatch.id,
+            driverId: driver.userId,
+            riderName: cancelledMatch.riderName || prevRide.riderName,
+            cancelFee: cancelledMatch.cancelFee,
+            totalFare: cancelledMatch.totalFare || prevRide.totalFare,
+            paymentMethod: cancelledMatch.paymentMethod,
+            paidUpfront,
+            isScheduled: Boolean(cancelledMatch.isScheduled || prevRide.isScheduled),
+            scheduledFor: cancelledMatch.scheduledFor || prevRide.scheduledFor || null,
+            pickupAddress: cancelledMatch.pickupAddress || prevRide.pickupAddress,
+            dropoffAddress: cancelledMatch.dropoffAddress || prevRide.dropoffAddress,
+            timestamp: cancelledMatch.completedAt || new Date().toISOString(),
+          });
+        } else {
+          setLocalRiderCancelNotice({
+            rideId: cancelledMatch.id,
+            driverId: driver.userId,
+            riderName: cancelledMatch.riderName || prevRide.riderName,
+            cancelFee: cancelledMatch.cancelFee,
+            totalFare: cancelledMatch.totalFare || prevRide.totalFare,
+            paymentMethod: cancelledMatch.paymentMethod,
+            paidUpfront,
+            isScheduled: Boolean(cancelledMatch.isScheduled || prevRide.isScheduled),
+            scheduledFor: cancelledMatch.scheduledFor || prevRide.scheduledFor || null,
+            pickupAddress: cancelledMatch.pickupAddress || prevRide.pickupAddress,
+            dropoffAddress: cancelledMatch.dropoffAddress || prevRide.dropoffAddress,
+            wasStatus: prevRide.status,
+            timestamp: cancelledMatch.completedAt || new Date().toISOString(),
+          });
+        }
       }
-      prevInMotionRideRef.current = null;
     }
-  }, [activeRide, state.rides, driver.userId]);
+
+    const nextMap = new Map<string, RideRecord>();
+    for (const r of state.rides) {
+      if (r.driverId === driver.userId && !isRideStatusTerminal(r.status)) {
+        nextMap.set(r.id, r);
+      }
+    }
+    prevAssignedRidesRef.current = nextMap;
+  }, [state.rides, driver.userId]);
 
   const activeInMotionCancel = inMotionCancelAlert || localInMotionCancel;
+  const activeRiderCancelNotice = driverRiderCancelNotice || localRiderCancelNotice;
 
   useEffect(() => {
     if (activeInMotionCancel) {
-      iphoneAlarm.start();
+      midRideDangerAlarm.start();
+      triggerDriverForegroundAlert({
+        title: 'DANGER — RIDER CANCELLED IN MID-RIDE',
+        body: MID_RIDE_DANGER_ANNOUNCEMENT,
+        tag: `247rides-in-motion-cancel-${activeInMotionCancel.rideId}`,
+      });
       return () => {
-        iphoneAlarm.stop();
+        midRideDangerAlarm.stop();
       };
     }
   }, [activeInMotionCancel]);
+
+  useEffect(() => {
+    if (activeRiderCancelNotice && !activeInMotionCancel) {
+      playRiderCancelledNotification(
+        activeRiderCancelNotice.riderName,
+        Boolean(activeRiderCancelNotice.isScheduled)
+      );
+      triggerDriverForegroundAlert({
+        title: activeRiderCancelNotice.isScheduled
+          ? 'SCHEDULED RIDE CANCELLED BY RIDER'
+          : 'RIDE CANCELLED BY RIDER',
+        body: `${activeRiderCancelNotice.riderName} has cancelled their ${activeRiderCancelNotice.isScheduled ? 'scheduled ' : ''}ride.`,
+        tag: `247rides-rider-cancel-${activeRiderCancelNotice.rideId}`,
+      });
+    }
+  }, [activeRiderCancelNotice, activeInMotionCancel]);
+
+  // Sync local same-day 5-point inspection receipt whenever server confirms today's inspection
+  useEffect(() => {
+    if (driver.dailySafetyChecklistCompletedToday && state.businessDate) {
+      saveDailySafetyReceipt(null, {
+        driverId: driver.userId,
+        businessDate: state.businessDate,
+        completedAt: driver.dailySafetyChecklistCompletedAt || new Date().toISOString(),
+      });
+    }
+  }, [
+    driver.userId,
+    driver.dailySafetyChecklistCompletedToday,
+    driver.dailySafetyChecklistCompletedAt,
+    state.businessDate,
+  ]);
+
+  const hasPassedInspectionToday = Boolean(
+    driver.dailySafetyChecklistCompletedToday ||
+      hasLocalDailySafetyReceiptForToday(driver.userId, state.businessDate)
+  );
 
   const callApi = async (url: string, method: string, body?: object, successMsg?: string) => {
     setActionError(null);
     const res = await fetch(url, {
       method,
       credentials: 'same-origin',
-      headers: {
+      headers: getSessionRequestHeaders({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${authToken}`,
-      },
+      }),
       body: body ? JSON.stringify(body) : undefined,
     });
+    captureDailySafetyTokenFromResponse(res);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showToast(data.error || 'Action could not be completed.', true);
-    } else if (successMsg) {
-      showToast(successMsg);
+    } else {
+      // Immediately persist completed/cancelled rides to localStorage & Cloud Firestore
+      // so closing the app or hitting a restarted server can NEVER re-dispatch them.
+      const terminalMatch = url.match(/^\/api\/rides\/([^/]+)\/(complete|cancel-driver)$/);
+      if (terminalMatch) {
+        const targetRideId = decodeURIComponent(terminalMatch[1]);
+        const targetStatus = terminalMatch[2] === 'complete' ? 'completed' : 'cancelled_driver';
+        recordLocalTerminalRide(targetRideId, targetStatus, new Date().toISOString());
+        const targetRide = state.rides.find((r) => r.id === targetRideId);
+        if (targetRide?.isScheduled && isCloudAdminVerified) {
+          try {
+            await saveCloudScheduledRideRecord({
+              rideId: targetRide.id,
+              riderId: targetRide.riderId,
+              riderName: targetRide.riderName,
+              riderPhone: targetRide.riderPhone,
+              isGuest: targetRide.isGuest,
+              driverId: targetRide.driverId || driver.userId,
+              driverName: targetRide.driverName || driver.name,
+              requestedDriverId: targetRide.requestedDriverId || '',
+              pickupAddress: targetRide.pickupAddress,
+              pickupLat: targetRide.pickupLat,
+              pickupLng: targetRide.pickupLng,
+              dropoffAddress: targetRide.dropoffAddress,
+              dropoffLat: targetRide.dropoffLat,
+              dropoffLng: targetRide.dropoffLng,
+              scheduledFor: targetRide.scheduledFor || targetRide.createdAt,
+              scheduledAccepted: Boolean(targetRide.scheduledAccepted),
+              scheduledAcceptedAt: targetRide.scheduledAcceptedAt || '',
+              scheduledDispatchLeadMinutes: targetRide.scheduledDispatchLeadMinutes || 30,
+              status: targetStatus,
+              paymentMethod: targetRide.paymentMethod,
+              distanceMiles: targetRide.distanceMiles,
+              durationMinutes: targetRide.durationMinutes,
+              pickupDistanceFromMansfield: targetRide.pickupDistanceFromMansfield,
+              dropoffDistanceFromMansfield: targetRide.dropoffDistanceFromMansfield,
+              baseMileageFee: Number(targetRide.baseMileageFee || 0),
+              baseTimeFee: Number(targetRide.baseTimeFee || 0),
+              pickupZoneFee: Number(targetRide.pickupZoneFee || 0),
+              dropoffZoneFee: Number(targetRide.dropoffZoneFee || 0),
+              needsCarSeat: Boolean(targetRide.needsCarSeat),
+              carSeatFee: Number(targetRide.carSeatFee || 0),
+              outOfRangeFee: Number(targetRide.outOfRangeFee || 0),
+              bookingFee: Number(targetRide.bookingFee || 0),
+              discountType: targetRide.discountType || '',
+              discountAmount: Number(targetRide.discountAmount || 0),
+              tipAmount: Number(targetRide.tipAmount || 0),
+              totalFare: Number(targetRide.totalFare || 0),
+              driverShare: Number(targetRide.driverShare || 0),
+              companyShare: Number(targetRide.companyShare || 0),
+              receiptNumber: targetRide.receiptNumber || '',
+              businessDate: targetRide.businessDate || '',
+              bookedAt: targetRide.createdAt,
+            });
+          } catch {
+            // Local memory + App.tsx sync effect will retry if offline
+          }
+        }
+      }
+      // Immediately push fresh driver GPS coordinate on ride progress actions so Rider gets instant live location & ETA
+      if (/^\/api\/rides\/[^/]+\/(accept|arrived|start|arrive-stop|next-stop)$/.test(url)) {
+        void syncSilentBackgroundGps();
+      }
+      if (successMsg) {
+        showToast(successMsg);
+      }
     }
     await onRefresh();
     return { ok: res.ok, data };
@@ -770,7 +1014,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
             <p className="mt-1 text-xs text-slate-600">
               {driver.vehicleColor} {driver.vehicleYear} {driver.vehicleMake} {driver.vehicleModel}{' '}
               ({driver.licensePlate}) · ★{driver.ratingAvg.toFixed(2)}
-              {driver.dailySafetyChecklistCompletedToday ? ' · 5/5 Inspection Passed' : ''}
+              {hasPassedInspectionToday ? ' · 5/5 Inspection Passed' : ''}
             </p>
           </div>
 
@@ -784,7 +1028,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  if (!driver.dailySafetyChecklistCompletedToday) {
+                  if (!hasPassedInspectionToday) {
                     setChecklistAutoGoAvailable(true);
                     setShowSafetyChecklistModal(true);
                     return;
@@ -803,7 +1047,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Power className="h-4 w-4" />
-                {driver.dailySafetyChecklistCompletedToday
+                {hasPassedInspectionToday
                   ? 'Go Online'
                   : 'Inspect & Go Online'}
               </button>
@@ -831,7 +1075,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  if (!driver.dailySafetyChecklistCompletedToday) {
+                  if (!hasPassedInspectionToday) {
                     setChecklistAutoGoAvailable(true);
                     setShowSafetyChecklistModal(true);
                     return;
@@ -940,7 +1184,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
         </div>
 
         {/* Show 5-Point Vehicle Inspection Strip ONLY when not yet completed today */}
-        {!driver.dailySafetyChecklistCompletedToday && !driver.docsExpiredLocked && (
+        {!hasPassedInspectionToday && !driver.docsExpiredLocked && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950">
             <div className="flex items-center gap-2">
               <ClipboardCheck className="h-4 w-4 shrink-0 text-amber-700" />
@@ -966,46 +1210,158 @@ export const DriverView: React.FC<DriverViewProps> = ({
         )}
       </div>
 
-      {/* URGENT IN-MOTION RIDER CANCELLATION SAFETY ALERT MODAL */}
+      {/* URGENT BLINKING MID-RIDE RIDER CANCELLATION DANGER ALERT + LOUD ALARM & VOICE */}
       {activeInMotionCancel && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-red-950/85 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-fullscreen-flash-driver"
           role="alertdialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-lg rounded-2xl border-4 border-red-400 bg-red-700 p-6 text-white shadow-2xl space-y-4">
+          <div className="w-full max-w-xl rounded-2xl border-4 border-amber-300 bg-red-700 p-6 text-white shadow-2xl space-y-4 animate-warning-flash">
             <div className="flex items-start gap-3">
-              <ShieldAlert className="h-10 w-10 shrink-0 text-amber-300 animate-pulse" />
+              <ShieldAlert className="h-12 w-12 shrink-0 text-amber-300 animate-bounce" />
               <div className="space-y-1">
                 <div className="text-xs font-extrabold uppercase tracking-wider text-amber-200">
-                  URGENT SAFETY NOTICE — RIDE CANCELLED IN MOTION
+                  DANGER ALERT — RIDER CANCELLED IN MID-RIDE
                 </div>
-                <h2 className="text-2xl font-extrabold leading-tight">
-                  STOP SAFELY &amp; LET RIDER OUT
+                <h2 className="text-2xl sm:text-3xl font-extrabold leading-tight uppercase">
+                  DROP RIDER WHERE YOU ARE
                 </h2>
               </div>
             </div>
-            <p className="text-sm font-bold leading-relaxed text-red-50">
-              <strong>{activeInMotionCancel.riderName}</strong> just cancelled the ride while the
-              vehicle was in motion. Please pull over safely as soon as possible and let the rider
-              exit the vehicle.
-            </p>
+
+            <div className="rounded-xl border-2 border-amber-300/90 bg-red-950/90 p-4 space-y-2">
+              <p className="text-base sm:text-lg font-extrabold leading-snug text-white">
+                &ldquo;{MID_RIDE_DANGER_ANNOUNCEMENT}&rdquo;
+              </p>
+              <div className="text-xs font-bold text-amber-200">
+                Rider: <span className="text-white">{activeInMotionCancel.riderName}</span>
+                {activeInMotionCancel.paymentMethod && (
+                  <>
+                    {' • '}Payment:{' '}
+                    <span className="text-white uppercase">
+                      {activeInMotionCancel.paymentMethod === 'card'
+                        ? activeInMotionCancel.paidUpfront
+                          ? 'Credit Card (Paid Upfront)'
+                          : 'Credit Card'
+                        : activeInMotionCancel.paidUpfront
+                          ? 'Cash Accepted Upfront'
+                          : 'Cash'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
             {activeInMotionCancel.cancelFee > 0 && (
-              <div className="rounded-xl bg-red-900/70 border border-red-400/50 px-4 py-2.5 text-xs font-bold text-amber-200">
-                In-motion cancellation fee recorded: $
-                {activeInMotionCancel.cancelFee.toFixed(2)}
+              <div className="rounded-xl bg-amber-400/20 border-2 border-amber-300 px-4 py-3 text-sm font-extrabold text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                <span>50% Mid-Ride Cancellation Fee Charged:</span>
+                <span className="text-lg font-mono text-white">
+                  ${activeInMotionCancel.cancelFee.toFixed(2)}
+                  {activeInMotionCancel.totalFare && activeInMotionCancel.totalFare > 0
+                    ? ` (50% of $${activeInMotionCancel.totalFare.toFixed(2)})`
+                    : ''}
+                </span>
               </div>
             )}
+
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => midRideDangerAlarm.speakOnce()}
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] rounded-xl border-2 border-amber-300 bg-red-950/90 px-4 py-3 text-sm font-extrabold text-amber-200 hover:bg-red-900 cursor-pointer"
+              >
+                <Volume2 className="h-5 w-5" />
+                Replay Loud Announcement
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  midRideDangerAlarm.stop();
+                  setLocalInMotionCancel(null);
+                  onDismissInMotionCancel?.();
+                }}
+                className="flex-1 min-h-[52px] rounded-xl bg-white px-5 py-3 text-sm sm:text-base font-extrabold text-red-900 hover:bg-red-50 shadow-lg cursor-pointer"
+              >
+                Stop Alarm &amp; Acknowledge — Dropped Rider
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ACCEPTED / SCHEDULED RIDE CANCELLED BY RIDER NOTIFICATION MODAL */}
+      {activeRiderCancelNotice && !activeInMotionCancel && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-2xl border-4 border-amber-500 bg-white p-6 text-slate-900 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-10 w-10 shrink-0 text-red-600" />
+              <div className="space-y-1">
+                <div className="text-xs font-extrabold uppercase tracking-wider text-red-700">
+                  {activeRiderCancelNotice.isScheduled
+                    ? 'SCHEDULED RIDE CANCELLED BY RIDER'
+                    : 'RIDE CANCELLED BY RIDER'}
+                </div>
+                <h2 className="text-xl font-extrabold leading-tight text-slate-900">
+                  {activeRiderCancelNotice.riderName} Cancelled{' '}
+                  {activeRiderCancelNotice.isScheduled ? 'Scheduled Ride' : 'the Ride'}
+                </h2>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-1.5 text-sm text-slate-800">
+              <p className="font-bold text-slate-900">
+                The rider has cancelled this{' '}
+                {activeRiderCancelNotice.isScheduled ? 'scheduled ' : ''}ride that you accepted. You
+                do not need to proceed to pickup.
+              </p>
+              {activeRiderCancelNotice.isScheduled && activeRiderCancelNotice.scheduledFor && (
+                <div className="text-xs font-extrabold text-indigo-800">
+                  Scheduled Pickup:{' '}
+                  {new Date(activeRiderCancelNotice.scheduledFor).toLocaleString([], {
+                    weekday: 'short',
+                    month: 'short',
+                    day: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })}
+                </div>
+              )}
+              {activeRiderCancelNotice.pickupAddress && (
+                <div className="text-xs text-slate-700">
+                  <span className="font-bold">Pickup:</span> {activeRiderCancelNotice.pickupAddress}
+                </div>
+              )}
+              {activeRiderCancelNotice.dropoffAddress && (
+                <div className="text-xs text-slate-700">
+                  <span className="font-bold">Dropoff:</span>{' '}
+                  {activeRiderCancelNotice.dropoffAddress}
+                </div>
+              )}
+            </div>
+
+            {activeRiderCancelNotice.cancelFee > 0 && (
+              <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-extrabold text-emerald-900 flex items-center justify-between gap-2">
+                <span>Cancellation Fee Applied:</span>
+                <span className="font-mono text-sm">
+                  ${activeRiderCancelNotice.cancelFee.toFixed(2)}
+                </span>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => {
-                iphoneAlarm.stop();
-                setLocalInMotionCancel(null);
-                onDismissInMotionCancel?.();
+                setLocalRiderCancelNotice(null);
+                onDismissDriverRiderCancelNotice?.();
               }}
-              className="w-full min-h-[48px] rounded-xl bg-white px-5 py-3 text-sm font-extrabold text-red-900 hover:bg-red-50 cursor-pointer"
+              className="w-full min-h-[48px] rounded-xl bg-slate-900 px-5 py-3 text-sm font-extrabold text-white hover:bg-slate-800 cursor-pointer"
             >
-              I Have Stopped Safely &amp; Let Rider Out — Acknowledge
+              OK — Got It
             </button>
           </div>
         </div>
@@ -1252,15 +1608,128 @@ export const DriverView: React.FC<DriverViewProps> = ({
           <DollarSign className="h-4 w-4 shrink-0" />
           <span>Earnings</span>
           <span
-            className={`font-mono text-[11px] font-extrabold tabular-nums ${
-              netDailyBalance >= 0 ? 'text-emerald-700' : 'text-red-700'
+            className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-extrabold tabular-nums ${
+              effectiveSettlementBalance > 0
+                ? 'bg-emerald-600 text-white'
+                : effectiveSettlementBalance < 0
+                  ? 'bg-red-600 text-white'
+                  : 'bg-slate-200 text-slate-700'
             }`}
           >
-            {netDailyBalance >= 0
-              ? `+$${netDailyBalance.toFixed(0)}`
-              : `$${Math.abs(netDailyBalance).toFixed(0)} Owed`}
+            {effectiveSettlementBalance > 0
+              ? `+$${effectiveSettlementBalance.toFixed(2)} Owed`
+              : effectiveSettlementBalance < 0
+                ? `-$${Math.abs(effectiveSettlementBalance).toFixed(2)} Owe`
+                : '$0.00'}
           </span>
         </button>
+      </div>
+
+      {/* Live Cash & Credit Collected + GREEN (Owed to You) / RED (You Owe Admins) Settlement Board */}
+      <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+          {/* Total Cash Collected Today */}
+          <div className="p-3.5 bg-amber-50/40">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-extrabold uppercase tracking-wide text-amber-900">
+                Cash Collected Today
+              </span>
+              <span className="text-[10px] font-bold text-amber-700">
+                30% Due: -${driver.dailyCashCollected.toFixed(2)}
+              </span>
+            </div>
+            <div className="mt-1 font-mono text-xl font-extrabold text-slate-900 tabular-nums">
+              ${todayCollectionSummary.grossCashTotal.toFixed(2)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-600">
+              Fares ${todayCollectionSummary.grossCashFares.toFixed(2)}
+              {todayCollectionSummary.cashTips > 0
+                ? ` · Cash Tips $${todayCollectionSummary.cashTips.toFixed(2)}`
+                : ' · Driver keeps 70% + tips'}
+            </div>
+          </div>
+
+          {/* Total Credit/Card Collected Today */}
+          <div className="p-3.5 bg-slate-50/60">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-extrabold uppercase tracking-wide text-slate-800">
+                Credit Collected Today
+              </span>
+              <span className="text-[10px] font-bold text-emerald-700">
+                Your 70% + Tips: +${(driver.dailyCreditEarned + driver.dailyTips).toFixed(2)}
+              </span>
+            </div>
+            <div className="mt-1 font-mono text-xl font-extrabold text-slate-900 tabular-nums">
+              ${todayCollectionSummary.grossCreditTotal.toFixed(2)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-600">
+              Card Fares ${todayCollectionSummary.grossCreditFares.toFixed(2)} · Card Tips $
+              {driver.dailyTips.toFixed(2)}
+            </div>
+          </div>
+
+          {/* Live Settlement Status — Lights up BRIGHT GREEN if Owed to Driver, BRIGHT RED if Driver Owes Admins */}
+          <div
+            className={`p-3.5 transition-colors ${
+              effectiveSettlementBalance > 0
+                ? 'bg-emerald-600 text-white'
+                : effectiveSettlementBalance < 0
+                  ? 'bg-red-600 text-white'
+                  : 'bg-slate-100 text-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`text-[11px] font-extrabold uppercase tracking-wide ${
+                  effectiveSettlementBalance === 0 ? 'text-slate-600' : 'text-white/95'
+                }`}
+              >
+                {effectiveSettlementBalance > 0
+                  ? 'Owed to You (Payout)'
+                  : effectiveSettlementBalance < 0
+                    ? 'You Owe Admins'
+                    : 'Balance Settled'}
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase ${
+                  effectiveSettlementBalance > 0
+                    ? 'bg-emerald-800/80 text-emerald-50'
+                    : effectiveSettlementBalance < 0
+                      ? 'bg-red-800/80 text-red-50'
+                      : 'bg-slate-200 text-slate-700'
+                }`}
+              >
+                {effectiveSettlementBalance > 0
+                  ? 'Admins Owe You'
+                  : effectiveSettlementBalance < 0
+                    ? 'Cash Due'
+                    : 'Even'}
+              </span>
+            </div>
+            <div className="mt-1 font-mono text-2xl font-extrabold tabular-nums">
+              {effectiveSettlementBalance > 0
+                ? `+$${effectiveSettlementBalance.toFixed(2)}`
+                : effectiveSettlementBalance < 0
+                  ? `-$${Math.abs(effectiveSettlementBalance).toFixed(2)}`
+                  : '$0.00'}
+            </div>
+            <div
+              className={`mt-0.5 text-[11px] font-semibold ${
+                effectiveSettlementBalance === 0 ? 'text-slate-600' : 'text-white/90'
+              }`}
+            >
+              {effectiveSettlementBalance > 0
+                ? totalPendingManualPayout > 0
+                  ? `Today ${netDailyBalance >= 0 ? `+$${netDailyBalance.toFixed(2)}` : `-$${Math.abs(netDailyBalance).toFixed(2)}`} + Prior Pending +$${totalPendingManualPayout.toFixed(2)}`
+                  : 'Admins will pay you this net amount'
+                : effectiveSettlementBalance < 0
+                  ? totalPendingCashOwed > 0
+                    ? `Today ${netDailyBalance >= 0 ? `+$${netDailyBalance.toFixed(2)}` : `-$${Math.abs(netDailyBalance).toFixed(2)}`} + Prior Due -$${totalPendingCashOwed.toFixed(2)}`
+                    : 'Cash owed to Admins at end of shift'
+                  : 'No balance owed either way'}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* SECTION 1: DISPATCH (Simplified Main Driving Screen) */}
@@ -1753,7 +2222,13 @@ export const DriverView: React.FC<DriverViewProps> = ({
               {activeRide.status === 'arrived' && (() => {
                 const estTripFare = calculateEstimatedTripFare(
                   activeRide.distanceMiles,
-                  activeRide.durationMinutes
+                  activeRide.durationMinutes,
+                  {
+                    baseMileageFee: activeRide.baseMileageFee,
+                    isOutOfZone:
+                      activeRide.pickupDistanceFromMansfield > SERVICE_RADIUS_MILES ||
+                      activeRide.dropoffDistanceFromMansfield > SERVICE_RADIUS_MILES,
+                  }
                 );
                 const noShowFee = Math.round(estTripFare * NO_SHOW_FEE_RATE * 100) / 100;
                 const noShowSplit = split7030(noShowFee);
@@ -1809,7 +2284,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
                           Rider NO SHOW — 75% of Estimated Fare (${noShowFee.toFixed(2)})
                         </div>
                         <p className="text-[11px] text-red-900/90 leading-relaxed">
-                          Estimated trip fare ({activeRide.distanceMiles.toFixed(1)} mi × $1.75 +{' '}
+                          Estimated trip fare ({activeRide.distanceMiles.toFixed(1)} mi = ${activeRide.baseMileageFee.toFixed(2)} +{' '}
                           {activeRide.durationMinutes} min × $0.60) ={' '}
                           <strong>${estTripFare.toFixed(2)}</strong>. No-Show charge is{' '}
                           <strong>75% = ${noShowFee.toFixed(2)}</strong> (
@@ -2195,35 +2670,58 @@ export const DriverView: React.FC<DriverViewProps> = ({
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-slate-200 bg-slate-50/70 text-center">
               <div className="p-3">
-                <div className="text-[11px] font-semibold text-slate-500">Credit (+)</div>
-                <div className="mt-0.5 font-mono text-base font-extrabold text-emerald-700 tabular-nums">
-                  +${driver.dailyCreditEarned.toFixed(2)}
+                <div className="text-[11px] font-semibold text-slate-500">Credit Collected</div>
+                <div className="mt-0.5 font-mono text-base font-extrabold text-slate-900 tabular-nums">
+                  ${todayCollectionSummary.grossCreditTotal.toFixed(2)}
+                </div>
+                <div className="text-[10px] font-semibold text-emerald-700">
+                  70% + Tips: +${(driver.dailyCreditEarned + driver.dailyTips).toFixed(2)}
                 </div>
               </div>
               <div className="p-3">
-                <div className="text-[11px] font-semibold text-slate-500">Card Tips (+)</div>
+                <div className="text-[11px] font-semibold text-slate-500">Cash Collected</div>
+                <div className="mt-0.5 font-mono text-base font-extrabold text-slate-900 tabular-nums">
+                  ${todayCollectionSummary.grossCashTotal.toFixed(2)}
+                </div>
+                <div className="text-[10px] font-semibold text-amber-700">
+                  30% Owed: -${driver.dailyCashCollected.toFixed(2)}
+                </div>
+              </div>
+              <div className="p-3">
+                <div className="text-[11px] font-semibold text-slate-500">Card Tips (100%)</div>
                 <div className="mt-0.5 font-mono text-base font-extrabold text-emerald-700 tabular-nums">
                   +${driver.dailyTips.toFixed(2)}
                 </div>
-              </div>
-              <div className="p-3">
-                <div className="text-[11px] font-semibold text-slate-500">Cash Owed (−)</div>
-                <div className="mt-0.5 font-mono text-base font-extrabold text-amber-700 tabular-nums">
-                  -${driver.dailyCashCollected.toFixed(2)}
+                <div className="text-[10px] font-semibold text-slate-500">
+                  70% Credit: +${driver.dailyCreditEarned.toFixed(2)}
                 </div>
               </div>
-              <div className="p-3">
-                <div className="text-[11px] font-semibold text-slate-500">
-                  {netDailyBalance >= 0 ? 'Driver Payout' : 'Owed to Company'}
-                </div>
+              <div
+                className={`p-3 ${
+                  effectiveSettlementBalance > 0
+                    ? 'bg-emerald-600 text-white'
+                    : effectiveSettlementBalance < 0
+                      ? 'bg-red-600 text-white'
+                      : 'bg-slate-100 text-slate-700'
+                }`}
+              >
                 <div
-                  className={`mt-0.5 font-mono text-base font-extrabold tabular-nums ${
-                    netDailyBalance >= 0 ? 'text-blue-700' : 'text-red-700'
+                  className={`text-[11px] font-bold uppercase ${
+                    effectiveSettlementBalance === 0 ? 'text-slate-500' : 'text-white/95'
                   }`}
                 >
-                  {netDailyBalance >= 0
-                    ? `+$${netDailyBalance.toFixed(2)}`
-                    : `$${Math.abs(netDailyBalance).toFixed(2)} Owed`}
+                  {effectiveSettlementBalance > 0
+                    ? 'Owed to You'
+                    : effectiveSettlementBalance < 0
+                      ? 'You Owe Admins'
+                      : 'Settled / Even'}
+                </div>
+                <div className="mt-0.5 font-mono text-base font-extrabold tabular-nums">
+                  {effectiveSettlementBalance > 0
+                    ? `+$${effectiveSettlementBalance.toFixed(2)}`
+                    : effectiveSettlementBalance < 0
+                      ? `-$${Math.abs(effectiveSettlementBalance).toFixed(2)}`
+                      : '$0.00'}
                 </div>
               </div>
             </div>
@@ -2383,8 +2881,14 @@ export const DriverView: React.FC<DriverViewProps> = ({
       </div>
       )}
 
-      {/* SECTION 2: EARNINGS (Full Daily Log & Manual Payouts) */}
+      {/* SECTION 2: EARNINGS (Weekly Visual Breakdown + Full Daily Log & Checkout) */}
       {driverSection === 'earnings' && (
+        <div className="space-y-5">
+          <DriverWeeklyEarningsChart
+            driverId={driver.userId}
+            businessDate={state.businessDate}
+            rides={state.rides}
+          />
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
             <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -2416,51 +2920,74 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     Card Tips, you pay the difference to Admins in cash at end of day.
                   </p>
                 </div>
-                {(netDailyBalance > 0 || totalPendingManualPayout > 0) && (
-                  <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-right shrink-0">
-                    <div className="text-[10px] font-bold uppercase tracking-wide text-blue-800">
-                      Total Owed to You (Manual Payout)
+                {effectiveSettlementBalance > 0 ? (
+                  <div className="rounded-xl border-2 border-emerald-700 bg-emerald-600 px-4 py-2.5 text-right text-white shrink-0 shadow-xs">
+                    <div className="text-[10px] font-extrabold uppercase tracking-wide text-emerald-50">
+                      Owed to You (Manual Payout)
                     </div>
-                    <div className="font-mono text-lg font-extrabold text-blue-700 tabular-nums">
-                      +${(Math.max(0, netDailyBalance) + totalPendingManualPayout).toFixed(2)}
+                    <div className="font-mono text-xl font-extrabold tabular-nums">
+                      +${effectiveSettlementBalance.toFixed(2)}
                     </div>
+                  </div>
+                ) : effectiveSettlementBalance < 0 ? (
+                  <div className="rounded-xl border-2 border-red-700 bg-red-600 px-4 py-2.5 text-right text-white shrink-0 shadow-xs">
+                    <div className="text-[10px] font-extrabold uppercase tracking-wide text-red-50">
+                      You Owe Admins (Cash Due)
+                    </div>
+                    <div className="font-mono text-xl font-extrabold tabular-nums">
+                      -${Math.abs(effectiveSettlementBalance).toFixed(2)}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-300 bg-slate-100 px-4 py-2.5 text-right text-slate-700 shrink-0">
+                    <div className="text-[10px] font-extrabold uppercase tracking-wide">
+                      Balance Settled
+                    </div>
+                    <div className="font-mono text-xl font-extrabold tabular-nums">$0.00</div>
                   </div>
                 )}
               </div>
 
-              {todayCollectionSummary.totalFaresExclTips > 0 && (
-                <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[11px] grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <div>
-                    <div className="text-slate-500 font-semibold">Gross Credit Collected</div>
-                    <div className="font-mono font-bold text-slate-900 tabular-nums">
-                      ${todayCollectionSummary.grossCreditFares.toFixed(2)}
-                    </div>
+              <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[11px] grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div>
+                  <div className="text-slate-500 font-semibold">Total Credit Collected</div>
+                  <div className="font-mono text-sm font-extrabold text-slate-900 tabular-nums">
+                    ${todayCollectionSummary.grossCreditTotal.toFixed(2)}
                   </div>
-                  <div>
-                    <div className="text-slate-500 font-semibold">Gross Cash Collected</div>
-                    <div className="font-mono font-bold text-slate-900 tabular-nums">
-                      ${todayCollectionSummary.grossCashFares.toFixed(2)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500 font-semibold">Total Fares (Excl. Tips)</div>
-                    <div className="font-mono font-bold text-slate-900 tabular-nums">
-                      ${todayCollectionSummary.totalFaresExclTips.toFixed(2)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500 font-semibold">Company 30% / Driver 70%</div>
-                    <div className="font-mono font-bold text-slate-900 tabular-nums">
-                      ${todayCollectionSummary.totalCompanyShare.toFixed(2)} / $
-                      {(
-                        todayCollectionSummary.totalDriverShare -
-                        todayCollectionSummary.cardTips -
-                        todayCollectionSummary.cashTips
-                      ).toFixed(2)}
-                    </div>
+                  <div className="text-[10px] text-slate-500">
+                    Fares ${todayCollectionSummary.grossCreditFares.toFixed(2)} · Tips $
+                    {todayCollectionSummary.cardTips.toFixed(2)}
                   </div>
                 </div>
-              )}
+                <div>
+                  <div className="text-slate-500 font-semibold">Total Cash Collected</div>
+                  <div className="font-mono text-sm font-extrabold text-slate-900 tabular-nums">
+                    ${todayCollectionSummary.grossCashTotal.toFixed(2)}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    Fares ${todayCollectionSummary.grossCashFares.toFixed(2)} · Tips $
+                    {todayCollectionSummary.cashTips.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-semibold">Total Fares (Excl. Tips)</div>
+                  <div className="font-mono text-sm font-extrabold text-slate-900 tabular-nums">
+                    ${todayCollectionSummary.totalFaresExclTips.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-semibold">Company 30% / Driver 70%</div>
+                  <div className="font-mono text-sm font-extrabold text-slate-900 tabular-nums">
+                    ${todayCollectionSummary.totalCompanyShare.toFixed(2)} / $
+                    {Math.max(
+                      0,
+                      todayCollectionSummary.totalDriverShare -
+                        todayCollectionSummary.cardTips -
+                        todayCollectionSummary.cashTips
+                    ).toFixed(2)}
+                  </div>
+                </div>
+              </div>
 
               {pendingManualPayouts.length > 0 && (
                 <div className="rounded-xl border border-blue-300 bg-blue-50/90 p-3 space-y-1.5 text-xs">
@@ -2565,18 +3092,32 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   -${driver.dailyCashCollected.toFixed(2)}
                 </div>
               </div>
-              <div className="p-3.5">
-                <div className="text-[11px] font-semibold text-slate-500">
-                  {netDailyBalance >= 0 ? 'Owed to Driver (Payout)' : 'Owed to Company (Cash)'}
-                </div>
+              <div
+                className={`p-3.5 ${
+                  netDailyBalance > 0
+                    ? 'bg-emerald-600 text-white'
+                    : netDailyBalance < 0
+                      ? 'bg-red-600 text-white'
+                      : 'bg-slate-100 text-slate-700'
+                }`}
+              >
                 <div
-                  className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${
-                    netDailyBalance >= 0 ? 'text-blue-700' : 'text-red-700'
+                  className={`text-[11px] font-bold uppercase ${
+                    netDailyBalance === 0 ? 'text-slate-500' : 'text-white/95'
                   }`}
                 >
-                  {netDailyBalance >= 0
+                  {netDailyBalance > 0
+                    ? 'Owed to You (Today)'
+                    : netDailyBalance < 0
+                      ? 'You Owe Admins (Today)'
+                      : 'Today Settled'}
+                </div>
+                <div className="mt-0.5 font-mono text-lg font-extrabold tabular-nums">
+                  {netDailyBalance > 0
                     ? `+$${netDailyBalance.toFixed(2)}`
-                    : `$${Math.abs(netDailyBalance).toFixed(2)} Owed`}
+                    : netDailyBalance < 0
+                      ? `-$${Math.abs(netDailyBalance).toFixed(2)}`
+                      : '$0.00'}
                 </div>
               </div>
             </div>
@@ -2816,6 +3357,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
               </table>
             </div>
           </div>
+        </div>
       )}
 
       {/* Scheduled Rides Modal (Opened via Scheduled Rides button) */}

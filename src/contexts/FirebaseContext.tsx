@@ -1,10 +1,11 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -229,6 +230,85 @@ export type SaveCloudScheduledRideInput = Omit<
   'updatedByUid' | 'createdAt' | 'updatedAt' | 'updatedAtMs'
 >;
 
+export interface CloudDeletedAccountTombstone {
+  tombstoneId: string;
+  accountId: string;
+  accountType: 'rider' | 'staff';
+  phoneDigits: string;
+  name: string;
+  deletedBy: string;
+  updatedByUid: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+  updatedAtMs?: number;
+}
+
+export type SaveCloudDeletedAccountInput = {
+  accountId: string;
+  accountType: 'rider' | 'staff';
+  phone?: string;
+  phoneDigits?: string;
+  name?: string;
+  deletedBy?: string;
+};
+
+export interface CloudRideLedgerRecord {
+  rideId: string;
+  riderId: string;
+  riderName: string;
+  riderPhone: string;
+  isGuest: boolean;
+  isScheduled: boolean;
+  scheduledFor: string;
+  driverId: string;
+  driverName: string;
+  pickupAddress: string;
+  pickupLat: number;
+  pickupLng: number;
+  dropoffAddress: string;
+  dropoffLat: number;
+  dropoffLng: number;
+  status:
+    | 'pending_admin_approval'
+    | 'requested'
+    | 'accepted'
+    | 'queued'
+    | 'arrived'
+    | 'in_progress'
+    | 'at_stop'
+    | 'completed'
+    | 'cancelled_rider'
+    | 'cancelled_driver';
+  paymentMethod: 'card' | 'cash';
+  paymentProvider: 'card' | 'cash' | 'square';
+  cardLast4: string;
+  cardBrand: string;
+  squarePaymentId: string;
+  squareReceiptUrl: string;
+  distanceMiles: number;
+  durationMinutes: number;
+  discountType: string;
+  discountAmount: number;
+  tipAmount: number;
+  totalFare: number;
+  driverShare: number;
+  companyShare: number;
+  refundAmount: number;
+  receiptNumber: string;
+  businessDate: string;
+  bookedAt: string;
+  completedAt: string;
+  updatedByUid: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+  updatedAtMs?: number;
+}
+
+export type SaveCloudRideLedgerInput = Omit<
+  CloudRideLedgerRecord,
+  'updatedByUid' | 'createdAt' | 'updatedAt' | 'updatedAtMs'
+>;
+
 interface FirebaseContextValue {
   user: User | null;
   authReady: boolean;
@@ -245,6 +325,10 @@ interface FirebaseContextValue {
   cloudRidersLoaded: boolean;
   cloudScheduledRides: CloudScheduledRideRecord[];
   cloudScheduledRidesLoaded: boolean;
+  cloudDeletedAccounts: CloudDeletedAccountTombstone[];
+  cloudDeletedAccountsLoaded: boolean;
+  cloudRideLedger: CloudRideLedgerRecord[];
+  cloudRideLedgerLoaded: boolean;
   signInWithGoogle: () => Promise<void>;
   signOutFirebase: () => Promise<void>;
   updateWorkspaceRole: (role: 'rider' | 'driver') => Promise<void>;
@@ -262,6 +346,9 @@ interface FirebaseContextValue {
   deleteCloudRiderRecord: (riderId: string) => Promise<boolean>;
   saveCloudScheduledRideRecord: (record: SaveCloudScheduledRideInput) => Promise<boolean>;
   deleteCloudScheduledRideRecord: (rideId: string) => Promise<boolean>;
+  saveCloudDeletedAccountTombstone: (record: SaveCloudDeletedAccountInput) => Promise<boolean>;
+  saveCloudRideLedgerRecord: (record: SaveCloudRideLedgerInput) => Promise<boolean>;
+  deleteCloudRideLedgerRecord: (rideId: string) => Promise<boolean>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -299,6 +386,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudRidersLoaded, setCloudRidersLoaded] = useState(false);
   const [cloudScheduledRides, setCloudScheduledRides] = useState<CloudScheduledRideRecord[]>([]);
   const [cloudScheduledRidesLoaded, setCloudScheduledRidesLoaded] = useState(false);
+  const [cloudDeletedAccounts, setCloudDeletedAccounts] = useState<CloudDeletedAccountTombstone[]>([]);
+  const [cloudDeletedAccountsLoaded, setCloudDeletedAccountsLoaded] = useState(false);
+  const [cloudRideLedger, setCloudRideLedger] = useState<CloudRideLedgerRecord[]>([]);
+  const [cloudRideLedgerLoaded, setCloudRideLedgerLoaded] = useState(false);
+  const scheduledRideWriteQueueRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const rideLedgerWriteQueueRef = useRef<Map<string, Promise<boolean>>>(new Map());
 
   const isCloudAdminVerified = Boolean(
     user && user.emailVerified && user.email?.toLowerCase() === 'jshardy72@outlook.com'
@@ -320,6 +413,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         setCloudRidersLoaded(false);
         setCloudScheduledRides([]);
         setCloudScheduledRidesLoaded(false);
+        setCloudDeletedAccounts([]);
+        setCloudDeletedAccountsLoaded(false);
+        setCloudRideLedger([]);
+        setCloudRideLedgerLoaded(false);
       }
     });
     return () => unsubscribe();
@@ -458,6 +555,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     let unsubStaff: (() => void) | null = null;
     let unsubRiders: (() => void) | null = null;
     let unsubScheduled: (() => void) | null = null;
+    let unsubDeletedAccounts: (() => void) | null = null;
+    let unsubRideLedger: (() => void) | null = null;
     if (isCloudAdminVerified) {
       const readTimestampMs = (ts: unknown): number => {
         if (!ts) return 0;
@@ -536,6 +635,48 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           handleFirestoreError(error, OperationType.LIST, scheduledPath);
         }
       );
+
+      const deletedPath = 'deletedAccounts';
+      unsubDeletedAccounts = onSnapshot(
+        query(collection(db, 'deletedAccounts'), limit(500)),
+        (snap) => {
+          const next: CloudDeletedAccountTombstone[] = snap.docs.map((d) => {
+            const raw = d.data() as CloudDeletedAccountTombstone;
+            return {
+              ...raw,
+              tombstoneId: d.id,
+              updatedAtMs: readTimestampMs(raw.updatedAt) || readTimestampMs(raw.createdAt),
+            };
+          });
+          setCloudDeletedAccounts(next);
+          setCloudDeletedAccountsLoaded(true);
+        },
+        (error) => {
+          setCloudDeletedAccountsLoaded(true);
+          handleFirestoreError(error, OperationType.LIST, deletedPath);
+        }
+      );
+
+      const rideLedgerPath = 'rideLedger';
+      unsubRideLedger = onSnapshot(
+        query(collection(db, 'rideLedger'), limit(500)),
+        (snap) => {
+          const next: CloudRideLedgerRecord[] = snap.docs.map((d) => {
+            const raw = d.data() as CloudRideLedgerRecord;
+            return {
+              ...raw,
+              rideId: d.id,
+              updatedAtMs: readTimestampMs(raw.updatedAt) || readTimestampMs(raw.createdAt),
+            };
+          });
+          setCloudRideLedger(next);
+          setCloudRideLedgerLoaded(true);
+        },
+        (error) => {
+          setCloudRideLedgerLoaded(true);
+          handleFirestoreError(error, OperationType.LIST, rideLedgerPath);
+        }
+      );
     } else {
       setCloudStaffRoster([]);
       setCloudStaffLoaded(false);
@@ -543,6 +684,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setCloudRidersLoaded(false);
       setCloudScheduledRides([]);
       setCloudScheduledRidesLoaded(false);
+      setCloudDeletedAccounts([]);
+      setCloudDeletedAccountsLoaded(false);
+      setCloudRideLedger([]);
+      setCloudRideLedgerLoaded(false);
     }
 
     return () => {
@@ -553,6 +698,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       if (unsubStaff) unsubStaff();
       if (unsubRiders) unsubRiders();
       if (unsubScheduled) unsubScheduled();
+      if (unsubDeletedAccounts) unsubDeletedAccounts();
+      if (unsubRideLedger) unsubRideLedger();
     };
   }, [authReady, user, profileBootstrapped, isCloudAdminVerified]);
 
@@ -1001,43 +1148,105 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
       const path = `scheduledRides/${safeRideId}`;
       const ref = doc(db, 'scheduledRides', safeRideId);
-      try {
-        const existingSnap = await getDoc(ref);
-        if (existingSnap.exists()) {
-          const existingData = existingSnap.data() as Record<string, unknown>;
-          const existingKeys = Object.keys(existingData);
-          const hasOnlyExpectedKeys = existingKeys.every((k) => expectedKeys.has(k));
-          const hasValidImmutableFields =
-            existingData.rideId === safeRideId &&
-            existingData.riderId === safeRiderId &&
-            Boolean(existingData.createdAt);
 
-          if (hasOnlyExpectedKeys && hasValidImmutableFields) {
-            try {
-              await updateDoc(ref, mutableFields);
+      const executeWrite = async (): Promise<boolean> => {
+        try {
+          const existingSnap = await getDoc(ref);
+          if (existingSnap.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const existingKeys = Object.keys(existingData);
+            const hasOnlyExpectedKeys = existingKeys.every((k) => expectedKeys.has(k));
+            const hasAllExpectedKeys = Array.from(expectedKeys).every((k) => k in existingData);
+            const hasValidImmutableFields =
+              existingData.rideId === safeRideId &&
+              existingData.riderId === safeRiderId &&
+              Boolean(existingData.createdAt);
+
+            // Skip redundant write if Firestore already matches all synced fields
+            if (
+              hasOnlyExpectedKeys &&
+              hasAllExpectedKeys &&
+              hasValidImmutableFields &&
+              existingData.status === mutableFields.status &&
+              existingData.driverId === mutableFields.driverId &&
+              existingData.driverName === mutableFields.driverName &&
+              existingData.requestedDriverId === mutableFields.requestedDriverId &&
+              existingData.pickupAddress === mutableFields.pickupAddress &&
+              existingData.dropoffAddress === mutableFields.dropoffAddress &&
+              existingData.scheduledFor === mutableFields.scheduledFor &&
+              Boolean(existingData.scheduledAccepted) === mutableFields.scheduledAccepted &&
+              existingData.scheduledAcceptedAt === mutableFields.scheduledAcceptedAt &&
+              Boolean(existingData.needsCarSeat) === mutableFields.needsCarSeat &&
+              Number(existingData.totalFare ?? 0) === mutableFields.totalFare &&
+              Number(existingData.driverShare ?? 0) === mutableFields.driverShare &&
+              Number(existingData.companyShare ?? 0) === mutableFields.companyShare &&
+              existingData.businessDate === mutableFields.businessDate
+            ) {
               return true;
-            } catch (updateErr) {
-              const code =
-                typeof updateErr === 'object' && updateErr !== null && 'code' in updateErr
-                  ? String((updateErr as { code?: unknown }).code || '')
-                  : '';
-              const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
-              if (!code.includes('permission-denied') && !msg.includes('Missing or insufficient permissions')) {
-                throw updateErr;
+            }
+
+            if (hasOnlyExpectedKeys && hasValidImmutableFields) {
+              try {
+                await updateDoc(ref, mutableFields);
+                return true;
+              } catch (updateErr) {
+                const code =
+                  typeof updateErr === 'object' && updateErr !== null && 'code' in updateErr
+                    ? String((updateErr as { code?: unknown }).code || '')
+                    : '';
+                const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+                if (
+                  !code.includes('permission-denied') &&
+                  !code.includes('not-found') &&
+                  !msg.includes('Missing or insufficient permissions')
+                ) {
+                  throw updateErr;
+                }
+                // Fall through to cleanly recreate legacy/mismatched admin backup doc
               }
-              // Fall through to cleanly recreate legacy/mismatched admin backup doc
+            }
+
+            await deleteDoc(ref);
+            await setDoc(ref, fullCreateDoc);
+          } else {
+            try {
+              await setDoc(ref, fullCreateDoc);
+            } catch (createErr) {
+              // If another tab/device created this doc right before our setDoc, retry as updateDoc
+              const code =
+                typeof createErr === 'object' && createErr !== null && 'code' in createErr
+                  ? String((createErr as { code?: unknown }).code || '')
+                  : '';
+              const msg = createErr instanceof Error ? createErr.message : String(createErr);
+              if (
+                code.includes('permission-denied') ||
+                msg.includes('Missing or insufficient permissions')
+              ) {
+                await updateDoc(ref, mutableFields);
+                return true;
+              }
+              throw createErr;
             }
           }
-
-          await deleteDoc(ref);
-          await setDoc(ref, fullCreateDoc);
-        } else {
-          await setDoc(ref, fullCreateDoc);
+          return true;
+        } catch (error) {
+          console.error('Failed to mirror scheduled ride to Cloud Firestore:', path, error);
+          return false;
         }
-        return true;
-      } catch (error) {
-        console.error('Failed to mirror scheduled ride to Cloud Firestore:', path, error);
-        return false;
+      };
+
+      // Serialize concurrent writes to the same scheduledRides/{rideId} document so two callers
+      // never race on deleteDoc + setDoc (which otherwise triggers an immutable createdAt denial).
+      const previousWrite = scheduledRideWriteQueueRef.current.get(safeRideId);
+      const nextWrite = (previousWrite ? previousWrite.catch(() => false) : Promise.resolve(true))
+        .then(() => executeWrite());
+      scheduledRideWriteQueueRef.current.set(safeRideId, nextWrite);
+      try {
+        return await nextWrite;
+      } finally {
+        if (scheduledRideWriteQueueRef.current.get(safeRideId) === nextWrite) {
+          scheduledRideWriteQueueRef.current.delete(safeRideId);
+        }
       }
     },
     [user, isCloudAdminVerified]
@@ -1053,6 +1262,208 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         return true;
       } catch (error) {
         console.error('Failed to delete scheduled ride record from Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const saveCloudDeletedAccountTombstone = useCallback(
+    async (record: SaveCloudDeletedAccountInput): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeAccountId = sanitizeId(record.accountId);
+      const accountType: 'rider' | 'staff' = record.accountType === 'staff' ? 'staff' : 'rider';
+      const tombstoneId = sanitizeId(`${accountType}_${safeAccountId}`);
+      const rawDigits = String(record.phoneDigits ?? record.phone ?? '').replace(/\D/g, '');
+      const normalizedDigits =
+        rawDigits.length === 11 && rawDigits.startsWith('1') ? rawDigits.slice(1) : rawDigits.slice(-10);
+      const phoneDigits = normalizedDigits.slice(0, 20);
+      const mutableFields = {
+        phoneDigits,
+        name: clampString(record.name || '', 120),
+        deletedBy: clampString(record.deletedBy || 'Admin', 120),
+        updatedByUid: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+      const path = `deletedAccounts/${tombstoneId}`;
+      const ref = doc(db, 'deletedAccounts', tombstoneId);
+      try {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) {
+          const prev = existingSnap.data() as Record<string, unknown>;
+          if (
+            prev.phoneDigits === mutableFields.phoneDigits &&
+            prev.name === mutableFields.name
+          ) {
+            return true;
+          }
+          await updateDoc(ref, mutableFields);
+        } else {
+          await setDoc(ref, {
+            tombstoneId,
+            accountId: safeAccountId,
+            accountType,
+            ...mutableFields,
+            createdAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        console.error('Failed to mirror deleted account tombstone to Cloud Firestore:', path, error);
+        return false;
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const saveCloudRideLedgerRecord = useCallback(
+    async (record: SaveCloudRideLedgerInput): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeRideId = sanitizeId(record.rideId);
+      const safeRiderId = sanitizeId(record.riderId || 'rider-unknown');
+      const allowedStatuses = new Set([
+        'pending_admin_approval',
+        'requested',
+        'accepted',
+        'queued',
+        'arrived',
+        'in_progress',
+        'at_stop',
+        'completed',
+        'cancelled_rider',
+        'cancelled_driver',
+      ]);
+      const clampNum = (v: unknown, min: number, max: number, fallback = 0) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+      };
+      const cleanOptionalId = (val: string) =>
+        String(val || '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, 128);
+
+      const cleanSquareId = cleanOptionalId(record.squarePaymentId || '');
+      const cleanPaymentMethod: 'card' | 'cash' = record.paymentMethod === 'cash' ? 'cash' : 'card';
+      const cleanPaymentProvider: 'card' | 'cash' | 'square' =
+        record.paymentProvider === 'square' || Boolean(cleanSquareId)
+          ? 'square'
+          : cleanPaymentMethod === 'cash'
+            ? 'cash'
+            : 'card';
+
+      const mutableFields = {
+        riderName: clampString(record.riderName || 'Rider', 120) || 'Rider',
+        riderPhone: sanitizePhone(record.riderPhone || ''),
+        isGuest: Boolean(record.isGuest),
+        isScheduled: Boolean(record.isScheduled),
+        scheduledFor: clampString(record.scheduledFor || '', 40),
+        driverId: cleanOptionalId(record.driverId || ''),
+        driverName: clampString(record.driverName || '', 120),
+        pickupAddress: clampString(record.pickupAddress || 'Mansfield Pickup', 240) || 'Mansfield Pickup',
+        pickupLat: clampNum(record.pickupLat, -90, 90, 40.7584),
+        pickupLng: clampNum(record.pickupLng, -180, 180, -82.5154),
+        dropoffAddress: clampString(record.dropoffAddress || 'Mansfield Dropoff', 240) || 'Mansfield Dropoff',
+        dropoffLat: clampNum(record.dropoffLat, -90, 90, 40.7584),
+        dropoffLng: clampNum(record.dropoffLng, -180, 180, -82.5154),
+        status: allowedStatuses.has(record.status) ? record.status : 'requested',
+        paymentMethod: cleanPaymentMethod,
+        paymentProvider: cleanPaymentProvider,
+        cardLast4: String(record.cardLast4 || '').replace(/\D/g, '').slice(-4),
+        cardBrand: clampString(record.cardBrand || '', 40),
+        squarePaymentId: cleanSquareId,
+        squareReceiptUrl: clampString(record.squareReceiptUrl || '', 500),
+        distanceMiles: clampNum(record.distanceMiles, 0, 2000, 0),
+        durationMinutes: clampNum(record.durationMinutes, 0, 2000, 0),
+        discountType: clampString(record.discountType || '', 32),
+        discountAmount: clampNum(record.discountAmount, 0, 10000, 0),
+        tipAmount: clampNum(record.tipAmount, 0, 10000, 0),
+        totalFare: clampNum(record.totalFare, 0, 10000, 0),
+        driverShare: clampNum(record.driverShare, 0, 10000, 0),
+        companyShare: clampNum(record.companyShare, 0, 10000, 0),
+        refundAmount: clampNum(record.refundAmount, 0, 10000, 0),
+        receiptNumber: clampString(record.receiptNumber || '', 64),
+        businessDate: clampString(record.businessDate || '', 20),
+        bookedAt: clampString(record.bookedAt || new Date().toISOString(), 40),
+        completedAt: clampString(record.completedAt || '', 40),
+        updatedByUid: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+
+      const fullCreateDoc = {
+        rideId: safeRideId,
+        riderId: safeRiderId,
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+      };
+
+      const path = `rideLedger/${safeRideId}`;
+      const ref = doc(db, 'rideLedger', safeRideId);
+
+      const executeWrite = async (): Promise<boolean> => {
+        try {
+          const existingSnap = await getDoc(ref);
+          if (existingSnap.exists()) {
+            const prev = existingSnap.data() as Record<string, unknown>;
+            if (
+              prev.status === mutableFields.status &&
+              prev.driverId === mutableFields.driverId &&
+              prev.driverName === mutableFields.driverName &&
+              prev.pickupAddress === mutableFields.pickupAddress &&
+              prev.dropoffAddress === mutableFields.dropoffAddress &&
+              prev.scheduledFor === mutableFields.scheduledFor &&
+              Number(prev.totalFare ?? 0) === mutableFields.totalFare &&
+              Number(prev.tipAmount ?? 0) === mutableFields.tipAmount &&
+              Number(prev.refundAmount ?? 0) === mutableFields.refundAmount &&
+              prev.squarePaymentId === mutableFields.squarePaymentId &&
+              prev.completedAt === mutableFields.completedAt
+            ) {
+              return true;
+            }
+            if (prev.rideId === safeRideId && prev.riderId === safeRiderId && Boolean(prev.createdAt)) {
+              await updateDoc(ref, mutableFields);
+              return true;
+            }
+            await deleteDoc(ref);
+            await setDoc(ref, fullCreateDoc);
+          } else {
+            await setDoc(ref, fullCreateDoc);
+          }
+          return true;
+        } catch (error) {
+          console.error('Failed to mirror ride ledger record to Cloud Firestore:', path, error);
+          return false;
+        }
+      };
+
+      const prevWrite = rideLedgerWriteQueueRef.current.get(safeRideId);
+      const nextWrite = (prevWrite ? prevWrite.catch(() => false) : Promise.resolve(true)).then(() =>
+        executeWrite()
+      );
+      rideLedgerWriteQueueRef.current.set(safeRideId, nextWrite);
+      try {
+        return await nextWrite;
+      } finally {
+        if (rideLedgerWriteQueueRef.current.get(safeRideId) === nextWrite) {
+          rideLedgerWriteQueueRef.current.delete(safeRideId);
+        }
+      }
+    },
+    [user, isCloudAdminVerified]
+  );
+
+  const deleteCloudRideLedgerRecord = useCallback(
+    async (rideId: string): Promise<boolean> => {
+      if (!user || !isCloudAdminVerified) return false;
+      const safeRideId = rideId.replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 128);
+      if (!safeRideId) return false;
+      const path = `rideLedger/${safeRideId}`;
+      try {
+        await deleteDoc(doc(db, 'rideLedger', safeRideId));
+        return true;
+      } catch (error) {
+        console.error('Failed to delete ride ledger record from Cloud Firestore:', path, error);
         return false;
       }
     },
@@ -1077,6 +1488,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         cloudRidersLoaded,
         cloudScheduledRides,
         cloudScheduledRidesLoaded,
+        cloudDeletedAccounts,
+        cloudDeletedAccountsLoaded,
+        cloudRideLedger,
+        cloudRideLedgerLoaded,
         signInWithGoogle,
         signOutFirebase,
         updateWorkspaceRole,
@@ -1090,6 +1505,9 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         deleteCloudRiderRecord,
         saveCloudScheduledRideRecord,
         deleteCloudScheduledRideRecord,
+        saveCloudDeletedAccountTombstone,
+        saveCloudRideLedgerRecord,
+        deleteCloudRideLedgerRecord,
       }}
     >
       {children}

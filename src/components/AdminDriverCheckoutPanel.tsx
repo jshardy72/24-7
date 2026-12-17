@@ -24,9 +24,9 @@ interface AdminDriverCheckoutPanelProps {
   ) => Promise<{ ok: boolean; data?: unknown }>;
 }
 
-type CashCheckoutTarget =
+type CheckoutTarget =
   | {
-      kind: 'driver';
+      kind: 'driver_cash_owed';
       driver: DriverProfile;
       credit: number;
       tips: number;
@@ -35,7 +35,7 @@ type CashCheckoutTarget =
       amountOwed: number;
     }
   | {
-      kind: 'settlement';
+      kind: 'settlement_cash_owed';
       settlement: SettlementRecord;
       amountOwed: number;
     };
@@ -49,7 +49,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 }) => {
   const canAccessCashCheckout = canApproveCashOwedCheckout(activeAdmin);
 
-  const [approvalTarget, setApprovalTarget] = useState<CashCheckoutTarget | null>(null);
+  const [approvalTarget, setApprovalTarget] = useState<CheckoutTarget | null>(null);
   const [approvalChecked, setApprovalChecked] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -92,6 +92,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
       totalTips += row.driver.dailyTips;
       totalCash30 += row.driver.dailyCashCollected;
     }
+
     const pendingCashRequests = cashOwedSettlements.filter((s) => s.status === 'pending').length;
     return {
       owingDriversCount: cashOwedRows.length,
@@ -112,8 +113,8 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
           Restricted Access — Jack Hardy &amp; Mandi Bonnette Only
         </h2>
         <p className="text-xs text-red-800 max-w-md mx-auto">
-          Driver Checkout is strictly for collecting cash owed from drivers and is accessible only
-          by Jack Hardy and Mandi Bonnette.
+          Driver Cash Checkout is accessible only by Jack Hardy and Mandi Bonnette to collect cash
+          owed from drivers.
         </p>
       </div>
     );
@@ -125,7 +126,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
     amountOwed: number
   ) => {
     setApprovalTarget({
-      kind: 'driver',
+      kind: 'driver_cash_owed',
       driver,
       credit: driver.dailyCreditEarned,
       tips: driver.dailyTips,
@@ -139,7 +140,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
   const openSettlementCashCollection = (settlement: SettlementRecord) => {
     setApprovalTarget({
-      kind: 'settlement',
+      kind: 'settlement_cash_owed',
       settlement,
       amountOwed: Math.abs(settlement.netAmount),
     });
@@ -154,11 +155,11 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
     setApprovalNote('');
   };
 
-  const handleConfirmCashCollection = async () => {
+  const handleConfirmAction = async () => {
     if (!approvalTarget || !approvalChecked) return;
     setSubmitting(true);
     try {
-      if (approvalTarget.kind === 'driver') {
+      if (approvalTarget.kind === 'driver_cash_owed') {
         const { driver, amountOwed } = approvalTarget;
         const result = await callAdminApi(
           `/api/admin/drivers/${driver.userId}/reconcile`,
@@ -170,7 +171,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
           `Collected $${amountOwed.toFixed(2)} cash owed from ${driver.name} and cleared balance.`
         );
         if (!result.ok) return;
-      } else {
+      } else if (approvalTarget.kind === 'settlement_cash_owed') {
         const { settlement, amountOwed } = approvalTarget;
         const result = await callAdminApi(
           `/api/admin/settlements/${settlement.id}/mark-paid`,
@@ -192,31 +193,30 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
   return (
     <div className="space-y-6">
-      {/* Header & Strict Jack/Mandi Access Notice */}
+      {/* Header & Access Notice */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
-              <ClipboardCheck className="h-5 w-5 text-red-700" />
-              Driver Checkout — Cash Owed Collection ({businessDate})
+              <ClipboardCheck className="h-5 w-5 text-emerald-700" />
+              Driver Checkout — Cash Out to Admin ({businessDate})
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-              Use this checkout strictly to collect cash owed to the company from drivers whose 30%
-              company cash fare share exceeds their card earnings and card tips (
+              Formula:{' '}
               <strong className="font-mono text-slate-900">
-                Credit Cards + Card Tips − 30% Cash Owed &lt; $0
+                Credit Cards + Card Tips − 30% Cash Owed = Net Balance
               </strong>
-              ). Confirming cash collection clears the driver&apos;s cash owed balance and unlocks
-              their account.
+              . Drivers who collect cash and owe a balance (<strong className="text-red-700">Red −</strong>)
+              cash out directly to Admins (<strong>Jack Hardy &amp; Mandi Bonnette</strong>) below.
             </p>
           </div>
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs space-y-1">
             <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
               <ShieldCheck className="h-4 w-4 text-emerald-700" />
-              Authorized Access Only
+              Cash Owed Collection Access
             </div>
             <div className="text-[11px] text-emerald-900">
-              Restricted to <strong>Jack Hardy</strong> &amp; <strong>Mandi Bonnette</strong>
+              Authorized for Cash Owed Checkout (Jack Hardy &amp; Mandi Bonnette)
             </div>
             <div className="text-[11px] font-bold text-slate-700">
               Signed in as: {activeAdmin.name}
@@ -226,23 +226,14 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
       </div>
 
       {/* Summary KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="rounded-2xl border border-red-200 bg-red-50/50 p-4">
-          <div className="text-xs font-semibold text-red-900">Drivers Owing Cash</div>
-          <div className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
-            {summary.owingDriversCount}
-          </div>
-          <div className="mt-0.5 text-[11px] text-red-800">
-            Out of {drivers.length} active drivers
-          </div>
-        </div>
-        <div className="rounded-2xl border border-red-200 bg-white p-4">
-          <div className="text-xs font-semibold text-slate-600">Total Cash Owed to Collect</div>
+          <div className="text-xs font-semibold text-red-900">Total Cash Owed (Red)</div>
           <div className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
             ${summary.totalCashOwed.toFixed(2)}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            Cash due from drivers to company
+          <div className="mt-0.5 text-[11px] text-red-800">
+            {summary.owingDriversCount} driver{summary.owingDriversCount === 1 ? '' : 's'} owing cash
           </div>
         </div>
         <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4">
@@ -265,25 +256,26 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
         </div>
       </div>
 
-      {/* Main Cash Owed Collection Table */}
+      {/* CASH OWED COLLECTION (JACK HARDY & MANDI BONNETTE) */}
       <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
         <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-extrabold text-slate-900">
-              Drivers Owing Cash ({businessDate})
+              Drivers Owing Cash to Admins ({businessDate})
             </h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Only drivers who currently owe cash to the company appear here for collection.
+              Drivers whose 30% company cash share exceeds their card earnings and card tips appear
+              here in red for cash collection.
             </p>
           </div>
           <span className="font-mono text-[11px] font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg">
-            Credit Cards + Card Tips − 30% Cash Owed = Balance
+            Jack Hardy &amp; Mandi Bonnette
           </span>
         </div>
 
         {cashOwedRows.length === 0 ? (
-          <div className="px-5 py-10 text-center space-y-1.5">
-            <CheckCircle2 className="h-8 w-8 mx-auto text-emerald-600" />
+          <div className="px-5 py-8 text-center space-y-1.5">
+            <CheckCircle2 className="h-7 w-7 mx-auto text-emerald-600" />
             <div className="text-sm font-extrabold text-slate-900">
               No drivers currently owe cash to the company
             </div>
@@ -341,7 +333,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                       <button
                         type="button"
                         onClick={() => openDriverCashCollection(d, net, amountOwed)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3 py-1.5 font-bold text-white hover:bg-red-800 cursor-pointer"
                       >
                         <Unlock className="h-3.5 w-3.5" />
                         Collect Cash (${amountOwed.toFixed(2)})
@@ -437,7 +429,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                         <button
                           type="button"
                           onClick={() => openSettlementCashCollection(s)}
-                          className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                          className="rounded-lg bg-red-700 px-3 py-1.5 font-bold text-white hover:bg-red-800 cursor-pointer"
                         >
                           Confirm Cash Collected
                         </button>
@@ -455,7 +447,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
         </div>
       )}
 
-      {/* Mandatory Cash Collection Confirmation Modal */}
+      {/* Mandatory Confirmation Modal for Cash Owed Collection */}
       {approvalTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
@@ -467,7 +459,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                     Confirm Cash Owed Collection
                   </h3>
                   <p className="text-[11px] text-slate-600">
-                    Collecting Admin: <strong>{activeAdmin.name}</strong>
+                    Approving Admin: <strong>{activeAdmin.name}</strong>
                   </p>
                 </div>
               </div>
@@ -481,7 +473,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
             </div>
 
             <div className="p-5 space-y-4 text-xs">
-              {approvalTarget.kind === 'driver' ? (
+              {approvalTarget.kind === 'driver_cash_owed' && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
                   <div className="flex items-center justify-between font-bold text-slate-900">
                     <span>Driver</span>
@@ -508,7 +500,9 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                     </div>
                   </div>
                 </div>
-              ) : (
+              )}
+
+              {approvalTarget.kind === 'settlement_cash_owed' && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
                   <div className="flex items-center justify-between font-bold text-slate-900">
                     <span>Driver</span>
@@ -537,7 +531,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
-                  Cash Collection Note (Optional)
+                  Approval Note (Optional)
                 </label>
                 <input
                   type="text"
@@ -561,7 +555,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
                   <strong>full cash owed of ${approvalTarget.amountOwed.toFixed(2)}</strong> has
                   been collected in full from{' '}
                   <strong>
-                    {approvalTarget.kind === 'driver'
+                    {approvalTarget.kind === 'driver_cash_owed'
                       ? approvalTarget.driver.name
                       : approvalTarget.settlement.driverName}
                   </strong>{' '}
@@ -572,7 +566,7 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
               {!approvalChecked && (
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
-                  Check the confirmation box above before marking cash collected.
+                  Check the confirmation box above before continuing.
                 </div>
               )}
             </div>
@@ -589,8 +583,8 @@ export const AdminDriverCheckoutPanel: React.FC<AdminDriverCheckoutPanelProps> =
               <button
                 type="button"
                 disabled={!approvalChecked || submitting}
-                onClick={() => void handleConfirmCashCollection()}
-                className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                onClick={() => void handleConfirmAction()}
+                className="rounded-xl bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
                 {submitting ? 'Confirming…' : 'Confirm Cash Collected'}
               </button>

@@ -917,15 +917,65 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                       <span>Driver Travel to Pickup (No Per-Mile / Per-Min Charge)</span>
                       <span className="font-mono">$0.00</span>
                     </div>
-                    <div className="flex justify-between text-slate-700">
-                      <span>
-                        Trip Distance ({quote.distanceMiles.toFixed(1)} mi @ $
-                        {quote.mileageRatePerMile.toFixed(2)}/mi)
-                      </span>
-                      <span className="font-mono font-semibold text-slate-900">
-                        ${quote.baseMileageFee.toFixed(2)}
-                      </span>
-                    </div>
+                    {(quote.inZoneMiles ?? 0) > 0 && (quote.outZoneMiles ?? 0) > 0 ? (
+                      quote.isPickupOutOfRange && !quote.isDropoffOutOfRange ? (
+                        <>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              Outside {SERVICE_RADIUS_MILES}-Mi Radius ({(quote.outZoneMiles ?? 0).toFixed(1)} mi @ $
+                              {OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900">
+                              ${(quote.outZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              Last {SERVICE_RADIUS_MILES} Miles Inside Radius ({(quote.inZoneMiles ?? 0).toFixed(1)} mi @ $
+                              {IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900">
+                              ${(quote.inZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              First {SERVICE_RADIUS_MILES} Miles Inside Radius ({(quote.inZoneMiles ?? 0).toFixed(1)} mi @ $
+                              {IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900">
+                              ${(quote.inZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-slate-700">
+                            <span>
+                              Miles Outside {SERVICE_RADIUS_MILES}-Mi Radius ({(quote.outZoneMiles ?? 0).toFixed(1)} mi @ $
+                              {OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi)
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900">
+                              ${(quote.outZoneMileageFee ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                        </>
+                      )
+                    ) : (
+                      <div className="flex justify-between text-slate-700">
+                        <span>
+                          Trip Distance ({quote.distanceMiles.toFixed(1)} mi @ $
+                          {quote.mileageRatePerMile.toFixed(2)}/mi
+                          {(quote.outZoneMiles ?? 0) > 0
+                            ? ` · outside ${SERVICE_RADIUS_MILES}-mi radius`
+                            : ` · within ${SERVICE_RADIUS_MILES}-mi radius`}
+                          )
+                        </span>
+                        <span className="font-mono font-semibold text-slate-900">
+                          ${quote.baseMileageFee.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between text-slate-700">
                       <span>
                         Trip Time (~{quote.durationMinutes} min @ ${TIME_RATE_PER_MIN.toFixed(2)}/min)
@@ -991,10 +1041,10 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
             </div>
 
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Rates: ${IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi inside {SERVICE_RADIUS_MILES} miles of
-              Downtown Mansfield (${OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi outside {SERVICE_RADIUS_MILES} mi) ·{' '}
+              Rates: ${IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi inside {SERVICE_RADIUS_MILES}-mile radius of
+              Downtown Mansfield (${OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi outside {SERVICE_RADIUS_MILES}-mile radius) ·{' '}
               ${TIME_RATE_PER_MIN.toFixed(2)}/min · 0% card fee.
-              Long-distance fee: $15 (20–45 mi perimeter) or $25 (outside 46-mi perimeter).
+              Pickup/drop-off fees outside {SERVICE_RADIUS_MILES} mi: $15 (&gt;30–45 mi) or $25 (&gt;45 mi).
             </p>
           </div>
         </div>

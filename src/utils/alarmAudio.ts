@@ -73,6 +73,254 @@ class ClassicIphoneAlarmController {
 
 export const iphoneAlarm = new ClassicIphoneAlarmController();
 
+export const MID_RIDE_DANGER_ANNOUNCEMENT =
+  'Danger, the rider has cancelled in mid ride. Drop rider where you are. If they paid upfront, they are charged still for the cancellation fee of 50% of the ride to credit card or from the cash accepted.';
+
+function pickLoudEnglishVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  try {
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices || voices.length === 0) return null;
+    return (
+      voices.find((v) => /en-US/i.test(v.lang) && /Samantha|Google US English|Alex|Aaron|Microsoft/i.test(v.name)) ||
+      voices.find((v) => /en-US/i.test(v.lang)) ||
+      voices.find((v) => /^en/i.test(v.lang)) ||
+      voices[0] ||
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loud emergency danger siren + repeating full-volume spoken announcement
+ * for mid-ride rider cancellations. Interleaves high-volume dual-tone alarm
+ * bursts with loud SpeechSynthesis readouts until acknowledged by the driver.
+ */
+class MidRideDangerAlarmController {
+  private ctx: AudioContext | null = null;
+  private cycleTimer: number | null = null;
+  private speechFallbackTimer: number | null = null;
+  private active = false;
+
+  private ensureContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        this.ctx = new AudioCtx();
+      }
+    }
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  private playLoudDangerSirenBurst() {
+    const ctx = this.ensureContext();
+    if (ctx) {
+      const now = ctx.currentTime;
+      // High-volume urgent dual-tone danger siren (6 rapid alternating blasts)
+      const tones = [
+        { offset: 0.0, freq1: 1120, freq2: 1480 },
+        { offset: 0.18, freq1: 880, freq2: 1180 },
+        { offset: 0.36, freq1: 1120, freq2: 1480 },
+        { offset: 0.54, freq1: 880, freq2: 1180 },
+        { offset: 0.72, freq1: 1200, freq2: 1600 },
+        { offset: 0.90, freq1: 940, freq2: 1260 },
+      ];
+      for (const t of tones) {
+        const osc1 = ctx.createOscillator();
+        const osc2 = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc1.type = 'sawtooth';
+        osc2.type = 'square';
+        osc1.frequency.setValueAtTime(t.freq1, now + t.offset);
+        osc2.frequency.setValueAtTime(t.freq2, now + t.offset);
+        gain.gain.setValueAtTime(0.0001, now + t.offset);
+        gain.gain.linearRampToValueAtTime(0.42, now + t.offset + 0.015);
+        gain.gain.setValueAtTime(0.42, now + t.offset + 0.13);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + t.offset + 0.165);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(ctx.destination);
+        osc1.start(now + t.offset);
+        osc2.start(now + t.offset);
+        osc1.stop(now + t.offset + 0.17);
+        osc2.stop(now + t.offset + 0.17);
+      }
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate([450, 140, 450, 140, 450]);
+      } catch {
+        // Ignore vibration permission errors
+      }
+    }
+  }
+
+  speakOnce(onFinished?: () => void) {
+    if (typeof window === 'undefined') return;
+    const synth = (window as Window & { speechSynthesis?: SpeechSynthesis }).speechSynthesis;
+    if (!synth) {
+      if (onFinished) {
+        this.speechFallbackTimer = window.setTimeout(onFinished, 2400);
+      }
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(MID_RIDE_DANGER_ANNOUNCEMENT);
+      utterance.lang = 'en-US';
+      utterance.volume = 1.0;
+      utterance.rate = 0.96;
+      utterance.pitch = 1.05;
+      const voice = pickLoudEnglishVoice();
+      if (voice) utterance.voice = voice;
+
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (this.speechFallbackTimer !== null) {
+          window.clearTimeout(this.speechFallbackTimer);
+          this.speechFallbackTimer = null;
+        }
+        onFinished?.();
+      };
+      utterance.onend = done;
+      utterance.onerror = done;
+      // Fallback in case browser pauses speechSynthesis onend event
+      this.speechFallbackTimer = window.setTimeout(done, 12500);
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      if (onFinished) {
+        this.speechFallbackTimer = window.setTimeout(onFinished, 2400);
+      }
+    }
+  }
+
+  private runLoopCycle() {
+    if (!this.active) return;
+    this.playLoudDangerSirenBurst();
+    this.cycleTimer = window.setTimeout(() => {
+      if (!this.active) return;
+      this.speakOnce(() => {
+        if (!this.active) return;
+        this.cycleTimer = window.setTimeout(() => {
+          this.runLoopCycle();
+        }, 900);
+      });
+    }, 1150);
+  }
+
+  start() {
+    if (this.active) return;
+    this.active = true;
+    this.runLoopCycle();
+  }
+
+  stop() {
+    this.active = false;
+    if (this.cycleTimer !== null) {
+      window.clearTimeout(this.cycleTimer);
+      this.cycleTimer = null;
+    }
+    if (this.speechFallbackTimer !== null) {
+      window.clearTimeout(this.speechFallbackTimer);
+      this.speechFallbackTimer = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore
+      }
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(0);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
+
+export const midRideDangerAlarm = new MidRideDangerAlarmController();
+
+/**
+ * Attention-getting chime + spoken voice notice when a rider cancels an accepted
+ * regular or scheduled ride (not in mid-ride).
+ */
+export function playRiderCancelledNotification(riderName: string, isScheduled = false) {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime;
+      const notes = [880, 740, 587.33];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        const start = now + idx * 0.16;
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(0.32, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.15);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.16);
+      });
+      window.setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 900);
+    }
+  } catch {
+    // Ignore audio context autoplay limits
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([260, 120, 260]);
+    } catch {
+      // Ignore
+    }
+  }
+
+  if ('speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+      const safeName = (riderName || 'The rider').trim();
+      const text = isScheduled
+        ? `Notice. Rider ${safeName} has cancelled their scheduled ride.`
+        : `Notice. Rider ${safeName} has cancelled the ride.`;
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'en-US';
+      utterance.volume = 1.0;
+      utterance.rate = 0.98;
+      const voice = pickLoudEnglishVoice();
+      if (voice) utterance.voice = voice;
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      // Ignore speech synthesis errors
+    }
+  }
+}
+
 export type MobileDevicePlatform = 'ios' | 'android' | 'desktop';
 export type RideshareTargetPlatform =
   | 'auto'

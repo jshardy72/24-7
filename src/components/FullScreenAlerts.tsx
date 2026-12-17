@@ -14,6 +14,7 @@ import {
   isScheduledRideIn15MinRedispatchWindow,
 } from '../shared/pricing';
 import { computeLiveWaitTimer, iphoneAlarm } from '../utils/alarmAudio';
+import { triggerDriverForegroundAlert } from '../hooks/useDriverPhoneForeground';
 
 interface DriverIncomingFlashProps {
   ride: RideRecord | null;
@@ -42,10 +43,31 @@ export const DriverIncomingFlashOverlay: React.FC<DriverIncomingFlashProps> = ({
     if (ride) {
       setNowMs(Date.now());
       iphoneAlarm.start();
-      const interval = window.setInterval(() => setNowMs(Date.now()), 5_000);
+      triggerDriverForegroundAlert({
+        title: ride.isScheduled ? '24/7 Rides — Scheduled Pickup Alert' : '24/7 Rides — New Ride Request',
+        body: `${ride.riderName} · Pickup: ${ride.pickupAddress} → ${ride.dropoffAddress} ($${ride.totalFare.toFixed(2)})`,
+        tag: `247rides-incoming-${ride.id}`,
+      });
+      const interval = window.setInterval(() => {
+        setNowMs(Date.now());
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate([350, 150, 350]);
+          }
+        } catch {
+          // ignore vibration restrictions
+        }
+      }, 5_000);
       return () => {
         window.clearInterval(interval);
         iphoneAlarm.stop();
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate(0);
+          }
+        } catch {
+          // ignore
+        }
       };
     } else {
       iphoneAlarm.stop();
@@ -82,7 +104,7 @@ export const DriverIncomingFlashOverlay: React.FC<DriverIncomingFlashProps> = ({
         : 'Accept Ride';
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 animate-fullscreen-flash-driver">
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 animate-fullscreen-flash-driver">
       <div className="w-full max-w-lg rounded-3xl bg-white p-6 md:p-8 shadow-2xl border-4 border-white text-slate-900">
         {is15MinRedispatch && (
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-extrabold uppercase tracking-wide text-white">

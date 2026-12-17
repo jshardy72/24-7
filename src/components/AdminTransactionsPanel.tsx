@@ -6,6 +6,10 @@ import {
   ArrowUp,
   CheckCircle2,
   Clock,
+  CreditCard,
+  Download,
+  ExternalLink,
+  Pencil,
   Receipt,
   RefreshCw,
   RotateCcw,
@@ -18,6 +22,29 @@ import type {
   AdminTransactionsResponse,
 } from '../shared/types';
 
+interface SquareLivePaymentItem {
+  paymentId: string;
+  createdAt: string;
+  status: string;
+  amountDollars: number;
+  tipDollars: number;
+  totalDollars: number;
+  refundedDollars: number;
+  cardBrand: string;
+  cardLast4: string;
+  cardholderName: string;
+  riderName: string;
+  buyerEmail: string;
+  buyerPhone: string;
+  note: string;
+  referenceId: string;
+  receiptNumber: string;
+  receiptUrl: string | null;
+  matchedInApp: boolean;
+  matchedRideId: string | null;
+  matchedRideStatus: string | null;
+}
+
 interface AdminTransactionsPanelProps {
   authToken: string;
   isMainAdmin: boolean;
@@ -26,6 +53,8 @@ interface AdminTransactionsPanelProps {
   range: AdminTransactionRange;
   onChangeRange: (nextRange: AdminTransactionRange) => void;
   onRefundIssued: () => Promise<void>;
+  onEditRide?: (rideId: string) => void;
+  existingRideIds?: Set<string>;
 }
 
 type TypeFilter = 'all' | AdminTransactionType;
@@ -67,6 +96,8 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
   range,
   onChangeRange,
   onRefundIssued,
+  onEditRide,
+  existingRideIds,
 }) => {
   const effectiveRange: AdminTransactionRange = !isMainAdmin && range === '12m' ? '90d' : range;
 
@@ -85,29 +116,169 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
   const [refundReason, setRefundReason] = useState<string>('');
   const [refundBusy, setRefundBusy] = useState<boolean>(false);
 
-  const loadTransactions = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
+  // Live Square Payments Lookup & Recovery state
+  const [squarePanelOpen, setSquarePanelOpen] = useState<boolean>(false);
+  const [squareLoading, setSquareLoading] = useState<boolean>(false);
+  const [squareError, setSquareError] = useState<string | null>(null);
+  const [squareLocationName, setSquareLocationName] = useState<string | null>(null);
+  const [squarePayments, setSquarePayments] = useState<SquareLivePaymentItem[]>([]);
+  const [squareSearch, setSquareSearch] = useState<string>('');
+  const [importingPaymentId, setImportingPaymentId] = useState<string | null>(null);
+
+  const loadSquarePayments = useCallback(async () => {
+    setSquarePanelOpen(true);
+    setSquareLoading(true);
+    setSquareError(null);
     try {
-      const params = new URLSearchParams({ range: effectiveRange });
-      const res = await fetch(`/api/admin/transactions?${params.toString()}`, {
+      const res = await fetch('/api/admin/square/payments?limit=80', {
+        credentials: 'same-origin',
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      const json = (await res.json()) as AdminTransactionsResponse & { error?: string };
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        locationName?: string | null;
+        payments?: SquareLivePaymentItem[];
+        error?: string;
+      };
       if (!res.ok) {
-        throw new Error(json.error || 'Unable to load transaction history.');
+        throw new Error(json.error || 'Unable to query live Square payments.');
       }
-      setData(json);
+      setSquareLocationName(json.locationName || null);
+      setSquarePayments(Array.isArray(json.payments) ? json.payments : []);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load transactions.');
+      setSquareError(err instanceof Error ? err.message : 'Unable to query Square payments.');
     } finally {
-      setLoading(false);
+      setSquareLoading(false);
     }
-  }, [authToken, effectiveRange]);
+  }, [authToken]);
+
+  const handleImportSquarePayment = async (p: SquareLivePaymentItem) => {
+    setImportingPaymentId(p.paymentId);
+    setSquareError(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/admin/square/payments/import', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          paymentId: p.paymentId,
+          riderName: p.riderName,
+          riderPhone: p.buyerPhone,
+          status: 'requested',
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        alreadyImported?: boolean;
+        rideId?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Unable to recover Square payment into app ledger.');
+      }
+      setNotice(
+        json.alreadyImported
+          ? `Square payment for ${p.riderName} ($${p.totalDollars.toFixed(2)}) is already linked to Ride ${json.rideId}.`
+          : `Recovered Square payment for ${p.riderName} ($${p.amountDollars.toFixed(2)} + $${p.tipDollars.toFixed(2)} tip = $${p.totalDollars.toFixed(2)}) into App Ledger as Ride ${json.rideId}. No duplicate charge was made — click Edit Ride to update addresses or assign a driver.`
+      );
+      await Promise.all([loadTransactions(), loadSquarePayments(), onRefundIssued()]);
+    } catch (err) {
+      setSquareError(
+        err instanceof Error ? err.message : 'Unable to recover Square payment into app ledger.'
+      );
+    } finally {
+      setImportingPaymentId(null);
+    }
+  };
+
+  const filteredSquarePayments = useMemo(() => {
+    const q = squareSearch.trim().toLowerCase();
+    if (!q) return squarePayments;
+    return squarePayments.filter((p) => {
+      const hay = [
+        p.riderName,
+        p.cardholderName,
+        p.buyerEmail,
+        p.buyerPhone,
+        p.note,
+        p.referenceId,
+        p.paymentId,
+        p.cardLast4,
+        p.cardBrand,
+        p.amountDollars.toFixed(2),
+        p.tipDollars.toFixed(2),
+        p.totalDollars.toFixed(2),
+        p.createdAt,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [squarePayments, squareSearch]);
+
+  const loadTransactions = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setErrorMsg(null);
+      }
+      try {
+        const params = new URLSearchParams({ range: effectiveRange });
+        const res = await fetch(`/api/admin/transactions?${params.toString()}`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const json = (await res.json()) as AdminTransactionsResponse & { error?: string };
+        if (!res.ok) {
+          throw new Error(json.error || 'Unable to load transaction history.');
+        }
+        setData(json);
+      } catch (err) {
+        if (!silent) {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load transactions.');
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [authToken, effectiveRange]
+  );
 
   useEffect(() => {
-    void loadTransactions();
+    void loadTransactions(false);
   }, [loadTransactions, businessDate]);
+
+  // Keep Transactions ledger live automatically whenever any ride, payment, tip, refund, or payout changes
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const scheduleSilentRefresh = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadTransactions(true);
+      }, 450);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        scheduleSilentRefresh();
+      }
+    };
+    window.addEventListener('rides247:live_update', scheduleSilentRefresh);
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', scheduleSilentRefresh);
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      window.removeEventListener('rides247:live_update', scheduleSilentRefresh);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', scheduleSilentRefresh);
+    };
+  }, [loadTransactions]);
 
   const filteredTransactions = useMemo(() => {
     const list = data?.transactions || [];
@@ -296,6 +467,207 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
           Limited Refund Authorization: You may approve refunds of ${maxRefundAmount.toFixed(2)} and under only. Contact Mandi or Jack for refunds over ${maxRefundAmount.toFixed(2)}.
         </div>
       )}
+
+      {/* Live Square Payments Lookup & One-Click Recovery */}
+      <div className="rounded-2xl border border-indigo-200 bg-indigo-50/60 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <CreditCard className="h-4 w-4 text-indigo-700" />
+              <h3 className="text-sm font-extrabold text-slate-900">
+                Live Square Payments Lookup &amp; Missing Ride Recovery
+              </h3>
+              {squareLocationName && (
+                <span className="rounded bg-indigo-100 px-2 py-0.5 text-[10px] font-extrabold text-indigo-900">
+                  {squareLocationName}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Search real payments directly from Square (e.g. a rider name like &ldquo;Walker&rdquo;,
+              card last 4, or dollar amount) and recover any missing ride into the app ledger with
+              one click without charging the customer again.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadSquarePayments()}
+              disabled={squareLoading}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-indigo-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-indigo-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${squareLoading ? 'animate-spin' : ''}`} />
+              {squareLoading
+                ? 'Checking Square...'
+                : squarePanelOpen
+                  ? 'Refresh Square Payments'
+                  : 'Check Live Square Payments'}
+            </button>
+            {squarePanelOpen && (
+              <button
+                type="button"
+                onClick={() => setSquarePanelOpen(false)}
+                className="inline-flex min-h-[38px] items-center rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Hide
+              </button>
+            )}
+          </div>
+        </div>
+
+        {squarePanelOpen && (
+          <div className="space-y-3 pt-1">
+            {squareError && (
+              <div className="rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-900 flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                {squareError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[240px]">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={squareSearch}
+                  onChange={(e) => setSquareSearch(e.target.value)}
+                  placeholder="Filter Square payments by rider name (e.g. Walker), amount (31.00), tip (5.00), card last 4..."
+                  className="w-full rounded-xl border border-indigo-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none"
+                />
+              </div>
+              <span className="font-mono text-[11px] font-bold text-slate-600">
+                {filteredSquarePayments.length} of {squarePayments.length} Square payments
+              </span>
+            </div>
+
+            {squareLoading && squarePayments.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs font-semibold text-slate-500">
+                Loading recent payments directly from Square Production...
+              </div>
+            ) : filteredSquarePayments.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-600">
+                {squarePayments.length === 0
+                  ? 'No Square payments returned yet.'
+                  : 'No Square payments match your search filter.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-bold whitespace-nowrap">Date &amp; Time</th>
+                      <th className="px-3.5 py-2.5 font-bold">Rider / Note</th>
+                      <th className="px-3.5 py-2.5 font-bold whitespace-nowrap">Card</th>
+                      <th className="px-3.5 py-2.5 font-bold text-right whitespace-nowrap">
+                        Fare + Tip = Total
+                      </th>
+                      <th className="px-3.5 py-2.5 font-bold text-right whitespace-nowrap">
+                        App Ledger Status
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredSquarePayments.map((p) => {
+                      const dt = formatDateTime(p.createdAt);
+                      return (
+                        <tr key={p.paymentId} className="hover:bg-slate-50/80 align-top">
+                          <td className="px-3.5 py-2.5 whitespace-nowrap font-mono tabular-nums">
+                            <div className="font-bold text-slate-900">{dt.date}</div>
+                            <div className="text-[11px] text-slate-500">{dt.time}</div>
+                            <div className="text-[10px] text-slate-400">{p.status}</div>
+                          </td>
+                          <td className="px-3.5 py-2.5 min-w-[210px]">
+                            <div className="font-extrabold text-slate-900">{p.riderName}</div>
+                            {p.note && <div className="text-[11px] text-slate-600">{p.note}</div>}
+                            <div className="font-mono text-[10px] text-slate-400">
+                              Sq ID: {p.paymentId}
+                              {p.referenceId ? ` · Ref: ${p.referenceId}` : ''}
+                            </div>
+                            {p.buyerEmail && (
+                              <div className="text-[10px] text-slate-500">{p.buyerEmail}</div>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5 whitespace-nowrap font-mono text-[11px] text-slate-700">
+                            {p.cardBrand}
+                            {p.cardLast4 ? ` •••• ${p.cardLast4}` : ''}
+                            {p.receiptUrl && (
+                              <div className="mt-1">
+                                <a
+                                  href={p.receiptUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 hover:underline"
+                                >
+                                  Square Receipt <ExternalLink className="h-2.5 w-2.5" />
+                                </a>
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-right whitespace-nowrap font-mono tabular-nums">
+                            <div className="font-extrabold text-slate-900">
+                              {formatMoney(p.totalDollars)}
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              Fare {formatMoney(p.amountDollars)}
+                              {p.tipDollars > 0 ? ` + Tip ${formatMoney(p.tipDollars)}` : ''}
+                            </div>
+                            {p.refundedDollars > 0 && (
+                              <div className="text-[10px] font-bold text-emerald-700">
+                                Refunded {formatMoney(p.refundedDollars)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                            {p.matchedInApp ? (
+                              <div className="flex flex-col items-end gap-1">
+                                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  In App ({p.matchedRideId})
+                                </span>
+                                {onEditRide &&
+                                  p.matchedRideId &&
+                                  (!existingRideIds || existingRideIds.has(p.matchedRideId)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onEditRide(p.matchedRideId!)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2 py-1 text-[10px] font-bold text-indigo-900 hover:bg-indigo-100 cursor-pointer"
+                                    >
+                                      <Pencil className="h-2.5 w-2.5" />
+                                      Edit Ride
+                                    </button>
+                                  )}
+                              </div>
+                            ) : (
+                              <div className="flex flex-col items-end gap-1">
+                                <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-950">
+                                  Missing in App
+                                </span>
+                                {isMainAdmin && (
+                                  <button
+                                    type="button"
+                                    disabled={importingPaymentId !== null}
+                                    onClick={() => void handleImportSquarePayment(p)}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Download className="h-3 w-3" />
+                                    {importingPaymentId === p.paymentId
+                                      ? 'Recovering...'
+                                      : 'Recover into App'}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Feedback Banners */}
       {errorMsg && (
@@ -553,25 +925,41 @@ export const AdminTransactionsPanel: React.FC<AdminTransactionsPanelProps> = ({
                         </td>
 
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          {txn.canRefund && txn.rideId ? (
-                            <button
-                              type="button"
-                              onClick={() => openResearchDrawer(txn)}
-                              className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
-                                isExpanded
-                                  ? 'border-slate-900 bg-slate-900 text-white'
-                                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
-                              }`}
-                            >
-                              {isExpanded ? 'Close' : 'Research / Refund'}
-                            </button>
-                          ) : txn.type === 'refund' && txn.refundApprovedBy ? (
-                            <span className="text-[11px] font-semibold text-emerald-700">
-                              Approved by {txn.refundApprovedBy}
-                            </span>
-                          ) : (
-                            <span className="text-[11px] text-slate-400">—</span>
-                          )}
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            {onEditRide &&
+                              txn.rideId &&
+                              (!existingRideIds || existingRideIds.has(txn.rideId)) &&
+                              txn.status !== 'cancelled_rider' &&
+                              txn.status !== 'cancelled_driver' && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditRide(txn.rideId!)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-bold text-indigo-900 hover:bg-indigo-100 cursor-pointer"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  Edit Ride
+                                </button>
+                              )}
+                            {txn.canRefund && txn.rideId ? (
+                              <button
+                                type="button"
+                                onClick={() => openResearchDrawer(txn)}
+                                className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
+                                  isExpanded
+                                    ? 'border-slate-900 bg-slate-900 text-white'
+                                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                                }`}
+                              >
+                                {isExpanded ? 'Close' : 'Research / Refund'}
+                              </button>
+                            ) : txn.type === 'refund' && txn.refundApprovedBy ? (
+                              <span className="text-[11px] font-semibold text-emerald-700">
+                                Approved by {txn.refundApprovedBy}
+                              </span>
+                            ) : (
+                              !txn.rideId && <span className="text-[11px] text-slate-400">—</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
 

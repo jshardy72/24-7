@@ -2,7 +2,7 @@ import React from 'react';
 import { RefreshCw, ShieldCheck, Sparkles, Clock } from 'lucide-react';
 
 interface AppUpdateBannerProps {
-  roleLabel: 'Driver' | 'Admin' | 'Driver & Admin';
+  roleLabel: 'Rider' | 'Driver' | 'Admin' | 'Driver & Admin';
   isOnActiveTrip: boolean;
   isApplyingUpdate: boolean;
   onRefreshNow: () => void;
