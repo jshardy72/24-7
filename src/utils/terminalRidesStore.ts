@@ -92,3 +92,29 @@ export function recordLocalTerminalRidesBatch(
   }
   return changed;
 }
+
+export function removeLocalTerminalRide(rideId: string): void {
+  const cleanId = String(rideId || '').trim();
+  if (!cleanId) return;
+  const current = readLocalTerminalRides();
+  if (!(cleanId in current)) return;
+  delete current[cleanId];
+  writeLocalTerminalRides(current);
+}
+
+export function removeLocalTerminalRidesBatch(rideIds: string[]): void {
+  if (!rideIds || rideIds.length === 0) return;
+  const current = readLocalTerminalRides();
+  let changed = false;
+  for (const id of rideIds) {
+    const cleanId = String(id || '').trim();
+    if (cleanId && cleanId in current) {
+      delete current[cleanId];
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeLocalTerminalRides(current);
+  }
+}
+

@@ -63,6 +63,7 @@ import {
   canApproveCashOwedCheckout,
   canApproveDriverPayoutCheckout,
   isFullAdminAccount,
+  isJackAdmin,
   isLimitedChatRefundAdmin,
   isMandiAdmin,
 } from './src/shared/adminPermissions';
@@ -2620,6 +2621,24 @@ function requireJackMainAdminSession(
   return admin;
 }
 
+// Strict Main Admin Jack Hardy (admin-2) ONLY Guard for Ride Re-Dispatch & Live Dispatch Refresh:
+// Only Jack Hardy is authorized to re-dispatch lost rides or force-refresh rides in current use onto the Driver App.
+function requireJackRedispatchSession(
+  req: express.Request,
+  res: express.Response
+): UserAccount | null {
+  const admin = requireFullAdminSession(req, res);
+  if (!admin) return null;
+  if (!isJackAdmin(admin)) {
+    res.status(403).json({
+      error:
+        'Main Admin Jack Hardy Only: Only Jack Hardy is authorized to re-dispatch lost rides or refresh active rides onto the Driver App.',
+    });
+    return null;
+  }
+  return admin;
+}
+
 function buildScheduledRide2hReminderMessage(params: {
   driverName: string;
   riderName: string;
@@ -3859,6 +3878,36 @@ function buildStateSnapshot(
     }
   }
 
+  // Self-heal any driver stuck in status = 'on_ride' when they have NO active ride
+  const stuckOnRideDrivers = db
+    .prepare("SELECT userId FROM drivers WHERE status = 'on_ride'")
+    .all() as Array<{ userId: string }>;
+  let healedDriverCount = 0;
+  for (const sd of stuckOnRideDrivers) {
+    const uid = String(sd.userId);
+    if (activeByDriver[uid]) continue;
+    if (queuedByDriver[uid]) {
+      const qId = queuedByDriver[uid];
+      db.prepare("UPDATE rides SET status = 'accepted' WHERE id = ? AND status = 'queued'").run(qId);
+      activeByDriver[uid] = qId;
+      delete queuedByDriver[uid];
+      const targetRide = rides.find((r) => r.id === qId);
+      if (targetRide) targetRide.status = 'accepted';
+      healedDriverCount += 1;
+    } else {
+      const nextPos = getNextQueuePosition();
+      db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
+        nextPos,
+        uid
+      );
+      healedDriverCount += 1;
+    }
+  }
+  if (healedDriverCount > 0) {
+    normalizeQueueOrdering();
+    flushDatabaseToDisk();
+  }
+
   const rawUsersById = new Map<string, Record<string, unknown>>();
   for (const u of rawUsers) {
     rawUsersById.set(String(u.id), u);
@@ -4452,6 +4501,28 @@ function computeCurrentAppVersion(): string {
 
 async function createServer() {
   const app = express();
+
+  // Wrap every route handler so thrown errors and rejected promises are forwarded to the
+  // global error handler below instead of leaving a request hanging forever or killing the process.
+  for (const method of ['get', 'post', 'put', 'patch', 'delete', 'all'] as const) {
+    const original = (app as any)[method].bind(app);
+    (app as any)[method] = (routePath: any, ...handlers: any[]) => {
+      const wrapped = handlers.map((handler: any) => {
+        if (typeof handler !== 'function' || handler.length >= 4) return handler;
+        return function wrappedHandler(req: any, res: any, next: any) {
+          try {
+            const result = handler(req, res, next);
+            if (result && typeof result.then === 'function') {
+              result.catch(next);
+            }
+          } catch (error) {
+            next(error);
+          }
+        };
+      });
+      return original(routePath, ...wrapped);
+    };
+  }
 
   app.use(express.json({ limit: '6mb' }));
 
@@ -9088,25 +9159,686 @@ async function createServer() {
     res.json(result);
   });
 
+  // ---- JACK ONLY: RE-OPEN A SCHEDULED OR LOST RIDE BACK TO #1 PRIORITY QUEUE ----
   app.post('/api/admin/rides/:id/reopen-scheduled', (req, res) => {
-    const admin = requireAdminSession(req, res);
+    const admin = requireJackRedispatchSession(req, res);
     if (!admin) return;
     const { id } = req.params;
     const ride = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
     if (!ride) return res.status(404).json({ error: 'Scheduled ride not found.' });
-    if (!Boolean(ride.isScheduled) || ride.status !== 'requested') {
+    if (String(ride.status || '') === 'completed') {
       return res.status(400).json({
-        error: 'Only unstarted scheduled rides can be re-opened to the first-priority queue.',
+        error: 'Completed rides cannot be re-opened.',
       });
     }
+    const prevDriverId = ride.driverId ? String(ride.driverId) : null;
+    const nowIso = new Date().toISOString();
+    const todayBDate = getBusinessDateString();
+    const isPastOrExpired =
+      Boolean(ride.isScheduled) &&
+      ride.scheduledFor &&
+      isScheduledRidePastExpired({
+        isScheduled: true,
+        scheduledFor: String(ride.scheduledFor),
+        status: 'requested',
+      });
+    const nextScheduledFor = isPastOrExpired ? nowIso : ride.scheduledFor ? String(ride.scheduledFor) : null;
+
     db.prepare(
-      'UPDATE rides SET driverId = NULL, driverName = NULL, scheduledAccepted = 0, scheduledAcceptedAt = NULL, scheduledActiveDispatchedAt = NULL, scheduledRedispatch15mDriverAckAt = NULL, scheduledReminder2hSentAt = NULL, scheduledReminder2hStatus = NULL, scheduledReminder2hMessage = NULL, declinedByJson = ? WHERE id = ?'
-    ).run('[]', id);
+      `UPDATE rides
+       SET status = 'requested',
+           driverId = NULL,
+           driverName = NULL,
+           scheduledAccepted = 0,
+           scheduledAcceptedAt = NULL,
+           acceptedAt = NULL,
+           arrivedAt = NULL,
+           startedAt = NULL,
+           completedAt = NULL,
+           cancelReason = NULL,
+           cancelledBy = NULL,
+           cancelFee = 0,
+           cancelDriverShare = 0,
+           cancelCompanyShare = 0,
+           scheduledFor = ?,
+           scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 AND ? = 1 THEN ? ELSE NULL END,
+           scheduledRedispatch15mAt = CASE WHEN isScheduled = 1 AND ? = 1 THEN ? ELSE scheduledRedispatch15mAt END,
+           scheduledRedispatch15mDriverAckAt = NULL,
+           scheduledReminder2hSentAt = NULL,
+           scheduledReminder2hStatus = NULL,
+           scheduledReminder2hMessage = NULL,
+           declinedByJson = '[]',
+           businessDate = CASE WHEN ? = 1 THEN ? ELSE businessDate END,
+           updatedAt = ?
+       WHERE id = ?`
+    ).run(
+      nextScheduledFor,
+      isPastOrExpired ? 1 : 0,
+      nowIso,
+      isPastOrExpired ? 1 : 0,
+      nowIso,
+      isPastOrExpired ? 1 : 0,
+      todayBDate,
+      nowIso,
+      id
+    );
+
+    if (prevDriverId) {
+      const otherActive = db
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+        )
+        .get(prevDriverId, id) as { id: string } | undefined;
+      if (!otherActive) {
+        const prevDrv = db
+          .prepare('SELECT status FROM drivers WHERE userId = ?')
+          .get(prevDriverId) as { status?: string } | undefined;
+        if (prevDrv?.status === 'on_ride') {
+          const nextPos = getNextQueuePosition();
+          db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
+            nextPos,
+            prevDriverId
+          );
+          normalizeQueueOrdering();
+        }
+      }
+    }
+
+    logAdminActivity({
+      admin,
+      category: 'queue_override',
+      action: 'jack_reopen_scheduled_ride',
+      targetType: 'ride',
+      targetId: id,
+      targetName: String(ride.riderName || 'Rider'),
+      summary: `Jack Hardy re-opened ride for ${String(ride.riderName || 'Rider')} to #1 priority queue.`,
+    });
+
     flushDatabaseToDisk();
     broadcastUpdate('ride:scheduled_reopened');
-    res.json({ ok: true });
+    res.json({ ok: true, id, scheduledFor: nextScheduledFor, updatedRideIds: [id] });
+  });
+
+  // ---- JACK ONLY: FORCE RE-DISPATCH ANY LOST OR IN-USE RIDE NOW (to Queue OR directly as Current Ride on Driver App!) ----
+  app.post('/api/admin/rides/:id/redispatch-now', (req, res) => {
+    const admin = requireJackRedispatchSession(req, res);
+    if (!admin) return;
+    const { id } = req.params;
+    const ride = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+    if (String(ride.status || '') === 'completed') {
+      return res.status(400).json({ error: 'Completed rides cannot be re-dispatched.' });
+    }
+
+    const rawMode = typeof req.body?.mode === 'string' ? req.body.mode.trim() : 'queue';
+    const mode: 'queue' | 'make_current' = rawMode === 'make_current' ? 'make_current' : 'queue';
+    const requestedTargetDriverId =
+      typeof req.body?.targetDriverId === 'string' ? req.body.targetDriverId.trim() : '';
+
+    const nowIso = new Date().toISOString();
+    const todayBDate = getBusinessDateString();
+    const prevDriverId = ride.driverId ? String(ride.driverId) : null;
+    const prevStatus = String(ride.status || 'requested');
+    const isSched = Boolean(ride.isScheduled);
+    const nextScheduledFor = isSched ? nowIso : null;
+
+    if (mode === 'make_current') {
+      // Resolve target driver: explicit selection -> current assigned driver -> requested driver -> Jack Hardy -> first approved online driver
+      let resolvedDriverId =
+        requestedTargetDriverId ||
+        prevDriverId ||
+        (ride.requestedDriverId ? String(ride.requestedDriverId) : '');
+
+      let targetDriver = resolvedDriverId
+        ? (db.prepare('SELECT * FROM drivers WHERE userId = ? AND isApproved = 1').get(resolvedDriverId) as
+            | Record<string, unknown>
+            | undefined)
+        : undefined;
+
+      if (!targetDriver) {
+        targetDriver = db
+          .prepare(
+            "SELECT * FROM drivers WHERE isApproved = 1 AND status IN ('available', 'on_ride') ORDER BY CASE WHEN userId = 'admin-2' THEN 0 ELSE 1 END, queuePosition ASC LIMIT 1"
+          )
+          .get() as Record<string, unknown> | undefined;
+      }
+      if (!targetDriver) {
+        targetDriver = db
+          .prepare("SELECT * FROM drivers WHERE userId = 'admin-2' AND isApproved = 1")
+          .get() as Record<string, unknown> | undefined;
+      }
+      if (!targetDriver) {
+        return res.status(400).json({
+          error: 'No approved driver found to receive this ride. Select a driver or use Re-Dispatch to Queue.',
+        });
+      }
+
+      const targetDriverId = String(targetDriver.userId);
+      const targetDriverName = String(targetDriver.name || 'Driver');
+      const keepMidRideStage =
+        prevDriverId === targetDriverId &&
+        ['arrived', 'in_progress', 'at_stop'].includes(prevStatus);
+      const nextStatus = keepMidRideStage ? prevStatus : 'accepted';
+
+      // If this driver already has another active ride, neatly move that other ride to 'queued'
+      // so the newly pushed ride is guaranteed to be the #1 Current Ride on their Driver App.
+      db.prepare(
+        `UPDATE rides
+         SET status = 'queued',
+             updatedAt = ?
+         WHERE driverId = ?
+           AND id != ?
+           AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop')`
+      ).run(nowIso, targetDriverId, id);
+
+      const boundReceiptNumber = bindDriverPlateToReceipt(
+        ride.receiptNumber ? String(ride.receiptNumber) : null,
+        targetDriverId
+      );
+
+      db.prepare(
+        `UPDATE rides
+         SET status = ?,
+             driverId = ?,
+             driverName = ?,
+             scheduledAccepted = CASE WHEN isScheduled = 1 THEN 1 ELSE scheduledAccepted END,
+             scheduledAcceptedAt = CASE WHEN isScheduled = 1 THEN COALESCE(scheduledAcceptedAt, ?) ELSE scheduledAcceptedAt END,
+             scheduledFor = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledFor END,
+             scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledActiveDispatchedAt END,
+             scheduledRedispatch15mAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledRedispatch15mAt END,
+             scheduledRedispatch15mDriverAckAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledRedispatch15mDriverAckAt END,
+             acceptedAt = COALESCE(acceptedAt, ?),
+             completedAt = NULL,
+             cancelReason = NULL,
+             cancelledBy = NULL,
+             cancelFee = 0,
+             cancelDriverShare = 0,
+             cancelCompanyShare = 0,
+             declinedByJson = '[]',
+             receiptNumber = ?,
+             businessDate = ?,
+             updatedAt = ?
+         WHERE id = ?`
+      ).run(
+        nextStatus,
+        targetDriverId,
+        targetDriverName,
+        nowIso,
+        nextScheduledFor,
+        nowIso,
+        nowIso,
+        nowIso,
+        nowIso,
+        boundReceiptNumber,
+        todayBDate,
+        nowIso,
+        id
+      );
+
+      const targetNextPos = getNextQueuePosition();
+      db.prepare("UPDATE drivers SET status = 'on_ride', queuePosition = ? WHERE userId = ?").run(
+        targetNextPos,
+        targetDriverId
+      );
+
+      // Release previous driver if reassigned and they have no other active ride
+      if (prevDriverId && prevDriverId !== targetDriverId) {
+        const prevOtherActive = db
+          .prepare(
+            "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+          )
+          .get(prevDriverId, id) as { id: string } | undefined;
+        if (!prevOtherActive) {
+          const prevQueued = db
+            .prepare(
+              "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status = 'queued' ORDER BY createdAt ASC LIMIT 1"
+            )
+            .get(prevDriverId, id) as { id: string } | undefined;
+          if (prevQueued) {
+            db.prepare("UPDATE rides SET status = 'accepted', updatedAt = ? WHERE id = ?").run(
+              nowIso,
+              prevQueued.id
+            );
+          } else {
+            const prevDrv = db
+              .prepare('SELECT status FROM drivers WHERE userId = ?')
+              .get(prevDriverId) as { status?: string } | undefined;
+            if (prevDrv?.status === 'on_ride') {
+              const nextPos = getNextQueuePosition();
+              db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
+                nextPos,
+                prevDriverId
+              );
+            }
+          }
+        }
+      }
+
+      normalizeQueueOrdering();
+      logAdminActivity({
+        admin,
+        category: 'queue_override',
+        action: 'jack_push_ride_current_driver',
+        targetType: 'ride',
+        targetId: id,
+        targetName: String(ride.riderName || 'Rider'),
+        summary: `Jack Hardy pushed ${String(ride.riderName || 'Rider')}'s ride live as Current Ride on ${targetDriverName}'s Driver App (${nextStatus}).`,
+        metadata: { driverId: targetDriverId, driverName: targetDriverName, status: nextStatus },
+      });
+
+      flushDatabaseToDisk();
+      broadcastUpdate('ride:redispatched_current');
+      return res.json({
+        ok: true,
+        id,
+        mode: 'make_current',
+        status: nextStatus,
+        driverId: targetDriverId,
+        driverName: targetDriverName,
+        scheduledFor: nextScheduledFor,
+        updatedRideIds: [id],
+      });
+    }
+
+    // Default mode: 'queue' — re-dispatch live into #1 priority queue for all eligible online drivers
+    db.prepare(
+      `UPDATE rides
+       SET status = 'requested',
+           driverId = NULL,
+           driverName = NULL,
+           scheduledAccepted = 0,
+           scheduledAcceptedAt = NULL,
+           acceptedAt = NULL,
+           arrivedAt = NULL,
+           startedAt = NULL,
+           completedAt = NULL,
+           cancelReason = NULL,
+           cancelledBy = NULL,
+           cancelFee = 0,
+           cancelDriverShare = 0,
+           cancelCompanyShare = 0,
+           scheduledFor = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledFor END,
+           scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledActiveDispatchedAt END,
+           scheduledRedispatch15mAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledRedispatch15mAt END,
+           scheduledRedispatch15mDriverAckAt = NULL,
+           declinedByJson = '[]',
+           businessDate = ?,
+           updatedAt = ?
+       WHERE id = ?`
+    ).run(nextScheduledFor, nowIso, nowIso, todayBDate, nowIso, id);
+
+    if (prevDriverId) {
+      const otherActive = db
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+        )
+        .get(prevDriverId, id) as { id: string } | undefined;
+      if (!otherActive) {
+        const prevQueued = db
+          .prepare(
+            "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status = 'queued' ORDER BY createdAt ASC LIMIT 1"
+          )
+          .get(prevDriverId, id) as { id: string } | undefined;
+        if (prevQueued) {
+          db.prepare("UPDATE rides SET status = 'accepted', updatedAt = ? WHERE id = ?").run(
+            nowIso,
+            prevQueued.id
+          );
+        } else {
+          const prevDrv = db
+            .prepare('SELECT status FROM drivers WHERE userId = ?')
+            .get(prevDriverId) as { status?: string } | undefined;
+          if (prevDrv?.status === 'on_ride') {
+            const nextPos = getNextQueuePosition();
+            db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
+              nextPos,
+              prevDriverId
+            );
+            normalizeQueueOrdering();
+          }
+        }
+      }
+    }
+
+    logAdminActivity({
+      admin,
+      category: 'queue_override',
+      action: 'jack_redispatch_ride_queue',
+      targetType: 'ride',
+      targetId: id,
+      targetName: String(ride.riderName || 'Rider'),
+      summary: `Jack Hardy re-dispatched ${String(ride.riderName || 'Rider')}'s ride to live #1 priority Driver Queue.`,
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('ride:redispatched_now');
+    return res.json({
+      ok: true,
+      id,
+      mode: 'queue',
+      status: 'requested',
+      scheduledFor: nextScheduledFor,
+      updatedRideIds: [id],
+    });
+  });
+
+  // ---- JACK ONLY: MASTER LIVE DISPATCH REFRESH — RE-DISPATCH ALL LOST RIDES & SYNC ALL CURRENT RIDES ON DRIVER APPS ----
+  app.post('/api/admin/rides/dispatch-all-open', (req, res) => {
+    const admin = requireJackRedispatchSession(req, res);
+    if (!admin) return;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const todayBDate = getBusinessDateString();
+    const recentCutoffMs = nowMs - 72 * 60 * 60 * 1000;
+    const updatedRideIds: string[] = [];
+
+    // 1. Refresh & verify all RIDES IN CURRENT USE (accepted, queued, arrived, in_progress, at_stop)
+    //    so they stay current on the Driver App (or re-open to queue if unassigned/driver offline).
+    const inUseRides = db
+      .prepare(
+        `SELECT id, driverId, isScheduled, scheduledFor, status, businessDate
+         FROM rides
+         WHERE status IN ('accepted', 'queued', 'arrived', 'in_progress', 'at_stop')
+           AND completedAt IS NULL`
+      )
+      .all() as Array<{
+      id: string;
+      driverId?: string | null;
+      isScheduled: number;
+      scheduledFor?: string | null;
+      status: string;
+      businessDate?: string | null;
+    }>;
+
+    let syncedCurrentCount = 0;
+    let dispatchedCount = 0;
+
+    for (const r of inUseRides) {
+      const assignedId = r.driverId ? String(r.driverId) : '';
+      const drv = assignedId
+        ? (db.prepare('SELECT userId, name, status, isApproved FROM drivers WHERE userId = ?').get(assignedId) as
+            | { userId: string; name: string; status: string; isApproved: number }
+            | undefined)
+        : undefined;
+
+      const isPastSched =
+        Boolean(r.isScheduled) &&
+        Boolean(r.scheduledFor) &&
+        isScheduledRidePastExpired({
+          isScheduled: true,
+          scheduledFor: String(r.scheduledFor),
+          status: 'requested',
+        });
+
+      if (!drv || !Boolean(drv.isApproved) || drv.status === 'offline' || drv.status === 'on_break') {
+        // Ride in current use lost its driver or driver went offline — re-dispatch to #1 queue immediately
+        db.prepare(
+          `UPDATE rides
+           SET status = 'requested',
+               driverId = NULL,
+               driverName = NULL,
+               scheduledAccepted = 0,
+               scheduledAcceptedAt = NULL,
+               acceptedAt = NULL,
+               arrivedAt = NULL,
+               startedAt = NULL,
+               scheduledFor = CASE WHEN isScheduled = 1 AND ? = 1 THEN ? ELSE scheduledFor END,
+               scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledActiveDispatchedAt END,
+               scheduledRedispatch15mAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledRedispatch15mAt END,
+               scheduledRedispatch15mDriverAckAt = NULL,
+               declinedByJson = '[]',
+               businessDate = ?,
+               updatedAt = ?
+           WHERE id = ?`
+        ).run(isPastSched ? 1 : 0, nowIso, nowIso, nowIso, todayBDate, nowIso, r.id);
+        dispatchedCount += 1;
+        updatedRideIds.push(r.id);
+      } else {
+        // Keep ride active & current on its assigned driver's app (promote queued -> accepted if no active ride)
+        let nextStatus = r.status;
+        if (r.status === 'queued') {
+          const otherActive = db
+            .prepare(
+              "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+            )
+            .get(drv.userId, r.id) as { id: string } | undefined;
+          if (!otherActive) {
+            nextStatus = 'accepted';
+          }
+        }
+        db.prepare(
+          `UPDATE rides
+           SET status = ?,
+               scheduledAccepted = CASE WHEN isScheduled = 1 THEN 1 ELSE scheduledAccepted END,
+               scheduledFor = CASE WHEN isScheduled = 1 AND ? = 1 THEN ? ELSE scheduledFor END,
+               scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 THEN COALESCE(scheduledActiveDispatchedAt, ?) ELSE scheduledActiveDispatchedAt END,
+               scheduledRedispatch15mAt = CASE WHEN isScheduled = 1 THEN COALESCE(scheduledRedispatch15mAt, ?) ELSE scheduledRedispatch15mAt END,
+               businessDate = ?,
+               updatedAt = ?
+           WHERE id = ?`
+        ).run(nextStatus, isPastSched ? 1 : 0, nowIso, nowIso, nowIso, todayBDate, nowIso, r.id);
+        if (drv.status !== 'on_ride') {
+          const nextPos = getNextQueuePosition();
+          db.prepare("UPDATE drivers SET status = 'on_ride', queuePosition = ? WHERE userId = ?").run(
+            nextPos,
+            drv.userId
+          );
+        }
+        syncedCurrentCount += 1;
+        updatedRideIds.push(r.id);
+      }
+    }
+
+    // 2. Heal any drivers stuck in on_ride with zero active rides
+    const onRideDrivers = db
+      .prepare("SELECT userId FROM drivers WHERE status = 'on_ride'")
+      .all() as Array<{ userId: string }>;
+    let healedDrivers = 0;
+    for (const d of onRideDrivers) {
+      const hasActive = db
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+        )
+        .get(d.userId) as { id: string } | undefined;
+      if (!hasActive) {
+        const queuedForDriver = db
+          .prepare(
+            "SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY createdAt ASC LIMIT 1"
+          )
+          .get(d.userId) as { id: string } | undefined;
+        if (queuedForDriver) {
+          db.prepare("UPDATE rides SET status = 'accepted', updatedAt = ? WHERE id = ?").run(
+            nowIso,
+            queuedForDriver.id
+          );
+          syncedCurrentCount += 1;
+          updatedRideIds.push(queuedForDriver.id);
+        } else {
+          const nextPos = getNextQueuePosition();
+          db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
+            nextPos,
+            d.userId
+          );
+          healedDrivers += 1;
+        }
+      }
+    }
+    normalizeQueueOrdering();
+
+    // 3. Refresh all open & lost uncompleted rides (requested, pending_admin_approval, including past-window lost rides within 72h)
+    const openRides = db
+      .prepare(
+        `SELECT id, isScheduled, scheduledFor, status, businessDate, createdAt
+         FROM rides
+         WHERE status IN ('requested', 'pending_admin_approval')
+           AND completedAt IS NULL`
+      )
+      .all() as Array<{
+      id: string;
+      isScheduled: number;
+      scheduledFor?: string | null;
+      status: string;
+      businessDate?: string | null;
+      createdAt?: string | null;
+    }>;
+
+    for (const r of openRides) {
+      if (Boolean(r.isScheduled)) {
+        const schedMs = r.scheduledFor ? Date.parse(r.scheduledFor) : NaN;
+        const schedBDate = r.scheduledFor
+          ? getBusinessDateString(new Date(r.scheduledFor))
+          : r.businessDate || '';
+        const isToday = schedBDate === todayBDate || r.businessDate === todayBDate;
+        const isRecentLost = Number.isFinite(schedMs) && schedMs >= recentCutoffMs && schedMs <= nowMs;
+        const isPast = r.scheduledFor
+          ? isScheduledRidePastExpired({
+              isScheduled: true,
+              scheduledFor: r.scheduledFor,
+              status: r.status,
+            })
+          : false;
+        // Skip very old historical archive rides (>72h ago), recover all today's & recent lost rides + refresh upcoming
+        if (isPast && !isToday && !isRecentLost) continue;
+        db.prepare(
+          `UPDATE rides
+           SET status = 'requested',
+               scheduledFor = CASE WHEN ? = 1 THEN ? ELSE scheduledFor END,
+               scheduledActiveDispatchedAt = CASE WHEN ? = 1 OR ? = 1 THEN ? ELSE scheduledActiveDispatchedAt END,
+               scheduledRedispatch15mAt = CASE WHEN ? = 1 OR ? = 1 THEN ? ELSE scheduledRedispatch15mAt END,
+               scheduledRedispatch15mDriverAckAt = NULL,
+               declinedByJson = '[]',
+               businessDate = CASE WHEN ? = 1 THEN ? ELSE businessDate END,
+               updatedAt = ?
+           WHERE id = ?`
+        ).run(
+          isPast ? 1 : 0,
+          nowIso,
+          isToday ? 1 : 0,
+          isPast ? 1 : 0,
+          nowIso,
+          isToday ? 1 : 0,
+          isPast ? 1 : 0,
+          nowIso,
+          isPast ? 1 : 0,
+          todayBDate,
+          nowIso,
+          r.id
+        );
+        dispatchedCount += 1;
+        updatedRideIds.push(r.id);
+      } else {
+        db.prepare(
+          "UPDATE rides SET status = 'requested', declinedByJson = '[]', businessDate = ?, updatedAt = ? WHERE id = ?"
+        ).run(todayBDate, nowIso, r.id);
+        dispatchedCount += 1;
+        updatedRideIds.push(r.id);
+      }
+    }
+
+    logAdminActivity({
+      admin,
+      category: 'queue_override',
+      action: 'jack_dispatch_refresh_all',
+      targetType: 'system',
+      targetName: 'Live Fleet Dispatch Refresh',
+      summary: `Jack Hardy ran Live Dispatch Refresh: ${syncedCurrentCount} active ride(s) synced current, ${dispatchedCount} open/lost ride(s) dispatched, ${healedDrivers} driver status(es) healed.`,
+      metadata: { dispatchedCount, syncedCurrentCount, healedDrivers },
+    });
+
+    flushDatabaseToDisk();
+    broadcastUpdate('ride:dispatch_all_open');
+    return res.json({
+      ok: true,
+      dispatchedCount,
+      syncedCurrentCount,
+      healedDrivers,
+      updatedRideIds: Array.from(new Set(updatedRideIds)),
+    });
+  });
+
+  // ---- DRIVER: RECOVER & ACCEPT EARLIER-TODAY UNCOMPLETED SCHEDULED RIDE IMMEDIATELY ----
+  app.post('/api/rides/:id/redispatch-accept', (req, res) => {
+    const { id } = req.params;
+    const requestedDriverId =
+      typeof req.body?.driverId === 'string' ? req.body.driverId.trim() : '';
+    const session = requireDriverSession(req, res, requestedDriverId || undefined);
+    if (!session) return;
+    const actingDriverId = session.userId;
+
+    const ride = db.prepare('SELECT * FROM rides WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+    if (isRideStatusTerminal(String(ride.status || ''))) {
+      return res.status(409).json({ error: 'This ride is already completed or cancelled.' });
+    }
+
+    const driver = db.prepare('SELECT * FROM drivers WHERE userId = ?').get(actingDriverId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!driver || !Boolean(driver.isApproved)) {
+      return res.status(403).json({ error: 'Approved driver account required.' });
+    }
+    if (driver.status === 'offline' || driver.status === 'on_break') {
+      return res.status(400).json({ error: 'Go online first to accept this ride.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const otherActive = db
+      .prepare(
+        "SELECT id FROM rides WHERE driverId = ? AND id != ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+      )
+      .get(actingDriverId, id) as { id: string } | undefined;
+    const nextStatus = otherActive ? 'queued' : 'accepted';
+    const boundReceiptNumber = bindDriverPlateToReceipt(
+      ride.receiptNumber ? String(ride.receiptNumber) : null,
+      actingDriverId
+    );
+
+    db.prepare(
+      `UPDATE rides
+       SET driverId = ?,
+           driverName = ?,
+           status = ?,
+           scheduledAccepted = CASE WHEN isScheduled = 1 THEN 1 ELSE scheduledAccepted END,
+           scheduledAcceptedAt = COALESCE(scheduledAcceptedAt, ?),
+           scheduledFor = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledFor END,
+           scheduledActiveDispatchedAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledActiveDispatchedAt END,
+           scheduledRedispatch15mAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledRedispatch15mAt END,
+           scheduledRedispatch15mDriverAckAt = CASE WHEN isScheduled = 1 THEN ? ELSE scheduledRedispatch15mDriverAckAt END,
+           acceptedAt = COALESCE(acceptedAt, ?),
+           declinedByJson = '[]',
+           receiptNumber = ?,
+           updatedAt = ?
+       WHERE id = ?`
+    ).run(
+      actingDriverId,
+      String(driver.name),
+      nextStatus,
+      nowIso,
+      nowIso,
+      nowIso,
+      nowIso,
+      nowIso,
+      nowIso,
+      boundReceiptNumber,
+      nowIso,
+      id
+    );
+
+    const nextPos = getNextQueuePosition();
+    db.prepare("UPDATE drivers SET status = 'on_ride', queuePosition = ? WHERE userId = ?").run(
+      nextPos,
+      actingDriverId
+    );
+    normalizeQueueOrdering();
+    flushDatabaseToDisk();
+    broadcastUpdate('ride:redispatched_accepted');
+    return res.json({ ok: true, id, status: nextStatus, receiptNumber: boundReceiptNumber });
   });
 
   // ---- ADMIN RIDE EDITOR (ALL ADMINS: Current & Scheduled Rides — Strictly NO Payment Changes, Permanent Save Only) ----
@@ -11650,6 +12382,51 @@ async function createServer() {
         atmFee: 0,
         owesCash: result.owesCash,
         autoPaySettlement: result.autoPaySettlement,
+      });
+    }
+
+    if (action === 'sync_available') {
+      const existingActive = db
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND status IN ('accepted', 'arrived', 'in_progress', 'at_stop') LIMIT 1"
+        )
+        .get(id) as { id: string } | undefined;
+      if (existingActive) {
+        return res.json({
+          ok: true,
+          status: 'on_ride',
+          activeRideId: existingActive.id,
+          message: 'Active ride found and synced to your screen.',
+        });
+      }
+      const existingQueued = db
+        .prepare(
+          "SELECT id FROM rides WHERE driverId = ? AND status = 'queued' ORDER BY isScheduled DESC, COALESCE(scheduledFor, createdAt) ASC LIMIT 1"
+        )
+        .get(id) as { id: string } | undefined;
+      if (existingQueued) {
+        db.prepare("UPDATE rides SET status = 'accepted' WHERE id = ?").run(existingQueued.id);
+        flushDatabaseToDisk();
+        broadcastUpdate('ride:promoted_from_queue');
+        return res.json({
+          ok: true,
+          status: 'on_ride',
+          activeRideId: existingQueued.id,
+          message: 'Queued ride promoted to your active ride.',
+        });
+      }
+      const nextPos = getNextQueuePosition();
+      db.prepare("UPDATE drivers SET status = 'available', queuePosition = ? WHERE userId = ?").run(
+        nextPos,
+        id
+      );
+      normalizeQueueOrdering();
+      flushDatabaseToDisk();
+      broadcastUpdate('driver:online');
+      return res.json({
+        ok: true,
+        status: 'available',
+        message: 'Status synced — you are now Available for dispatch.',
       });
     }
 
@@ -18666,6 +19443,24 @@ async function createServer() {
     });
   });
 
+  // Unknown API routes must return a JSON 404 instead of falling through to the SPA HTML shell,
+  // which previously caused clients to choke on HTML where they expected JSON.
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Not found' });
+  });
+
+  // Global error handler: turns any uncaught route error into a clean JSON response instead of
+  // a hung request, an HTML stack trace, or a process crash.
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    console.error(`[api-error] ${req.method} ${req.originalUrl}:`, err);
+    if (res.headersSent) return next(err);
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    res.status(status).json({
+      error: status === 500 ? 'Internal server error' : err?.message || 'Request failed',
+      message: err?.message || 'Unknown error',
+    });
+  });
+
   // ---- FRONTEND SERVING (Vite dev middleware in dev, dist/ in production) ----
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.join(__dirname, 'dist');
@@ -19059,11 +19854,78 @@ async function createServer() {
     runScheduledRideRedispatchSweep();
   }, 10_000);
 
+  // ---- GRACEFUL SHUTDOWN ----
+  // Cleanly close sockets, checkpoint WAL, and close SQLite before the process exits.
+  // Without this, a container restart or deploy could interrupt an in-flight write and
+  // corrupt the database (the cause of the .corrupt files seen in data/).
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[lifecycle] ${signal} received — shutting down gracefully...`);
+    const forceExit = setTimeout(() => {
+      console.error('[lifecycle] Graceful shutdown timed out — forcing exit.');
+      process.exit(1);
+    }, 10_000);
+    forceExit.unref();
+
+    try {
+      wss.clients.forEach((client) => {
+        try {
+          client.close(1001, 'Server shutting down');
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      // ignore
+    }
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      // Close idle keep-alive connections so server.close() can complete promptly
+      try {
+        (server as any).closeIdleConnections?.();
+      } catch {
+        // ignore
+      }
+    });
+
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {
+      // ignore
+    }
+    try {
+      flushDatabaseToDisk();
+    } catch {
+      // ignore
+    }
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+
+    console.log('[lifecycle] Shutdown complete.');
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+
   const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`24/7 Rides Mansfield server running on http://0.0.0.0:${PORT}`);
   });
 }
+
+// Last-resort safety nets: log anything that escapes route handling instead of dying silently.
+process.on('unhandledRejection', (reason) => {
+  console.error('[fatal-guard] Unhandled promise rejection:', reason);
+});
+process.on('uncaughtException', (error) => {
+  console.error('[fatal-guard] Uncaught exception:', error);
+});
 
 createServer().catch((err) => {
   console.error('Failed to start 24/7 Rides server:', err);

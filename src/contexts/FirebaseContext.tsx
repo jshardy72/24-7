@@ -8,6 +8,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -575,7 +576,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
       const staffPath = 'staffRoster';
       unsubStaff = onSnapshot(
-        collection(db, 'staffRoster'),
+        query(collection(db, 'staffRoster'), limit(500)),
         (snap) => {
           const next: CloudStaffRosterRecord[] = snap.docs.map((d) => {
             const raw = d.data() as CloudStaffRosterRecord;
@@ -596,7 +597,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
       const ridersPath = 'riderDirectory';
       unsubRiders = onSnapshot(
-        collection(db, 'riderDirectory'),
+        query(collection(db, 'riderDirectory'), limit(500)),
         (snap) => {
           const next: CloudRiderDirectoryRecord[] = snap.docs.map((d) => {
             const raw = d.data() as CloudRiderDirectoryRecord;
@@ -617,7 +618,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
       const scheduledPath = 'scheduledRides';
       unsubScheduled = onSnapshot(
-        collection(db, 'scheduledRides'),
+        query(collection(db, 'scheduledRides'), limit(500)),
         (snap) => {
           const next: CloudScheduledRideRecord[] = snap.docs.map((d) => {
             const raw = d.data() as CloudScheduledRideRecord;
@@ -1149,87 +1150,109 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       const path = `scheduledRides/${safeRideId}`;
       const ref = doc(db, 'scheduledRides', safeRideId);
 
+      const isPermissionDeniedError = (err: unknown): boolean => {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const msg = err instanceof Error ? err.message : String(err);
+        return code.includes('permission-denied') || msg.includes('Missing or insufficient permissions');
+      };
+
+      const isFirestoreTimestampValue = (val: unknown): boolean => {
+        if (!val || typeof val !== 'object') return false;
+        const candidate = val as { seconds?: unknown; toMillis?: unknown };
+        return typeof candidate.seconds === 'number' || typeof candidate.toMillis === 'function';
+      };
+
+      const upsertAtomically = async (): Promise<'ok' | 'needs_recreate'> => {
+        return runTransaction(db, async (tx) => {
+          const existingSnap = await tx.get(ref);
+          if (!existingSnap.exists()) {
+            tx.set(ref, fullCreateDoc);
+            return 'ok';
+          }
+
+          const existingData = existingSnap.data() as Record<string, unknown>;
+          const existingKeys = Object.keys(existingData);
+          const hasOnlyExpectedKeys = existingKeys.every((k) => expectedKeys.has(k));
+          const hasAllExpectedKeys = Array.from(expectedKeys).every((k) => k in existingData);
+          const hasValidImmutableFields =
+            existingData.rideId === safeRideId &&
+            existingData.riderId === safeRiderId &&
+            isFirestoreTimestampValue(existingData.createdAt);
+
+          // Skip redundant write if Firestore already matches all synced fields
+          if (
+            hasOnlyExpectedKeys &&
+            hasAllExpectedKeys &&
+            hasValidImmutableFields &&
+            existingData.status === mutableFields.status &&
+            existingData.driverId === mutableFields.driverId &&
+            existingData.driverName === mutableFields.driverName &&
+            existingData.requestedDriverId === mutableFields.requestedDriverId &&
+            existingData.pickupAddress === mutableFields.pickupAddress &&
+            existingData.dropoffAddress === mutableFields.dropoffAddress &&
+            existingData.scheduledFor === mutableFields.scheduledFor &&
+            Boolean(existingData.scheduledAccepted) === mutableFields.scheduledAccepted &&
+            existingData.scheduledAcceptedAt === mutableFields.scheduledAcceptedAt &&
+            Boolean(existingData.needsCarSeat) === mutableFields.needsCarSeat &&
+            Number(existingData.totalFare ?? 0) === mutableFields.totalFare &&
+            Number(existingData.driverShare ?? 0) === mutableFields.driverShare &&
+            Number(existingData.companyShare ?? 0) === mutableFields.companyShare &&
+            existingData.businessDate === mutableFields.businessDate
+          ) {
+            return 'ok';
+          }
+
+          if (hasOnlyExpectedKeys && hasValidImmutableFields) {
+            tx.update(ref, mutableFields);
+            return 'ok';
+          }
+
+          return 'needs_recreate';
+        });
+      };
+
       const executeWrite = async (): Promise<boolean> => {
+        // Re-check live Firebase Auth state before executing queued write
+        const liveUser = auth.currentUser;
+        if (
+          !liveUser ||
+          liveUser.uid !== user.uid ||
+          !liveUser.emailVerified ||
+          liveUser.email?.toLowerCase() !== 'jshardy72@outlook.com'
+        ) {
+          return false;
+        }
         try {
-          const existingSnap = await getDoc(ref);
-          if (existingSnap.exists()) {
-            const existingData = existingSnap.data() as Record<string, unknown>;
-            const existingKeys = Object.keys(existingData);
-            const hasOnlyExpectedKeys = existingKeys.every((k) => expectedKeys.has(k));
-            const hasAllExpectedKeys = Array.from(expectedKeys).every((k) => k in existingData);
-            const hasValidImmutableFields =
-              existingData.rideId === safeRideId &&
-              existingData.riderId === safeRiderId &&
-              Boolean(existingData.createdAt);
-
-            // Skip redundant write if Firestore already matches all synced fields
-            if (
-              hasOnlyExpectedKeys &&
-              hasAllExpectedKeys &&
-              hasValidImmutableFields &&
-              existingData.status === mutableFields.status &&
-              existingData.driverId === mutableFields.driverId &&
-              existingData.driverName === mutableFields.driverName &&
-              existingData.requestedDriverId === mutableFields.requestedDriverId &&
-              existingData.pickupAddress === mutableFields.pickupAddress &&
-              existingData.dropoffAddress === mutableFields.dropoffAddress &&
-              existingData.scheduledFor === mutableFields.scheduledFor &&
-              Boolean(existingData.scheduledAccepted) === mutableFields.scheduledAccepted &&
-              existingData.scheduledAcceptedAt === mutableFields.scheduledAcceptedAt &&
-              Boolean(existingData.needsCarSeat) === mutableFields.needsCarSeat &&
-              Number(existingData.totalFare ?? 0) === mutableFields.totalFare &&
-              Number(existingData.driverShare ?? 0) === mutableFields.driverShare &&
-              Number(existingData.companyShare ?? 0) === mutableFields.companyShare &&
-              existingData.businessDate === mutableFields.businessDate
-            ) {
-              return true;
-            }
-
-            if (hasOnlyExpectedKeys && hasValidImmutableFields) {
-              try {
-                await updateDoc(ref, mutableFields);
-                return true;
-              } catch (updateErr) {
-                const code =
-                  typeof updateErr === 'object' && updateErr !== null && 'code' in updateErr
-                    ? String((updateErr as { code?: unknown }).code || '')
-                    : '';
-                const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
-                if (
-                  !code.includes('permission-denied') &&
-                  !code.includes('not-found') &&
-                  !msg.includes('Missing or insufficient permissions')
-                ) {
-                  throw updateErr;
-                }
-                // Fall through to cleanly recreate legacy/mismatched admin backup doc
-              }
-            }
-
+          const outcome = await upsertAtomically();
+          if (outcome === 'needs_recreate') {
             await deleteDoc(ref);
-            await setDoc(ref, fullCreateDoc);
-          } else {
-            try {
-              await setDoc(ref, fullCreateDoc);
-            } catch (createErr) {
-              // If another tab/device created this doc right before our setDoc, retry as updateDoc
-              const code =
-                typeof createErr === 'object' && createErr !== null && 'code' in createErr
-                  ? String((createErr as { code?: unknown }).code || '')
-                  : '';
-              const msg = createErr instanceof Error ? createErr.message : String(createErr);
-              if (
-                code.includes('permission-denied') ||
-                msg.includes('Missing or insufficient permissions')
-              ) {
-                await updateDoc(ref, mutableFields);
-                return true;
-              }
-              throw createErr;
-            }
+            await upsertAtomically();
           }
           return true;
         } catch (error) {
+          if (isPermissionDeniedError(error)) {
+            // Legacy/mismatched existing doc or concurrent recreate across tabs:
+            // cleanly delete and retry once via atomic transaction.
+            try {
+              const refreshedUser = auth.currentUser;
+              if (refreshedUser) {
+                await refreshedUser.getIdToken(false);
+              }
+              await deleteDoc(ref).catch(() => undefined);
+              const retryOutcome = await upsertAtomically();
+              if (retryOutcome === 'needs_recreate') {
+                await deleteDoc(ref);
+                await upsertAtomically();
+              }
+              return true;
+            } catch (retryError) {
+              console.error('Failed to mirror scheduled ride to Cloud Firestore:', path, retryError);
+              return false;
+            }
+          }
           console.error('Failed to mirror scheduled ride to Cloud Firestore:', path, error);
           return false;
         }
@@ -1401,37 +1424,106 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       const path = `rideLedger/${safeRideId}`;
       const ref = doc(db, 'rideLedger', safeRideId);
 
+      const expectedLedgerKeys = new Set([
+        'rideId',
+        'riderId',
+        'createdAt',
+        ...Object.keys(mutableFields),
+      ]);
+
+      const isPermissionDeniedError = (err: unknown): boolean => {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const msg = err instanceof Error ? err.message : String(err);
+        return code.includes('permission-denied') || msg.includes('Missing or insufficient permissions');
+      };
+
+      const isFirestoreTimestampValue = (val: unknown): boolean => {
+        if (!val || typeof val !== 'object') return false;
+        const candidate = val as { seconds?: unknown; toMillis?: unknown };
+        return typeof candidate.seconds === 'number' || typeof candidate.toMillis === 'function';
+      };
+
+      const upsertLedgerAtomically = async (): Promise<'ok' | 'needs_recreate'> => {
+        return runTransaction(db, async (tx) => {
+          const existingSnap = await tx.get(ref);
+          if (!existingSnap.exists()) {
+            tx.set(ref, fullCreateDoc);
+            return 'ok';
+          }
+          const prev = existingSnap.data() as Record<string, unknown>;
+          const prevKeys = Object.keys(prev);
+          const hasOnlyExpectedKeys = prevKeys.every((k) => expectedLedgerKeys.has(k));
+          const hasAllExpectedKeys = Array.from(expectedLedgerKeys).every((k) => k in prev);
+          const hasValidImmutableFields =
+            prev.rideId === safeRideId &&
+            prev.riderId === safeRiderId &&
+            isFirestoreTimestampValue(prev.createdAt);
+
+          if (
+            hasOnlyExpectedKeys &&
+            hasAllExpectedKeys &&
+            hasValidImmutableFields &&
+            prev.status === mutableFields.status &&
+            prev.driverId === mutableFields.driverId &&
+            prev.driverName === mutableFields.driverName &&
+            prev.pickupAddress === mutableFields.pickupAddress &&
+            prev.dropoffAddress === mutableFields.dropoffAddress &&
+            prev.scheduledFor === mutableFields.scheduledFor &&
+            Number(prev.totalFare ?? 0) === mutableFields.totalFare &&
+            Number(prev.tipAmount ?? 0) === mutableFields.tipAmount &&
+            Number(prev.refundAmount ?? 0) === mutableFields.refundAmount &&
+            prev.squarePaymentId === mutableFields.squarePaymentId &&
+            prev.completedAt === mutableFields.completedAt
+          ) {
+            return 'ok';
+          }
+          if (hasOnlyExpectedKeys && hasValidImmutableFields) {
+            tx.update(ref, mutableFields);
+            return 'ok';
+          }
+          return 'needs_recreate';
+        });
+      };
+
       const executeWrite = async (): Promise<boolean> => {
+        const liveUser = auth.currentUser;
+        if (
+          !liveUser ||
+          liveUser.uid !== user.uid ||
+          !liveUser.emailVerified ||
+          liveUser.email?.toLowerCase() !== 'jshardy72@outlook.com'
+        ) {
+          return false;
+        }
         try {
-          const existingSnap = await getDoc(ref);
-          if (existingSnap.exists()) {
-            const prev = existingSnap.data() as Record<string, unknown>;
-            if (
-              prev.status === mutableFields.status &&
-              prev.driverId === mutableFields.driverId &&
-              prev.driverName === mutableFields.driverName &&
-              prev.pickupAddress === mutableFields.pickupAddress &&
-              prev.dropoffAddress === mutableFields.dropoffAddress &&
-              prev.scheduledFor === mutableFields.scheduledFor &&
-              Number(prev.totalFare ?? 0) === mutableFields.totalFare &&
-              Number(prev.tipAmount ?? 0) === mutableFields.tipAmount &&
-              Number(prev.refundAmount ?? 0) === mutableFields.refundAmount &&
-              prev.squarePaymentId === mutableFields.squarePaymentId &&
-              prev.completedAt === mutableFields.completedAt
-            ) {
-              return true;
-            }
-            if (prev.rideId === safeRideId && prev.riderId === safeRiderId && Boolean(prev.createdAt)) {
-              await updateDoc(ref, mutableFields);
-              return true;
-            }
+          const outcome = await upsertLedgerAtomically();
+          if (outcome === 'needs_recreate') {
             await deleteDoc(ref);
-            await setDoc(ref, fullCreateDoc);
-          } else {
-            await setDoc(ref, fullCreateDoc);
+            await upsertLedgerAtomically();
           }
           return true;
         } catch (error) {
+          if (isPermissionDeniedError(error)) {
+            try {
+              const refreshedUser = auth.currentUser;
+              if (refreshedUser) {
+                await refreshedUser.getIdToken(false);
+              }
+              await deleteDoc(ref).catch(() => undefined);
+              const retryOutcome = await upsertLedgerAtomically();
+              if (retryOutcome === 'needs_recreate') {
+                await deleteDoc(ref);
+                await upsertLedgerAtomically();
+              }
+              return true;
+            } catch (retryError) {
+              console.error('Failed to mirror ride ledger record to Cloud Firestore:', path, retryError);
+              return false;
+            }
+          }
           console.error('Failed to mirror ride ledger record to Cloud Firestore:', path, error);
           return false;
         }

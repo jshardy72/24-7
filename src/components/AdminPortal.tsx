@@ -94,6 +94,8 @@ import { useFirebase } from '../contexts/FirebaseContext';
 import {
   readLocalTerminalRides,
   recordLocalTerminalRide,
+  removeLocalTerminalRide,
+  removeLocalTerminalRidesBatch,
   TERMINAL_RIDES_UPDATED_EVENT,
 } from '../utils/terminalRidesStore';
 
@@ -1656,6 +1658,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     'all' | AdminActivityCategory
   >('all');
   const [activitySearch, setActivitySearch] = useState('');
+  const [jackRedispatchBusy, setJackRedispatchBusy] = useState(false);
+  const [jackTargetDriverByRide, setJackTargetDriverByRide] = useState<Record<string, string>>({});
 
   const callAdminApi = async (url: string, body: object, successMessage: string) => {
     setErrorMsg(null);
@@ -1683,6 +1687,219 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       return { ok: false, data: {} };
     }
   };
+
+  // Jack Hardy ONLY: Master Live Dispatch Refresh (syncs all rides in current use onto Driver Apps & re-dispatches lost/open rides)
+  const handleJackRefreshAndDispatchAll = useCallback(async () => {
+    if (!isJackOwner) return;
+    setErrorMsg(null);
+    setJackRedispatchBusy(true);
+    try {
+      const res = await fetch('/api/admin/rides/dispatch-all-open', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ adminId: activeAdmin.id }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        dispatchedCount?: number;
+        syncedCurrentCount?: number;
+        healedDrivers?: number;
+        updatedRideIds?: string[];
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Live dispatch refresh failed.');
+        return;
+      }
+      if (Array.isArray(data.updatedRideIds) && data.updatedRideIds.length > 0) {
+        removeLocalTerminalRidesBatch(data.updatedRideIds);
+      }
+      const synced = Number(data.syncedCurrentCount || 0);
+      const dispatched = Number(data.dispatchedCount || 0);
+      const healed = Number(data.healedDrivers || 0);
+      setNotice(
+        `Live Dispatch Refreshed: ${synced} current ride${synced === 1 ? '' : 's'} synced to Driver App · ${dispatched} open/lost ride${dispatched === 1 ? '' : 's'} dispatched · ${healed} driver status${healed === 1 ? '' : 'es'} healed.`
+      );
+      await onRefresh();
+    } catch {
+      setErrorMsg('Network error during live dispatch refresh. Please try again.');
+    } finally {
+      setJackRedispatchBusy(false);
+    }
+  }, [isJackOwner, authToken, activeAdmin.id, onRefresh]);
+
+  // Jack Hardy ONLY: Re-dispatch any individual lost or active ride either to #1 Queue OR directly as Current Ride on a Driver App
+  const handleJackRedispatchRide = useCallback(
+    async (
+      ride: RideRecord,
+      mode: 'queue' | 'make_current',
+      explicitTargetDriverId?: string
+    ) => {
+      if (!isJackOwner) return;
+      setErrorMsg(null);
+      setJackRedispatchBusy(true);
+      try {
+        const targetDriverId =
+          explicitTargetDriverId ??
+          jackTargetDriverByRide[ride.id] ??
+          ride.driverId ??
+          ride.requestedDriverId ??
+          '';
+        const res = await fetch(`/api/admin/rides/${ride.id}/redispatch-now`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            adminId: activeAdmin.id,
+            mode,
+            targetDriverId: mode === 'make_current' && targetDriverId ? targetDriverId : undefined,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          status?: RideRecord['status'];
+          driverId?: string | null;
+          driverName?: string | null;
+          scheduledFor?: string | null;
+        };
+        if (!res.ok) {
+          setErrorMsg(data.error || 'Could not re-dispatch ride.');
+          return;
+        }
+        // Clear any local terminal override so the ride immediately appears live on Driver/Rider apps
+        removeLocalTerminalRide(ride.id);
+
+        const nextStatus: RideRecord['status'] =
+          data.status || (mode === 'make_current' ? 'accepted' : 'requested');
+        const nextDriverId = mode === 'make_current' ? data.driverId || '' : '';
+        const nextDriverName = mode === 'make_current' ? data.driverName || '' : '';
+        const nextScheduledFor =
+          data.scheduledFor ?? (ride.isScheduled ? new Date().toISOString() : '');
+
+        // Immediately sync the re-dispatched active status to Cloud Firestore so cloud backup never reverts it
+        if (isCloudAdminVerified) {
+          try {
+            if (ride.isScheduled) {
+              const mirrorOk = await saveCloudScheduledRideRecord({
+                rideId: ride.id,
+                riderId: ride.riderId,
+                riderName: ride.riderName,
+                riderPhone: ride.riderPhone || '',
+                isGuest: Boolean(ride.isGuest),
+                driverId: nextDriverId,
+                driverName: nextDriverName,
+                requestedDriverId: ride.requestedDriverId || '',
+                pickupAddress: ride.pickupAddress,
+                pickupLat: ride.pickupLat,
+                pickupLng: ride.pickupLng,
+                dropoffAddress: ride.dropoffAddress,
+                dropoffLat: ride.dropoffLat,
+                dropoffLng: ride.dropoffLng,
+                scheduledFor: nextScheduledFor || new Date().toISOString(),
+                scheduledAccepted: mode === 'make_current',
+                scheduledAcceptedAt: mode === 'make_current' ? new Date().toISOString() : '',
+                scheduledDispatchLeadMinutes: Number(ride.scheduledDispatchLeadMinutes || 30),
+                status: nextStatus,
+                paymentMethod: ride.paymentMethod,
+                distanceMiles: Number(ride.distanceMiles || 0),
+                durationMinutes: Number(ride.durationMinutes || 0),
+                pickupDistanceFromMansfield: Number(ride.pickupDistanceFromMansfield || 0),
+                dropoffDistanceFromMansfield: Number(ride.dropoffDistanceFromMansfield || 0),
+                baseMileageFee: Number(ride.baseMileageFee || 0),
+                baseTimeFee: Number(ride.baseTimeFee || 0),
+                pickupZoneFee: Number(ride.pickupZoneFee || 0),
+                dropoffZoneFee: Number(ride.dropoffZoneFee || 0),
+                needsCarSeat: Boolean(ride.needsCarSeat),
+                carSeatFee: Number(ride.carSeatFee || 0),
+                outOfRangeFee: Number(ride.outOfRangeFee || 0),
+                bookingFee: Number(ride.bookingFee || 0),
+                discountType: ride.discountType || '',
+                discountAmount: Number(ride.discountAmount || 0),
+                tipAmount: Number(ride.tipAmount || 0),
+                totalFare: Number(ride.totalFare || 0),
+                driverShare: Number(ride.driverShare || 0),
+                companyShare: Number(ride.companyShare || 0),
+                receiptNumber: ride.receiptNumber || '',
+                businessDate: state.businessDate || ride.businessDate,
+                bookedAt: ride.createdAt,
+              });
+              if (mirrorOk) {
+                const localKey = `${nextStatus}|${nextDriverId}|${nextDriverName}|${mode === 'make_current'}|${nextScheduledFor}|${ride.pickupAddress}|${ride.dropoffAddress}|${Number(ride.totalFare || 0)}|${Number(ride.driverShare || 0)}|${Number(ride.companyShare || 0)}`;
+                backedUpScheduledFingerprintRef.current.set(ride.id, localKey);
+              }
+            }
+            await saveCloudRideLedgerRecord({
+              rideId: ride.id,
+              riderId: ride.riderId,
+              riderName: ride.riderName,
+              riderPhone: ride.riderPhone || '',
+              isGuest: Boolean(ride.isGuest),
+              isScheduled: Boolean(ride.isScheduled),
+              scheduledFor: nextScheduledFor || '',
+              driverId: nextDriverId,
+              driverName: nextDriverName,
+              pickupAddress: ride.pickupAddress,
+              pickupLat: ride.pickupLat,
+              pickupLng: ride.pickupLng,
+              dropoffAddress: ride.dropoffAddress,
+              dropoffLat: ride.dropoffLat,
+              dropoffLng: ride.dropoffLng,
+              status: nextStatus,
+              paymentMethod: ride.paymentMethod,
+              paymentProvider: ride.paymentProvider || (ride.squarePaymentId ? 'square' : ride.paymentMethod),
+              cardLast4: ride.cardLast4 || '',
+              cardBrand: ride.cardBrand || '',
+              squarePaymentId: ride.squarePaymentId || '',
+              squareReceiptUrl: ride.squareReceiptUrl || '',
+              distanceMiles: Number(ride.distanceMiles || 0),
+              durationMinutes: Number(ride.durationMinutes || 0),
+              discountType: ride.discountType || '',
+              discountAmount: Number(ride.discountAmount || 0),
+              tipAmount: Number(ride.tipAmount || 0),
+              totalFare: Number(ride.totalFare || 0),
+              driverShare: Number(ride.driverShare || 0),
+              companyShare: Number(ride.companyShare || 0),
+              refundAmount: Number(ride.refundAmount || 0),
+              receiptNumber: ride.receiptNumber || '',
+              businessDate: state.businessDate || ride.businessDate,
+              bookedAt: ride.createdAt,
+              completedAt: '',
+            });
+          } catch {
+            // Periodic cloud sync will retry automatically
+          }
+        }
+
+        setNotice(
+          mode === 'make_current'
+            ? `Pushed ${ride.riderName}'s ride live as Current Ride on ${nextDriverName || 'Driver'}'s Driver App!`
+            : `Re-dispatched ${ride.riderName}'s ride immediately to #1 priority Driver Queue!`
+        );
+        await onRefresh();
+      } catch {
+        setErrorMsg('Network error while re-dispatching ride. Please try again.');
+      } finally {
+        setJackRedispatchBusy(false);
+      }
+    },
+    [
+      isJackOwner,
+      jackTargetDriverByRide,
+      authToken,
+      activeAdmin.id,
+      isCloudAdminVerified,
+      saveCloudScheduledRideRecord,
+      saveCloudRideLedgerRecord,
+      state.businessDate,
+      onRefresh,
+    ]
+  );
 
   const handleOnboardDriver = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2046,6 +2263,65 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         !isScheduledRidePastExpired(r, nowMs)
     );
   }, [state.rides, cloudTerminalScheduledRideIds]);
+
+  // Jack Hardy ONLY: Lost & Recoverable Rides (past-window uncompleted rides, rides hidden by stale cache, or dropped/cancelled rides from the past 72h)
+  const jackRecoverableLostRides = useMemo(() => {
+    if (!isJackOwner) return [];
+    const nowMs = Date.now();
+    const recentCutoffMs = nowMs - 72 * 60 * 60 * 1000;
+    const liveIds = new Set(liveEditableRides.map((r) => r.id));
+    return state.rides
+      .filter((r) => {
+        if (liveIds.has(r.id)) return false;
+        if (r.status === 'completed') return false;
+        if (
+          String(r.riderName || '').trim().toLowerCase() === 'square customer' ||
+          r.riderId === 'rider-sq-28btw8t5Khfc' ||
+          r.id === 'ride-1797472763142-ihv40'
+        ) {
+          return false;
+        }
+        const refMs = Date.parse(r.scheduledFor || r.completedAt || r.createdAt);
+        const isToday = r.businessDate === state.businessDate;
+        const isRecent = Number.isFinite(refMs) && refMs >= recentCutoffMs;
+        if (
+          [
+            'pending_admin_approval',
+            'requested',
+            'accepted',
+            'queued',
+            'arrived',
+            'in_progress',
+            'at_stop',
+          ].includes(r.status)
+        ) {
+          return isToday || isRecent;
+        }
+        if (r.status === 'cancelled_rider' || r.status === 'cancelled_driver') {
+          return isToday || isRecent;
+        }
+        return false;
+      })
+      .sort(
+        (a, b) =>
+          Date.parse(b.scheduledFor || b.completedAt || b.createdAt) -
+          Date.parse(a.scheduledFor || a.completedAt || a.createdAt)
+      );
+  }, [isJackOwner, state.rides, state.businessDate, liveEditableRides]);
+
+  const approvedDriversForRedispatch = useMemo(
+    () =>
+      state.drivers
+        .filter((d) => d.isApproved)
+        .sort((a, b) => {
+          if (a.userId === 'admin-2') return -1;
+          if (b.userId === 'admin-2') return 1;
+          const rank = (s: string) =>
+            s === 'available' ? 0 : s === 'on_ride' ? 1 : s === 'on_break' ? 2 : 3;
+          return rank(a.status) - rank(b.status) || a.name.localeCompare(b.name);
+        }),
+    [state.drivers]
+  );
 
   const editingRide = useMemo(
     () => (editingRideId ? state.rides.find((r) => r.id === editingRideId) || null : null),
@@ -2621,6 +2897,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
+            {/* Jack Hardy ONLY: Master Live Dispatch Refresh across all lost & active rides */}
+            {isJackOwner && (
+              <button
+                type="button"
+                disabled={jackRedispatchBusy}
+                onClick={() => void handleJackRefreshAndDispatchAll()}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer whitespace-nowrap shadow-xs transition-colors"
+              >
+                <RefreshCw className={`h-4 w-4 ${jackRedispatchBusy ? 'animate-spin' : ''}`} />
+                {jackRedispatchBusy ? 'Refreshing Dispatch...' : 'Refresh & Re-Dispatch Rides'}
+              </button>
+            )}
+
             {/* Live Fleet (Visible to ALL Admins) */}
             <button
               type="button"
@@ -3160,11 +3449,27 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </h2>
                   <p className="text-xs text-slate-600">
                     All Admins can edit current or scheduled ride details (payment info locked) or cancel without charges per customer request.
+                    {isJackOwner
+                      ? ' Jack Hardy can refresh, re-dispatch, or push any ride directly as Current on a Driver App.'
+                      : ''}
                   </p>
                 </div>
-                <span className="font-mono text-xs font-bold text-blue-800">
-                  {liveEditableRides.length} active
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isJackOwner && (
+                    <button
+                      type="button"
+                      disabled={jackRedispatchBusy}
+                      onClick={() => void handleJackRefreshAndDispatchAll()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${jackRedispatchBusy ? 'animate-spin' : ''}`} />
+                      Refresh &amp; Re-Dispatch All Rides
+                    </button>
+                  )}
+                  <span className="font-mono text-xs font-bold text-blue-800">
+                    {liveEditableRides.length} active
+                  </span>
+                </div>
               </div>
               <div className="divide-y divide-slate-100">
                 {liveEditableRides.map((ride) => {
@@ -3177,6 +3482,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     ? `${drv.name} (24/7 Rides — ${ride.riderName})`
                     : `Pickup: ${ride.pickupAddress}`;
                   const mapUrls = buildGoogleMapsLocationUrls(pinLat, pinLng, pinLabel);
+                  const selectedTargetDrv =
+                    jackTargetDriverByRide[ride.id] ??
+                    ride.driverId ??
+                    ride.requestedDriverId ??
+                    approvedDriversForRedispatch[0]?.userId ??
+                    '';
                   return (
                     <div
                       key={ride.id}
@@ -3219,6 +3530,47 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {isJackOwner && (
+                          <>
+                            <select
+                              aria-label={`Select driver for ${ride.riderName}`}
+                              value={selectedTargetDrv}
+                              onChange={(e) =>
+                                setJackTargetDriverByRide((prev) => ({
+                                  ...prev,
+                                  [ride.id]: e.target.value,
+                                }))
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
+                            >
+                              {approvedDriversForRedispatch.map((d) => (
+                                <option key={d.userId} value={d.userId}>
+                                  {d.name} ({d.status.replace('_', ' ')})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={jackRedispatchBusy}
+                              onClick={() =>
+                                void handleJackRedispatchRide(ride, 'make_current', selectedTargetDrv)
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                            >
+                              <Car className="h-3 w-3" />
+                              Push Current to Driver App
+                            </button>
+                            <button
+                              type="button"
+                              disabled={jackRedispatchBusy}
+                              onClick={() => void handleJackRedispatchRide(ride, 'queue')}
+                              className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Re-Dispatch to Queue
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={() => setEditingRideId(ride.id)}
@@ -3268,6 +3620,128 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Jack Hardy ONLY: Lost & Recoverable Rides Re-Dispatch Center */}
+          {isJackOwner && (
+            <div className="rounded-2xl border border-amber-300 bg-white overflow-hidden">
+              <div className="border-b border-amber-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 bg-amber-50/70">
+                <div>
+                  <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                    <RotateCcw className="h-4 w-4 text-amber-700" />
+                    Jack Hardy Only — Lost Rides &amp; Live Dispatch Refresh
+                  </h2>
+                  <p className="text-xs text-slate-700">
+                    Recover lost, past-window, or dropped rides from the last 72 hours and push them directly onto a Driver App as Current or back to #1 priority queue.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={jackRedispatchBusy}
+                    onClick={() => void handleJackRefreshAndDispatchAll()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${jackRedispatchBusy ? 'animate-spin' : ''}`} />
+                    Refresh &amp; Sync All Rides Now
+                  </button>
+                  <span className="font-mono text-xs font-bold text-amber-900">
+                    {jackRecoverableLostRides.length} recoverable
+                  </span>
+                </div>
+              </div>
+              {jackRecoverableLostRides.length === 0 ? (
+                <div className="px-5 py-4 text-xs text-slate-600">
+                  No lost or dropped rides found from the last 72 hours. Use <strong>Refresh &amp; Sync All Rides Now</strong> above anytime to verify all active rides stay current on Driver Apps.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {jackRecoverableLostRides.map((ride) => {
+                    const selectedTargetDrv =
+                      jackTargetDriverByRide[ride.id] ??
+                      ride.driverId ??
+                      ride.requestedDriverId ??
+                      approvedDriversForRedispatch[0]?.userId ??
+                      '';
+                    return (
+                      <div
+                        key={`lost-${ride.id}`}
+                        className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-amber-50/40"
+                      >
+                        <div className="space-y-0.5 min-w-[220px]">
+                          <div className="font-extrabold text-slate-900">
+                            {ride.riderName}
+                            {ride.riderPhone ? ` (${ride.riderPhone})` : ''}{' '}
+                            <span className="ml-1 font-mono text-[10px] uppercase text-amber-800">
+                              [{ride.status.replace(/_/g, ' ')}]
+                            </span>
+                            {ride.isScheduled && (
+                              <span className="ml-1.5 font-mono text-[10px] text-blue-700">
+                                · Scheduled{' '}
+                                {ride.scheduledFor
+                                  ? new Date(ride.scheduledFor).toLocaleString([], {
+                                      month: 'short',
+                                      day: 'numeric',
+                                      hour: 'numeric',
+                                      minute: '2-digit',
+                                    })
+                                  : ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-600">
+                            {ride.pickupAddress} → {ride.dropoffAddress}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            Fare: ${Number(ride.totalFare || 0).toFixed(2)} ({ride.paymentMethod.toUpperCase()}) ·{' '}
+                            {ride.driverName ? `Last Driver: ${ride.driverName}` : 'Unassigned'}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            aria-label={`Select driver for lost ride ${ride.riderName}`}
+                            value={selectedTargetDrv}
+                            onChange={(e) =>
+                              setJackTargetDriverByRide((prev) => ({
+                                ...prev,
+                                [ride.id]: e.target.value,
+                              }))
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
+                          >
+                            {approvedDriversForRedispatch.map((d) => (
+                              <option key={d.userId} value={d.userId}>
+                                {d.name} ({d.status.replace('_', ' ')})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={jackRedispatchBusy}
+                            onClick={() =>
+                              void handleJackRedispatchRide(ride, 'make_current', selectedTargetDrv)
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                          >
+                            <Car className="h-3 w-3" />
+                            Push Current to Driver App
+                          </button>
+                          <button
+                            type="button"
+                            disabled={jackRedispatchBusy}
+                            onClick={() => void handleJackRedispatchRide(ride, 'queue')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Re-Dispatch to Queue
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -4886,8 +5360,36 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </div>
                 </div>
 
-                {(!isDone || !isTerminalStatus) && (
+                {(!isDone || !isTerminalStatus || (isJackOwner && sr.status !== 'completed')) && (
                   <div className="flex flex-wrap items-center gap-2">
+                    {isJackOwner && sr.status !== 'completed' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={jackRedispatchBusy}
+                          onClick={() =>
+                            void handleJackRedispatchRide(
+                              sr,
+                              'make_current',
+                              sr.driverId || sr.requestedDriverId || approvedDriversForRedispatch[0]?.userId
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                        >
+                          <Car className="h-3.5 w-3.5" />
+                          Push Current to Driver App
+                        </button>
+                        <button
+                          type="button"
+                          disabled={jackRedispatchBusy}
+                          onClick={() => void handleJackRedispatchRide(sr, 'queue')}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Re-Dispatch to Queue
+                        </button>
+                      </>
+                    )}
                     {!isTerminalStatus && (
                       <button
                         type="button"
@@ -4914,7 +5416,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         {sr.scheduledReminder2hSentAt ? 'Resend Reminder' : 'Send Reminder Now'}
                       </button>
                     )}
-                    {!isDone && sr.status === 'requested' && sr.driverId && (
+                    {isJackOwner && !isDone && sr.status === 'requested' && sr.driverId && (
                       <button
                         type="button"
                         onClick={() =>
@@ -4966,6 +5468,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {isJackOwner && (
+                  <button
+                    type="button"
+                    disabled={jackRedispatchBusy}
+                    onClick={() => void handleJackRefreshAndDispatchAll()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${jackRedispatchBusy ? 'animate-spin' : ''}`} />
+                    Refresh &amp; Re-Dispatch All Rides
+                  </button>
+                )}
                 {isMainAdmin && isCloudAdminVerified && (
                   <button
                     type="button"

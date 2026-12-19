@@ -53,6 +53,7 @@ import {
   calculateDriverDailyNet,
   calculateEstimatedTripFare,
   canDriverReceiveRide,
+  getBusinessDateString,
   getScheduledDispatchOpenAt,
   isScheduledRideIn15MinRedispatchWindow,
   isScheduledRidePastExpired,
@@ -439,10 +440,9 @@ export const DriverView: React.FC<DriverViewProps> = ({
           r.driverId === driver.userId &&
           !r.completedAt &&
           !cloudTerminalScheduledRideIds.has(r.id) &&
-          !isScheduledRidePastExpired(r, nowMs) &&
           ['accepted', 'arrived', 'in_progress', 'at_stop'].includes(r.status)
       ) || null,
-    [state.rides, driver.userId, cloudTerminalScheduledRideIds, nowMs]
+    [state.rides, driver.userId, cloudTerminalScheduledRideIds]
   );
 
   const queuedRide: RideRecord | null = useMemo(
@@ -452,10 +452,9 @@ export const DriverView: React.FC<DriverViewProps> = ({
           r.driverId === driver.userId &&
           !r.completedAt &&
           !cloudTerminalScheduledRideIds.has(r.id) &&
-          !isScheduledRidePastExpired(r, nowMs) &&
           r.status === 'queued'
       ) || null,
-    [state.rides, driver.userId, cloudTerminalScheduledRideIds, nowMs]
+    [state.rides, driver.userId, cloudTerminalScheduledRideIds]
   );
 
   const hasActiveOrQueuedRide = Boolean(activeRide || queuedRide);
@@ -507,6 +506,37 @@ export const DriverView: React.FC<DriverViewProps> = ({
             Date.parse(a.scheduledFor || a.createdAt) - Date.parse(b.scheduledFor || b.createdAt)
         ),
     [state.rides, state.drivers, driver, nowMs, cloudTerminalScheduledRideIds]
+  );
+
+  // Uncompleted past-window scheduled rides from TODAY (so a missed/lost ride like Shelly Benner 2:20 PM can be re-dispatched in 1 tap!)
+  const earlierTodayUncompletedScheduledRides = useMemo(
+    () =>
+      state.rides
+        .filter((r) => {
+          if (!r.isScheduled || r.completedAt) return false;
+          if (['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)) return false;
+          if (cloudTerminalScheduledRideIds.has(r.id)) return false;
+          if (['accepted', 'arrived', 'in_progress', 'at_stop', 'queued'].includes(r.status)) {
+            return false;
+          }
+          if (!isScheduledRidePastExpired(r, nowMs)) return false;
+          const schedBDate = r.scheduledFor
+            ? getBusinessDateString(new Date(r.scheduledFor))
+            : r.businessDate;
+          if (schedBDate !== state.businessDate && r.businessDate !== state.businessDate) {
+            return false;
+          }
+          return (
+            r.driverId === driver.userId ||
+            r.requestedDriverId === driver.userId ||
+            (!r.driverId && canDriverReceiveRide(driver, r))
+          );
+        })
+        .sort(
+          (a, b) =>
+            Date.parse(b.scheduledFor || b.createdAt) - Date.parse(a.scheduledFor || a.createdAt)
+        ),
+    [state.rides, state.businessDate, driver, nowMs, cloudTerminalScheduledRideIds]
   );
 
   const waitTimer = useMemo(() => {
@@ -1127,25 +1157,47 @@ export const DriverView: React.FC<DriverViewProps> = ({
               </button>
             )}
 
+            {driver.status === 'on_ride' && !activeRide && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const { ok, data } = await callApi(
+                    `/api/drivers/${driver.userId}/status`,
+                    'POST',
+                    { action: 'sync_available' }
+                  );
+                  if (ok) {
+                    showToast(data?.message || 'Status synced — you are now Available for dispatch.');
+                  }
+                }}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Power className="h-4 w-4" />
+                Not on a Ride? Sync Available
+              </button>
+            )}
+
             {/* Dedicated Scheduled Rides Button (replaces permanent main-page block) */}
             <button
               type="button"
               onClick={() => setShowScheduledModal(true)}
               className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                scheduledRides.length > 0
+                scheduledRides.length + earlierTodayUncompletedScheduledRides.length > 0
                   ? 'border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100'
                   : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
               }`}
             >
               <Calendar
                 className={`h-4 w-4 ${
-                  scheduledRides.length > 0 ? 'text-amber-700' : 'text-blue-700'
+                  scheduledRides.length + earlierTodayUncompletedScheduledRides.length > 0
+                    ? 'text-amber-700'
+                    : 'text-blue-700'
                 }`}
               />
               <span>Scheduled Rides</span>
-              {scheduledRides.length > 0 && (
+              {scheduledRides.length + earlierTodayUncompletedScheduledRides.length > 0 && (
                 <span className="rounded-md bg-amber-600 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-white tabular-nums">
-                  {scheduledRides.length}
+                  {scheduledRides.length + earlierTodayUncompletedScheduledRides.length}
                 </span>
               )}
             </button>
@@ -3599,6 +3651,67 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     </div>
                   );
                 })
+              )}
+
+              {earlierTodayUncompletedScheduledRides.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wide text-red-700">
+                    Earlier Today — Uncompleted ({earlierTodayUncompletedScheduledRides.length}) · Tap to Re-Dispatch &amp; Start Now
+                  </div>
+                  {earlierTodayUncompletedScheduledRides.map((sr) => (
+                    <div
+                      key={sr.id}
+                      className="rounded-xl border border-red-300 bg-red-50/50 p-3.5 text-xs space-y-2"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="font-extrabold text-slate-900 text-sm">
+                            {sr.riderName}
+                            {sr.riderPhone ? ` · ${sr.riderPhone}` : ''} ·{' '}
+                            <span className="font-mono text-amber-800 tabular-nums">
+                              ${sr.totalFare.toFixed(2)} ({sr.paymentMethod.toUpperCase()})
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-bold text-red-800">
+                            Original Time:{' '}
+                            {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'Earlier Today'}
+                          </div>
+                          <div className="text-slate-700">
+                            <span className="font-semibold">Pickup:</span> {sr.pickupAddress} →{' '}
+                            <span className="font-semibold">Dropoff:</span> {sr.dropoffAddress}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const { ok, data } = await callApi(
+                              `/api/rides/${sr.id}/redispatch-accept`,
+                              'POST',
+                              { driverId: driver.userId },
+                              `Re-dispatched & accepted ${sr.riderName}'s ride!`
+                            );
+                            if (ok) {
+                              setShowScheduledModal(false);
+                              setDriverSection('dispatch');
+                              if (data?.status === 'accepted') {
+                                launchFreeGoogleMapsDirections({
+                                  originLat: driverPhoneGps?.lat ?? driver.lat,
+                                  originLng: driverPhoneGps?.lng ?? driver.lng,
+                                  destinationAddress: sr.pickupAddress,
+                                  lat: sr.pickupLat,
+                                  lng: sr.pickupLng,
+                                });
+                              }
+                            }
+                          }}
+                          className="min-h-[40px] rounded-xl bg-red-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-red-700 whitespace-nowrap cursor-pointer"
+                        >
+                          Re-Dispatch &amp; Accept Now
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </div>

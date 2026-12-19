@@ -3182,6 +3182,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         navApp={riderOsNavApp}
                         heightClass={phone.isPhone ? 'h-[215px]' : 'h-[255px]'}
                         hideNavLinks
+                        showRadarPing
                       />
                     )}
 
@@ -4908,6 +4909,15 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   heightClass={
                     phone.isPhone ? (phone.isLandscape ? 'h-[210px]' : 'h-[230px]') : 'h-[300px]'
                   }
+                  showRadarPing
+                  nearbyAvailableDrivers={onlineDrivers
+                    .filter((d) => d.status === 'available')
+                    .map((d) => ({
+                      id: d.userId,
+                      label: d.name.split(' ')[0],
+                      queuePosition: d.queuePosition,
+                    }))}
+                  isSearchingForDriver={activeRide?.status === 'requested'}
                 />
 
                 {/* Online Drivers Selectable Directory (Driver location hidden until ride is accepted) */}

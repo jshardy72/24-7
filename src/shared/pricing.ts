@@ -1230,8 +1230,11 @@ export function isScheduledRidePastExpired(
   if (isRideStatusTerminal(ride.status)) {
     return true;
   }
-  // Never mark a live trip already in motion as expired
-  if (ride.status && ['arrived', 'in_progress', 'at_stop'].includes(String(ride.status))) {
+  // Never mark a live, accepted, or queued ride as expired — it must remain visible until completed or cancelled
+  if (
+    ride.status &&
+    ['accepted', 'queued', 'arrived', 'in_progress', 'at_stop'].includes(String(ride.status))
+  ) {
     return false;
   }
   const schedMs = Date.parse(ride.scheduledFor);
