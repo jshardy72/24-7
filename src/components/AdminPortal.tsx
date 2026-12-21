@@ -88,6 +88,10 @@ import { AdminLaunchReadinessPanel } from './AdminLaunchReadinessPanel';
 import { AdminAdminsPanel } from './AdminAdminsPanel';
 import { AdminDriversPanel } from './AdminDriversPanel';
 import { AdminDriverCheckoutPanel } from './AdminDriverCheckoutPanel';
+import {
+  AnimatedRideCardList,
+  AnimatedRideCardPresence,
+} from './AnimatedRideCardList';
 import { AdminRideEditModal } from './AdminRideEditModal';
 import type { AdminTransactionRange } from '../shared/types';
 import { useFirebase } from '../contexts/FirebaseContext';
@@ -3345,79 +3349,87 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         <div className="space-y-6">
 
           {/* Guest Checkout Approval Queue — Mandatory Keyed-In Reason Sent Directly to Rider Live Chat (Full Admins Only) */}
-          {!isLimitedAdmin && pendingGuestRides.length > 0 && (
-            <div className="rounded-2xl border-2 border-amber-500 bg-amber-50 p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-sm font-extrabold text-amber-950">
-                  <Phone className="h-4 w-4 text-amber-700" />
-                  Guest Checkout Rides — Approve or Decline with Mandatory Reason (Sent to Live Chat)
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setTab('chat')}
-                  className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-700 cursor-pointer"
-                >
-                  Open Guest Live Chat
-                </button>
-              </div>
-              {pendingGuestRides.map((gr) => {
-                const reasonVal = guestReasonDrafts[gr.id] || '';
-                return (
-                  <div
-                    key={gr.id}
-                    className="rounded-xl bg-white border border-amber-200 p-4 text-xs space-y-3"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-extrabold text-slate-900">
-                          {gr.riderName} · <span className="font-mono text-blue-700">{gr.riderPhone}</span>
-                        </div>
-                        <div className="text-slate-600 mt-0.5">
-                          {gr.pickupAddress} → {gr.dropoffAddress} · Quoted{' '}
-                          <span className="font-mono font-bold">${gr.totalFare.toFixed(2)}</span> (
-                          {gr.paymentMethod.toUpperCase()})
-                        </div>
-                      </div>
+          {!isLimitedAdmin && (
+            <AnimatedRideCardPresence
+              item={pendingGuestRides.length > 0 ? pendingGuestRides : null}
+              getKey={() => 'guest-checkout-queue-panel'}
+              renderItem={(guestQueue) => (
+                <div className="rounded-2xl border-2 border-amber-500 bg-amber-50 p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm font-extrabold text-amber-950">
+                      <Phone className="h-4 w-4 text-amber-700" />
+                      Guest Checkout Rides — Approve or Decline with Mandatory Reason (Sent to Live Chat)
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={reasonVal}
-                        onChange={(e) =>
-                          setGuestReasonDrafts((prev) => ({ ...prev, [gr.id]: e.target.value }))
-                        }
-                        placeholder="Enter mandatory approval or decline reason (sent to Guest Live Chat)..."
-                        className="flex-1 min-w-[240px] rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setEditingRideId(gr.id)}
-                        className="inline-flex items-center gap-1 rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-900 hover:bg-indigo-100 cursor-pointer"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                        Edit / Cancel Ride
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!reasonVal.trim()}
-                        onClick={() => handleGuestDecision(gr.id, false, reasonVal)}
-                        className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-800 hover:bg-red-100 disabled:opacity-40 cursor-pointer"
-                      >
-                        Decline
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!reasonVal.trim()}
-                        onClick={() => handleGuestDecision(gr.id, true, reasonVal)}
-                        className="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
-                      >
-                        Approve &amp; Dispatch Ride
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab('chat')}
+                      className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-700 cursor-pointer"
+                    >
+                      Open Guest Live Chat
+                    </button>
                   </div>
-                );
-              })}
-            </div>
+                  <AnimatedRideCardList
+                    items={guestQueue}
+                    getKey={(gr) => gr.id}
+                    itemSpacing="md"
+                    renderItem={(gr) => {
+                      const reasonVal = guestReasonDrafts[gr.id] || '';
+                      return (
+                        <div className="rounded-xl bg-white border border-amber-200 p-4 text-xs space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="text-sm font-extrabold text-slate-900">
+                                {gr.riderName} · <span className="font-mono text-blue-700">{gr.riderPhone}</span>
+                              </div>
+                              <div className="text-slate-600 mt-0.5">
+                                {gr.pickupAddress} → {gr.dropoffAddress} · Quoted{' '}
+                                <span className="font-mono font-bold">${gr.totalFare.toFixed(2)}</span> (
+                                {gr.paymentMethod.toUpperCase()})
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={reasonVal}
+                              onChange={(e) =>
+                                setGuestReasonDrafts((prev) => ({ ...prev, [gr.id]: e.target.value }))
+                              }
+                              placeholder="Enter mandatory approval or decline reason (sent to Guest Live Chat)..."
+                              className="flex-1 min-w-[240px] rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setEditingRideId(gr.id)}
+                              className="inline-flex items-center gap-1 rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-900 hover:bg-indigo-100 cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              Edit / Cancel Ride
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!reasonVal.trim()}
+                              onClick={() => handleGuestDecision(gr.id, false, reasonVal)}
+                              className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-800 hover:bg-red-100 disabled:opacity-40 cursor-pointer"
+                            >
+                              Decline
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!reasonVal.trim()}
+                              onClick={() => handleGuestDecision(gr.id, true, reasonVal)}
+                              className="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
+                            >
+                              Approve &amp; Dispatch Ride
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                </div>
+              )}
+            />
           )}
 
           {/* Real-Time Mansfield Fleet & Rider Location Map */}
@@ -3440,188 +3452,192 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </div>
 
           {/* Current & Active Rides (Edit / Cancel Without Charge & Live Driver GPS) */}
-          {liveEditableRides.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-              <div className="border-b border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 bg-blue-50/50">
-                <div>
-                  <h2 className="text-sm font-extrabold text-slate-900">
-                    Current &amp; Active Rides — Edit Ride Details or Track Live Driver GPS
-                  </h2>
-                  <p className="text-xs text-slate-600">
-                    All Admins can edit current or scheduled ride details (payment info locked) or cancel without charges per customer request.
-                    {isJackOwner
-                      ? ' Jack Hardy can refresh, re-dispatch, or push any ride directly as Current on a Driver App.'
-                      : ''}
-                  </p>
+          <AnimatedRideCardPresence
+            item={liveEditableRides.length > 0 ? liveEditableRides : null}
+            getKey={() => 'active-dispatch-rides-panel'}
+            renderItem={(activeList) => (
+              <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+                <div className="border-b border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 bg-blue-50/50">
+                  <div>
+                    <h2 className="text-sm font-extrabold text-slate-900">
+                      Current &amp; Active Rides — Edit Ride Details or Track Live Driver GPS
+                    </h2>
+                    <p className="text-xs text-slate-600">
+                      All Admins can edit current or scheduled ride details (payment info locked) or cancel without charges per customer request.
+                      {isJackOwner
+                        ? ' Jack Hardy can refresh, re-dispatch, or push any ride directly as Current on a Driver App.'
+                        : ''}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isJackOwner && (
+                      <button
+                        type="button"
+                        disabled={jackRedispatchBusy}
+                        onClick={() => void handleJackRefreshAndDispatchAll()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${jackRedispatchBusy ? 'animate-spin' : ''}`} />
+                        Refresh &amp; Re-Dispatch All Rides
+                      </button>
+                    )}
+                    <span className="font-mono text-xs font-bold text-blue-800 tabular-nums">
+                      {activeList.length} active
+                    </span>
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {isJackOwner && (
-                    <button
-                      type="button"
-                      disabled={jackRedispatchBusy}
-                      onClick={() => void handleJackRefreshAndDispatchAll()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${jackRedispatchBusy ? 'animate-spin' : ''}`} />
-                      Refresh &amp; Re-Dispatch All Rides
-                    </button>
-                  )}
-                  <span className="font-mono text-xs font-bold text-blue-800">
-                    {liveEditableRides.length} active
-                  </span>
-                </div>
-              </div>
-              <div className="divide-y divide-slate-100">
-                {liveEditableRides.map((ride) => {
-                  const drv = ride.driverId
-                    ? state.drivers.find((d) => d.userId === ride.driverId) || null
-                    : null;
-                  const pinLat = drv ? drv.lat : ride.pickupLat;
-                  const pinLng = drv ? drv.lng : ride.pickupLng;
-                  const pinLabel = drv
-                    ? `${drv.name} (24/7 Rides — ${ride.riderName})`
-                    : `Pickup: ${ride.pickupAddress}`;
-                  const mapUrls = buildGoogleMapsLocationUrls(pinLat, pinLng, pinLabel);
-                  const selectedTargetDrv =
-                    jackTargetDriverByRide[ride.id] ??
-                    ride.driverId ??
-                    ride.requestedDriverId ??
-                    approvedDriversForRedispatch[0]?.userId ??
-                    '';
-                  return (
-                    <div
-                      key={ride.id}
-                      className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-slate-50"
-                    >
-                      <div className="space-y-0.5 min-w-[220px]">
-                        <div className="font-extrabold text-slate-900">
-                          {ride.riderName} → {drv ? drv.name : 'Awaiting Driver'}{' '}
-                          <span className="ml-1 font-mono text-[10px] uppercase text-blue-700">
-                            [{ride.status.replace(/_/g, ' ')}]
-                          </span>
+                <AnimatedRideCardList
+                  items={activeList}
+                  getKey={(ride) => ride.id}
+                  divided
+                  renderItem={(ride) => {
+                    const drv = ride.driverId
+                      ? state.drivers.find((d) => d.userId === ride.driverId) || null
+                      : null;
+                    const pinLat = drv ? drv.lat : ride.pickupLat;
+                    const pinLng = drv ? drv.lng : ride.pickupLng;
+                    const pinLabel = drv
+                      ? `${drv.name} (24/7 Rides — ${ride.riderName})`
+                      : `Pickup: ${ride.pickupAddress}`;
+                    const mapUrls = buildGoogleMapsLocationUrls(pinLat, pinLng, pinLabel);
+                    const selectedTargetDrv =
+                      jackTargetDriverByRide[ride.id] ??
+                      ride.driverId ??
+                      ride.requestedDriverId ??
+                      approvedDriversForRedispatch[0]?.userId ??
+                      '';
+                    return (
+                      <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-slate-50 transition-colors">
+                        <div className="space-y-0.5 min-w-[220px]">
+                          <div className="font-extrabold text-slate-900">
+                            {ride.riderName} → {drv ? drv.name : 'Awaiting Driver'}{' '}
+                            <span className="ml-1 font-mono text-[10px] uppercase text-blue-700">
+                              [{ride.status.replace(/_/g, ' ')}]
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600">
+                            {ride.pickupAddress} → {ride.dropoffAddress}
+                          </div>
+                          {ride.isScheduled && ride.scheduledFor && (() => {
+                            const openAt = getScheduledDispatchOpenAt(ride.scheduledFor);
+                            const ready = isScheduledRideReadyForDispatch(ride);
+                            const chosenDrv = ride.requestedDriverId
+                              ? state.drivers.find((d) => d.userId === ride.requestedDriverId)
+                              : null;
+                            return (
+                              <div className="text-[11px] font-semibold text-blue-800">
+                                Scheduled: {new Date(ride.scheduledFor).toLocaleString()} ·{' '}
+                                {chosenDrv ? `Choice: ${chosenDrv.name}` : 'Default: First Available'} ·{' '}
+                                {ready
+                                  ? '30-Min Dispatch Active'
+                                  : `Dispatches 30 min prior (${openAt ? openAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''})`}
+                              </div>
+                            );
+                          })()}
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {drv
+                              ? `Driver GPS: ${drv.lat.toFixed(5)}, ${drv.lng.toFixed(5)}${
+                                  drv.lastLocationUpdatedAt
+                                    ? ` · Updated ${new Date(drv.lastLocationUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                                    : ''
+                                }`
+                              : `Pickup GPS: ${ride.pickupLat.toFixed(5)}, ${ride.pickupLng.toFixed(5)}`}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-600">
-                          {ride.pickupAddress} → {ride.dropoffAddress}
-                        </div>
-                        {ride.isScheduled && ride.scheduledFor && (() => {
-                          const openAt = getScheduledDispatchOpenAt(ride.scheduledFor);
-                          const ready = isScheduledRideReadyForDispatch(ride);
-                          const chosenDrv = ride.requestedDriverId
-                            ? state.drivers.find((d) => d.userId === ride.requestedDriverId)
-                            : null;
-                          return (
-                            <div className="text-[11px] font-semibold text-blue-800">
-                              Scheduled: {new Date(ride.scheduledFor).toLocaleString()} ·{' '}
-                              {chosenDrv ? `Choice: ${chosenDrv.name}` : 'Default: First Available'} ·{' '}
-                              {ready
-                                ? '30-Min Dispatch Active'
-                                : `Dispatches 30 min prior (${openAt ? openAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''})`}
-                            </div>
-                          );
-                        })()}
-                        <div className="font-mono text-[11px] text-slate-500">
-                          {drv
-                            ? `Driver GPS: ${drv.lat.toFixed(5)}, ${drv.lng.toFixed(5)}${
-                                drv.lastLocationUpdatedAt
-                                  ? ` · Updated ${new Date(drv.lastLocationUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
-                                  : ''
-                              }`
-                            : `Pickup GPS: ${ride.pickupLat.toFixed(5)}, ${ride.pickupLng.toFixed(5)}`}
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {isJackOwner && (
-                          <>
-                            <select
-                              aria-label={`Select driver for ${ride.riderName}`}
-                              value={selectedTargetDrv}
-                              onChange={(e) =>
-                                setJackTargetDriverByRide((prev) => ({
-                                  ...prev,
-                                  [ride.id]: e.target.value,
-                                }))
-                              }
-                              className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
-                            >
-                              {approvedDriversForRedispatch.map((d) => (
-                                <option key={d.userId} value={d.userId}>
-                                  {d.name} ({d.status.replace('_', ' ')})
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              disabled={jackRedispatchBusy}
-                              onClick={() =>
-                                void handleJackRedispatchRide(ride, 'make_current', selectedTargetDrv)
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
-                            >
-                              <Car className="h-3 w-3" />
-                              Push Current to Driver App
-                            </button>
-                            <button
-                              type="button"
-                              disabled={jackRedispatchBusy}
-                              onClick={() => void handleJackRedispatchRide(ride, 'queue')}
-                              className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
-                            >
-                              <RotateCcw className="h-3 w-3" />
-                              Re-Dispatch to Queue
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setEditingRideId(ride.id)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-800 cursor-pointer"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          Edit / Cancel Ride
-                        </button>
-                        {drv && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {isJackOwner && (
+                            <>
+                              <select
+                                aria-label={`Select driver for ${ride.riderName}`}
+                                value={selectedTargetDrv}
+                                onChange={(e) =>
+                                  setJackTargetDriverByRide((prev) => ({
+                                    ...prev,
+                                    [ride.id]: e.target.value,
+                                  }))
+                                }
+                                className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
+                              >
+                                {approvedDriversForRedispatch.map((d) => (
+                                  <option key={d.userId} value={d.userId}>
+                                    {d.name} ({d.status.replace('_', ' ')})
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={jackRedispatchBusy}
+                                onClick={() =>
+                                  void handleJackRedispatchRide(ride, 'make_current', selectedTargetDrv)
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                              >
+                                <Car className="h-3 w-3" />
+                                Push Current to Driver App
+                              </button>
+                              <button
+                                type="button"
+                                disabled={jackRedispatchBusy}
+                                onClick={() => void handleJackRedispatchRide(ride, 'queue')}
+                                className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Re-Dispatch to Queue
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
-                            onClick={() =>
-                              callAdminApi(
-                                `/api/admin/drivers/${drv.userId}/request-location`,
-                                {},
-                                `On-demand GPS locate ping sent to ${drv.name}.`
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800 cursor-pointer"
+                            onClick={() => setEditingRideId(ride.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-800 cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            Edit / Cancel Ride
+                          </button>
+                          {drv && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                callAdminApi(
+                                  `/api/admin/drivers/${drv.userId}/request-location`,
+                                  {},
+                                  `On-demand GPS locate ping sent to ${drv.name}.`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-800 cursor-pointer"
+                            >
+                              <MapPin className="h-3 w-3" />
+                              Ping GPS
+                            </button>
+                          )}
+                          <a
+                            href={mapUrls.universalUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-blue-900 hover:bg-blue-50"
+                          >
+                            <Navigation className="h-3 w-3 text-blue-700" />
+                            Google Maps
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                          <a
+                            href={mapUrls.appleMapsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
                           >
                             <MapPin className="h-3 w-3" />
-                            Ping GPS
-                          </button>
-                        )}
-                        <a
-                          href={mapUrls.universalUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-blue-900 hover:bg-blue-50"
-                        >
-                          <Navigation className="h-3 w-3 text-blue-700" />
-                          Google Maps
-                          <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
-                        <a
-                          href={mapUrls.appleMapsUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800"
-                        >
-                          <MapPin className="h-3 w-3" />
-                          Apple Maps
-                          <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
+                            Apple Maps
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  }}
+                />
               </div>
-            </div>
-          )}
+            )}
+          />
 
           {/* Jack Hardy ONLY: Lost & Recoverable Rides Re-Dispatch Center */}
           {isJackOwner && (
@@ -3651,97 +3667,96 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </span>
                 </div>
               </div>
-              {jackRecoverableLostRides.length === 0 ? (
-                <div className="px-5 py-4 text-xs text-slate-600">
-                  No lost or dropped rides found from the last 72 hours. Use <strong>Refresh &amp; Sync All Rides Now</strong> above anytime to verify all active rides stay current on Driver Apps.
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-100">
-                  {jackRecoverableLostRides.map((ride) => {
-                    const selectedTargetDrv =
-                      jackTargetDriverByRide[ride.id] ??
-                      ride.driverId ??
-                      ride.requestedDriverId ??
-                      approvedDriversForRedispatch[0]?.userId ??
-                      '';
-                    return (
-                      <div
-                        key={`lost-${ride.id}`}
-                        className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-amber-50/40"
-                      >
-                        <div className="space-y-0.5 min-w-[220px]">
-                          <div className="font-extrabold text-slate-900">
-                            {ride.riderName}
-                            {ride.riderPhone ? ` (${ride.riderPhone})` : ''}{' '}
-                            <span className="ml-1 font-mono text-[10px] uppercase text-amber-800">
-                              [{ride.status.replace(/_/g, ' ')}]
+              <AnimatedRideCardList
+                items={jackRecoverableLostRides}
+                getKey={(ride) => `lost-${ride.id}`}
+                divided
+                emptyState={
+                  <div className="px-5 py-4 text-xs text-slate-600">
+                    No lost or dropped rides found from the last 72 hours. Use <strong>Refresh &amp; Sync All Rides Now</strong> above anytime to verify all active rides stay current on Driver Apps.
+                  </div>
+                }
+                renderItem={(ride) => {
+                  const selectedTargetDrv =
+                    jackTargetDriverByRide[ride.id] ??
+                    ride.driverId ??
+                    ride.requestedDriverId ??
+                    approvedDriversForRedispatch[0]?.userId ??
+                    '';
+                  return (
+                    <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-amber-50/40 transition-colors">
+                      <div className="space-y-0.5 min-w-[220px]">
+                        <div className="font-extrabold text-slate-900">
+                          {ride.riderName}
+                          {ride.riderPhone ? ` (${ride.riderPhone})` : ''}{' '}
+                          <span className="ml-1 font-mono text-[10px] uppercase text-amber-800">
+                            [{ride.status.replace(/_/g, ' ')}]
+                          </span>
+                          {ride.isScheduled && (
+                            <span className="ml-1.5 font-mono text-[10px] text-blue-700">
+                              · Scheduled{' '}
+                              {ride.scheduledFor
+                                ? new Date(ride.scheduledFor).toLocaleString([], {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                  })
+                                : ''}
                             </span>
-                            {ride.isScheduled && (
-                              <span className="ml-1.5 font-mono text-[10px] text-blue-700">
-                                · Scheduled{' '}
-                                {ride.scheduledFor
-                                  ? new Date(ride.scheduledFor).toLocaleString([], {
-                                      month: 'short',
-                                      day: 'numeric',
-                                      hour: 'numeric',
-                                      minute: '2-digit',
-                                    })
-                                  : ''}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-600">
-                            {ride.pickupAddress} → {ride.dropoffAddress}
-                          </div>
-                          <div className="font-mono text-[11px] text-slate-500">
-                            Fare: ${Number(ride.totalFare || 0).toFixed(2)} ({ride.paymentMethod.toUpperCase()}) ·{' '}
-                            {ride.driverName ? `Last Driver: ${ride.driverName}` : 'Unassigned'}
-                          </div>
+                          )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <select
-                            aria-label={`Select driver for lost ride ${ride.riderName}`}
-                            value={selectedTargetDrv}
-                            onChange={(e) =>
-                              setJackTargetDriverByRide((prev) => ({
-                                ...prev,
-                                [ride.id]: e.target.value,
-                              }))
-                            }
-                            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
-                          >
-                            {approvedDriversForRedispatch.map((d) => (
-                              <option key={d.userId} value={d.userId}>
-                                {d.name} ({d.status.replace('_', ' ')})
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={jackRedispatchBusy}
-                            onClick={() =>
-                              void handleJackRedispatchRide(ride, 'make_current', selectedTargetDrv)
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
-                          >
-                            <Car className="h-3 w-3" />
-                            Push Current to Driver App
-                          </button>
-                          <button
-                            type="button"
-                            disabled={jackRedispatchBusy}
-                            onClick={() => void handleJackRedispatchRide(ride, 'queue')}
-                            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Re-Dispatch to Queue
-                          </button>
+                        <div className="text-[11px] text-slate-600">
+                          {ride.pickupAddress} → {ride.dropoffAddress}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500">
+                          Fare: ${Number(ride.totalFare || 0).toFixed(2)} ({ride.paymentMethod.toUpperCase()}) ·{' '}
+                          {ride.driverName ? `Last Driver: ${ride.driverName}` : 'Unassigned'}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <select
+                          aria-label={`Select driver for lost ride ${ride.riderName}`}
+                          value={selectedTargetDrv}
+                          onChange={(e) =>
+                            setJackTargetDriverByRide((prev) => ({
+                              ...prev,
+                              [ride.id]: e.target.value,
+                            }))
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-800"
+                        >
+                          {approvedDriversForRedispatch.map((d) => (
+                            <option key={d.userId} value={d.userId}>
+                              {d.name} ({d.status.replace('_', ' ')})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={jackRedispatchBusy}
+                          onClick={() =>
+                            void handleJackRedispatchRide(ride, 'make_current', selectedTargetDrv)
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                        >
+                          <Car className="h-3 w-3" />
+                          Push Current to Driver App
+                        </button>
+                        <button
+                          type="button"
+                          disabled={jackRedispatchBusy}
+                          onClick={() => void handleJackRedispatchRide(ride, 'queue')}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Re-Dispatch to Queue
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }}
+              />
             </div>
           )}
 
@@ -5501,13 +5516,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </div>
             </div>
 
-            {upcomingScheduled.length === 0 ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-                No upcoming scheduled rides right now.
-              </div>
-            ) : (
-              <div className="space-y-3">{upcomingScheduled.map(renderScheduledCard)}</div>
-            )}
+            <AnimatedRideCardList
+              items={upcomingScheduled}
+              getKey={(sr) => sr.id}
+              itemSpacing="md"
+              emptyState={
+                <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                  No upcoming scheduled rides right now.
+                </div>
+              }
+              renderItem={(sr) => renderScheduledCard(sr)}
+            />
 
             {pastScheduled.length > 0 && (
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
@@ -5525,7 +5544,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </span>
                 </button>
                 {showPastScheduledRides && (
-                  <div className="space-y-3 pt-1">{pastScheduled.map(renderScheduledCard)}</div>
+                  <AnimatedRideCardList
+                    items={pastScheduled}
+                    getKey={(sr) => sr.id}
+                    itemSpacing="md"
+                    className="pt-1"
+                    renderItem={(sr) => renderScheduledCard(sr)}
+                  />
                 )}
               </div>
             )}

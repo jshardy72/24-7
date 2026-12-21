@@ -969,8 +969,8 @@ export const AdminRiderProfilesPanel: React.FC<AdminRiderProfilesPanelProps> = (
               </div>
               <p className="mt-0.5 text-xs text-slate-600">
                 Only riders with this VIP checkmark receive Senior &amp; Veteran pricing: $10.00
-                flat for up to 30 miles, 50% mileage after 30 miles, 50% off pickup/drop-off fees
-                outside 30 miles ($7.50 for &gt;30–45 mi / $12.50 over 45 mi), and $0 time &amp;
+                flat for up to 20 miles, 50% mileage after 20 miles, 50% off pickup/drop-off fees
+                outside 25 miles ($12.50 over 25 mi), and $0 time &amp;
                 card fees.
                 Click <strong>SAVE</strong> below to update the database.
               </p>

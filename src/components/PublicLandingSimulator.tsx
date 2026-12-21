@@ -22,7 +22,9 @@ import {
   AIRPORT_PRESETS,
   DOWNTOWN_MANSFIELD,
   IN_ZONE_MILEAGE_RATE,
+  OUT_OF_PERIMETER_FEE,
   OUT_ZONE_MILEAGE_RATE,
+  PERIMETER_FEE_RADIUS_MILES,
   SERVICE_RADIUS_MILES,
   TIME_RATE_PER_MIN,
   calculateRideQuote,
@@ -891,7 +893,7 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                     )}
                     {quote.outOfRangeFee > 0 && (
                       <div className="flex justify-between text-amber-900 font-semibold">
-                        <span>{quote.outOfRangeLabel || `Out-of-Zone Fee (>${SERVICE_RADIUS_MILES} mi · 50% VIP)`}</span>
+                        <span>{quote.outOfRangeLabel || `Out-of-Zone Fee (>${PERIMETER_FEE_RADIUS_MILES} mi · 50% VIP)`}</span>
                         <span className="font-mono">+${quote.outOfRangeFee.toFixed(2)}</span>
                       </div>
                     )}
@@ -907,7 +909,7 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                       Applies ONLY to VIP Senior &amp; Veteran riders with the VIP checkmark enabled
                       by an Admin: $10 flat for up to {SERVICE_RADIUS_MILES} miles, 50% mileage after{' '}
                       {SERVICE_RADIUS_MILES} miles, 50% off pickup/drop-off fees outside{' '}
-                      {SERVICE_RADIUS_MILES} miles ($7.50 for &gt;30–45 mi / $12.50 over 45 mi), and
+                      {PERIMETER_FEE_RADIUS_MILES} miles (${(OUT_OF_PERIMETER_FEE / 2).toFixed(2)} over {PERIMETER_FEE_RADIUS_MILES} mi), and
                       $0 time &amp; card fees.
                     </div>
                   </>
@@ -1044,7 +1046,7 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
               Rates: ${IN_ZONE_MILEAGE_RATE.toFixed(2)}/mi inside {SERVICE_RADIUS_MILES}-mile radius of
               Downtown Mansfield (${OUT_ZONE_MILEAGE_RATE.toFixed(2)}/mi outside {SERVICE_RADIUS_MILES}-mile radius) ·{' '}
               ${TIME_RATE_PER_MIN.toFixed(2)}/min · 0% card fee.
-              Pickup/drop-off fees outside {SERVICE_RADIUS_MILES} mi: $15 (&gt;30–45 mi) or $25 (&gt;45 mi).
+              Pickup or drop-off location outside {PERIMETER_FEE_RADIUS_MILES} mi of Mansfield: ${OUT_OF_PERIMETER_FEE.toFixed(2)} each.
             </p>
           </div>
         </div>

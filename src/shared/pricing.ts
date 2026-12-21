@@ -8,14 +8,15 @@ export const DOWNTOWN_MANSFIELD = {
 };
 
 // Section 1.0: Pickup and Drop-Off Fees (measured from Downtown Mansfield; applied separately to pickup and drop-off)
-// - 0 to 30 miles: $0
-// - More than 30 up to 45 miles: $15
-// - More than 45 miles: $25
+// - 0 to 25 miles: $0
+// - Outside 25 miles (>25 mi): $25.00
+export const PERIMETER_FEE_RADIUS_MILES = 25;
+export const OUT_OF_PERIMETER_FEE = 25.00;
 export const SERVICE_RADIUS_MILES = 30;
 export const LONG_DISTANCE_PERIMETER_MAX_MILES = 45;
 export const EXTENDED_PERIMETER_MIN_MILES = 45.01;
-export const LONG_DISTANCE_PERIMETER_FEE = 15.00;
-export const EXTENDED_PERIMETER_FEE = 25.00;
+export const LONG_DISTANCE_PERIMETER_FEE = OUT_OF_PERIMETER_FEE;
+export const EXTENDED_PERIMETER_FEE = OUT_OF_PERIMETER_FEE;
 
 // Section 2.0: Ride Rates and Other Charges
 export const DISTANCE_RATE_PER_MILE = 1.25; // Default in-zone mileage rate (<= 30 mi from Downtown Mansfield)
@@ -264,56 +265,56 @@ export const PRESET_LOCATIONS: PresetLocation[] = [
     category: 'mansfield',
   },
   {
-    label: 'Ashland University (0–30 mi)',
+    label: 'Ashland University (0–25 mi)',
     address: '401 College Ave, Ashland, OH 44805',
     lat: 40.8617,
     lng: -82.3237,
     category: 'regional',
   },
   {
-    label: 'Shelby, OH (0–30 mi)',
+    label: 'Shelby, OH (0–25 mi)',
     address: '43 W Main St, Shelby, OH 44875',
     lat: 40.8814,
     lng: -82.6618,
     category: 'regional',
   },
   {
-    label: 'Medina, OH (>30–45 mi)',
+    label: 'Medina, OH (>25 mi)',
     address: '132 N Elmwood Ave, Medina, OH 44256',
     lat: 41.1384,
     lng: -81.8638,
     category: 'out_of_zone',
   },
   {
-    label: 'Columbus Airport — CMH (>45 mi)',
+    label: 'Columbus Airport — CMH (>25 mi)',
     address: '4600 International Gateway, Columbus, OH 43219',
     lat: 39.9980,
     lng: -82.8919,
     category: 'out_of_zone',
   },
   {
-    label: 'Mentor, OH (>45 mi)',
+    label: 'Mentor, OH (>25 mi)',
     address: '8500 Civic Center Blvd, Mentor, OH 44060',
     lat: 41.6662,
     lng: -81.3396,
     category: 'out_of_zone',
   },
   {
-    label: 'Lakewood, OH (>45 mi)',
+    label: 'Lakewood, OH (>25 mi)',
     address: '12650 Detroit Ave, Lakewood, OH 44107',
     lat: 41.4820,
     lng: -81.7982,
     category: 'out_of_zone',
   },
   {
-    label: 'Cleveland Hopkins Airport — CLE (>45 mi)',
+    label: 'Cleveland Hopkins Airport — CLE (>25 mi)',
     address: '5300 Riverside Dr, Cleveland, OH 44135',
     lat: 41.4117,
     lng: -81.8498,
     category: 'out_of_zone',
   },
   {
-    label: 'Dayton, OH Downtown (>45 mi)',
+    label: 'Dayton, OH Downtown (>25 mi)',
     address: '101 W Third St, Dayton, OH 45402',
     lat: 39.7589,
     lng: -84.1916,
@@ -498,6 +499,7 @@ export const ZIP_CODE_CENTROIDS: Record<string, { lat: number; lng: number; city
   '44843': { lat: 40.7031, lng: -82.4193, city: 'Lucas', state: 'OH' },
   '44864': { lat: 40.6584, lng: -82.3118, city: 'Perrysville', state: 'OH' },
   '44875': { lat: 40.8814, lng: -82.6618, city: 'Shelby', state: 'OH' },
+  '44874': { lat: 40.9645, lng: -82.3638, city: 'Savannah', state: 'OH' },
   '44865': { lat: 40.9942, lng: -82.6671, city: 'Plymouth', state: 'OH' },
   '44805': { lat: 40.8687, lng: -82.3182, city: 'Ashland', state: 'OH' },
   '44842': { lat: 40.6348, lng: -82.2335, city: 'Loudonville', state: 'OH' },
@@ -612,6 +614,7 @@ export function resolveAddressCoordinates(address: string): {
   if (lower.includes('akron')) return { lat: 41.0814, lng: -81.5190 };
   if (lower.includes('canton')) return { lat: 40.7989, lng: -81.3784 };
   if (lower.includes('wooster')) return { lat: 40.8051, lng: -81.9351 };
+  if (lower.includes('savannah')) return { lat: 40.9645, lng: -82.3638 };
   if (lower.includes('ashland')) return { lat: 40.8617, lng: -82.3237 };
   if (lower.includes('shelby')) return { lat: 40.8814, lng: -82.6618 };
   if (lower.includes('lexington')) return { lat: 40.6789, lng: -82.5841 };
@@ -647,16 +650,12 @@ export function estimateLegMetrics(
 
 /**
  * Section 1.0 Pickup and Drop-Off Fees (measured from Downtown Mansfield):
- * - 0 to 30 miles: $0
- * - More than 30 up to 45 miles: $15
- * - More than 45 miles: $25
+ * - 0 to 25 miles: $0
+ * - Outside 25 miles (>25 mi): $25.00
  */
 export function getPerimeterFeeForDistance(distFromMansfieldMiles: number): number {
-  if (distFromMansfieldMiles <= SERVICE_RADIUS_MILES) return 0;
-  if (distFromMansfieldMiles <= LONG_DISTANCE_PERIMETER_MAX_MILES) {
-    return LONG_DISTANCE_PERIMETER_FEE;
-  }
-  return EXTENDED_PERIMETER_FEE;
+  if (distFromMansfieldMiles <= PERIMETER_FEE_RADIUS_MILES) return 0;
+  return OUT_OF_PERIMETER_FEE;
 }
 
 /**
@@ -678,9 +677,8 @@ export function getRiderCancellationFeeForDistance(distFromMansfieldMiles: numbe
 /**
  * 24/7 Rides Fare & Split Calculator (App Change Requirements Sections 1.0 - 5.0):
  * - Pickup & Drop-Off Fees (applied SEPARATELY to pickup and drop-off from Downtown Mansfield):
- *     * 0 to 30 mi: $0
- *     * >30 up to 45 mi: $15
- *     * >45 mi: $25
+ *     * 0 to 25 mi: $0
+ *     * >25 mi: $25.00
  *   (All other pickup/drop-off fees removed immediately.)
  * - Distance rate: $1.25 / mile within 30-mile radius of Downtown Mansfield; $1.50 / mile outside 30-mile radius
  * - Time rate: $0.60 / minute
@@ -759,8 +757,8 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
   // Zero per-minute & zero per-mile charge to pickup (all obsolete pickup/dropoff travel fees removed).
   const pickupDistanceFee = 0;
 
-  // Section 1.0: Location-based Pickup Fee & Drop-Off Fee still apply separately from Downtown Mansfield:
-  // 0 to 30 mi = $0 | >30 to 45 mi = $15 | >45 mi = $25
+  // Section 1.0: Location-based Pickup Fee & Drop-Off Fee apply separately from Downtown Mansfield:
+  // 0 to 25 mi = $0 | >25 mi = $25.00
   const pickupZoneFee = getPerimeterFeeForDistance(pickupDist);
   const dropoffZoneFee = getPerimeterFeeForDistance(dropoffDist);
   const outOfRangeFee = round2(pickupZoneFee + dropoffZoneFee);
@@ -769,9 +767,9 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
   if (pickupZoneFee > 0 && dropoffZoneFee > 0) {
     outOfRangeLabel = `Pickup Fee ($${pickupZoneFee.toFixed(0)}) + Drop-Off Fee ($${dropoffZoneFee.toFixed(0)})`;
   } else if (pickupZoneFee > 0) {
-    outOfRangeLabel = `Pickup Fee (${pickupDist <= 45 ? '>30–45 mi' : '>45 mi'} from Mansfield)`;
+    outOfRangeLabel = `Pickup Fee (>${PERIMETER_FEE_RADIUS_MILES} mi from Mansfield)`;
   } else if (dropoffZoneFee > 0) {
-    outOfRangeLabel = `Drop-Off Fee (${dropoffDist <= 45 ? '>30–45 mi' : '>45 mi'} from Mansfield)`;
+    outOfRangeLabel = `Drop-Off Fee (>${PERIMETER_FEE_RADIUS_MILES} mi from Mansfield)`;
   }
 
   const waitMinutes = Math.max(0, input.waitMinutes ?? 0);
@@ -929,7 +927,12 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
       pickupZoneFee: pickupZoneFee > 0 ? round2(pickupZoneFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER) : 0,
       dropoffZoneFee: dropoffZoneFee > 0 ? round2(dropoffZoneFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER) : 0,
       outOfRangeFee: discountedOutOfRangeFee,
-      outOfRangeLabel: discountedOutOfRangeFee > 0 ? `${outOfRangeLabel} (50% VIP)` : null,
+      outOfRangeLabel:
+        discountedOutOfRangeFee > 0
+          ? pickupZoneFee > 0 && dropoffZoneFee > 0
+            ? `Pickup Fee ($${round2(pickupZoneFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER).toFixed(2)}) + Drop-Off Fee ($${round2(dropoffZoneFee * SENIOR_VETERAN_AFTER_30_MULTIPLIER).toFixed(2)}) (50% VIP)`
+            : `${outOfRangeLabel} (50% VIP)`
+          : null,
       carSeatFee,
       bookingFee: 0,
       waitFee,

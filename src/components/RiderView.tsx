@@ -54,10 +54,12 @@ import {
   CASH_ROUNDING_NOTICE,
   DISTANCE_RATE_PER_MILE,
   IN_ZONE_MILEAGE_RATE,
+  OUT_OF_PERIMETER_FEE,
   OUT_ZONE_MILEAGE_RATE,
   DRIVER_CASH_LIMIT_NOTICE,
   LONG_DISTANCE_PERIMETER_MAX_MILES,
   MID_RIDE_CANCEL_RATE,
+  PERIMETER_FEE_RADIUS_MILES,
   RIDER_KEEP_APP_OPEN_NOTICE,
   RIDER_NO_FACIAL_COVERINGS_NOTICE,
   RIDER_VIDEO_RECORDING_NOTICE,
@@ -103,6 +105,10 @@ import {
 } from '../utils/phoneGps';
 import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
+import {
+  AnimatedRideCardList,
+  AnimatedRideCardPresence,
+} from './AnimatedRideCardList';
 import { RIDER_PRIVACY_DISCLAIMER } from './RiderAuthGate';
 import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
 
@@ -2481,94 +2487,98 @@ export const RiderView: React.FC<RiderViewProps> = ({
           }
         >
           {/* Always-Visible Upcoming Scheduled Rides List (NEVER disappears until completed, even when multiple rides are booked) */}
-          {upcomingScheduledRides.length > 0 && (
-            <div className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-amber-950">
-                  <Calendar className="h-4 w-4 text-amber-700 shrink-0" />
-                  My Upcoming Scheduled Rides ({upcomingScheduledRides.length})
+          <AnimatedRideCardPresence
+            item={upcomingScheduledRides.length > 0 ? upcomingScheduledRides : null}
+            getKey={() => 'rider-upcoming-scheduled-panel'}
+            renderItem={(scheduledQueue) => (
+              <div className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-amber-950">
+                    <Calendar className="h-4 w-4 text-amber-700 shrink-0" />
+                    My Upcoming Scheduled Rides ({scheduledQueue.length})
+                  </div>
+                  <span className="text-[11px] font-bold text-amber-900">
+                    Safeguarded until completed
+                  </span>
                 </div>
-                <span className="text-[11px] font-bold text-amber-900">
-                  Safeguarded until completed
-                </span>
-              </div>
-              <div className="space-y-2.5">
-                {upcomingScheduledRides.map((sr) => {
-                  const in15mWindow = isScheduledRideIn15MinRedispatchWindow(sr, nowMs);
-                  return (
-                    <div
-                      key={sr.id}
-                      className="rounded-xl border border-amber-200 bg-white p-3 text-xs space-y-1.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-amber-950">
-                            {sr.status === 'requested'
-                              ? sr.scheduledAccepted
-                                ? 'Confirmed with Driver'
-                                : 'Scheduled · First Priority'
-                              : sr.status.replace(/_/g, ' ')}
-                          </span>
-                          {in15mWindow && (
-                            <span className="rounded-md bg-red-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-red-900">
-                              15-Min Redispatch Active
+                <AnimatedRideCardList
+                  items={scheduledQueue}
+                  getKey={(sr) => sr.id}
+                  itemSpacing="sm"
+                  renderItem={(sr) => {
+                    const in15mWindow = isScheduledRideIn15MinRedispatchWindow(sr, nowMs);
+                    return (
+                      <div className="rounded-xl border border-amber-200 bg-white p-3 text-xs space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-amber-950">
+                              {sr.status === 'requested'
+                                ? sr.scheduledAccepted
+                                  ? 'Confirmed with Driver'
+                                  : 'Scheduled · First Priority'
+                                : sr.status.replace(/_/g, ' ')}
                             </span>
-                          )}
-                          {sr.scheduledRedispatch15mRiderAckAt && (
-                            <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-emerald-900">
-                              Confirmed: I am on my way
+                            {in15mWindow && (
+                              <span className="rounded-md bg-red-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-red-900">
+                                15-Min Redispatch Active
+                              </span>
+                            )}
+                            {sr.scheduledRedispatch15mRiderAckAt && (
+                              <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold uppercase text-emerald-900">
+                                Confirmed: I am on my way
+                              </span>
+                            )}
+                            <span className="font-extrabold text-slate-900">
+                              {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'Scheduled Pickup'}
                             </span>
-                          )}
-                          <span className="font-extrabold text-slate-900">
-                            {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'Scheduled Pickup'}
+                          </div>
+                          <span className="font-mono font-extrabold text-slate-900 tabular-nums">
+                            ${sr.totalFare.toFixed(2)} ({sr.paymentMethod.toUpperCase()})
                           </span>
                         </div>
-                        <span className="font-mono font-extrabold text-slate-900 tabular-nums">
-                          ${sr.totalFare.toFixed(2)} ({sr.paymentMethod.toUpperCase()})
-                        </span>
-                      </div>
-                      <div className="text-slate-700">
-                        <span className="font-semibold text-slate-900">{sr.pickupAddress}</span> →{' '}
-                        <span className="font-semibold text-slate-900">{sr.dropoffAddress}</span>
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <span className="text-[11px] text-slate-600">
-                          {sr.driverName ? (
-                            <>
-                              Assigned Driver: <strong className="text-emerald-800">{sr.driverName}</strong>
-                              {' · '}Auto-redispatches 15 min before pickup (#1 priority)
-                            </>
-                          ) : (
-                            'Dispatched #1 priority · Auto-redispatches 15 min before pickup'
-                          )}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {in15mWindow && !sr.scheduledRedispatch15mRiderAckAt && (
+                        <div className="text-slate-700">
+                          <span className="font-semibold text-slate-900">{sr.pickupAddress}</span> →{' '}
+                          <span className="font-semibold text-slate-900">{sr.dropoffAddress}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <span className="text-[11px] text-slate-600">
+                            {sr.driverName ? (
+                              <>
+                                Assigned Driver: <strong className="text-emerald-800">{sr.driverName}</strong>
+                                {' · '}Auto-redispatches 15 min before pickup (#1 priority)
+                              </>
+                            ) : (
+                              'Dispatched #1 priority · Auto-redispatches 15 min before pickup'
+                            )}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {in15mWindow && !sr.scheduledRedispatch15mRiderAckAt && (
+                              <button
+                                type="button"
+                                onClick={() => void handleConfirmScheduledRiderOnWay(sr.id)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-blue-800 cursor-pointer"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                I am on my way
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => void handleConfirmScheduledRiderOnWay(sr.id)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-blue-800 cursor-pointer"
+                              onClick={() => setCancelConfirmRide(sr)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-800 hover:bg-red-100 cursor-pointer"
                             >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              I am on my way
+                              <XCircle className="h-3.5 w-3.5" />
+                              Cancel Scheduled Ride
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setCancelConfirmRide(sr)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-800 hover:bg-red-100 cursor-pointer"
-                          >
-                            <XCircle className="h-3.5 w-3.5" />
-                            Cancel Scheduled Ride
-                          </button>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  }}
+                />
               </div>
-            </div>
-          )}
+            )}
+          />
 
           {/* Active Ride Live Card */}
           {activeRide && (
@@ -3467,7 +3477,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         {airport.name}
                       </div>
                       <div className="mt-1 text-[11px] font-bold text-amber-800">
-                        &gt;45 mi from Mansfield: +$25 drop-off fee
+                        &gt;{PERIMETER_FEE_RADIUS_MILES} mi from Mansfield: +${OUT_OF_PERIMETER_FEE.toFixed(0)} drop-off fee
                       </div>
                     </button>
                   );
@@ -3670,15 +3680,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     </span>{' '}
                     {liveQuote.pickupZoneFee > 0 ? (
                       <span className="font-bold text-amber-700">
-                        (Pickup fee: +${liveQuote.pickupZoneFee.toFixed(2)} —{' '}
-                        {liveQuote.pickupDistanceFromMansfield <= LONG_DISTANCE_PERIMETER_MAX_MILES
-                          ? '>30 to 45 mi'
-                          : '>45 mi'}
-                        )
+                        (Pickup fee: +${liveQuote.pickupZoneFee.toFixed(2)} — &gt;{PERIMETER_FEE_RADIUS_MILES} mi)
                       </span>
                     ) : (
                       <span className="text-emerald-700 font-semibold">
-                        (0–{SERVICE_RADIUS_MILES} mi · $0 pickup fee)
+                        (0–{PERIMETER_FEE_RADIUS_MILES} mi · $0 pickup fee)
                       </span>
                     )}
                   </div>
@@ -3820,16 +3826,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         </span>{' '}
                         {liveQuote.dropoffZoneFee > 0 ? (
                           <span className="font-bold text-amber-700">
-                            (Drop-off fee: +${liveQuote.dropoffZoneFee.toFixed(2)} —{' '}
-                            {liveQuote.dropoffDistanceFromMansfield <=
-                            LONG_DISTANCE_PERIMETER_MAX_MILES
-                              ? '>30 to 45 mi'
-                              : '>45 mi'}
-                            )
+                            (Drop-off fee: +${liveQuote.dropoffZoneFee.toFixed(2)} — &gt;{PERIMETER_FEE_RADIUS_MILES} mi)
                           </span>
                         ) : (
                           <span className="text-emerald-700 font-semibold">
-                            (0–{SERVICE_RADIUS_MILES} mi · $0 drop-off fee)
+                            (0–{PERIMETER_FEE_RADIUS_MILES} mi · $0 drop-off fee)
                           </span>
                         )}
                       </div>
@@ -4602,7 +4603,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         VIP Senior / Veteran Rate — 100% Paid to Driver
                       </div>
                       <div className="mt-0.5 text-[11px] font-medium text-emerald-800">
-                        Admin-checked VIP riders get $10 flat for up to {SENIOR_VETERAN_FLAT_MILES} miles, 50% mileage after {SENIOR_VETERAN_FLAT_MILES} miles, 50% off pickup/drop-off fees outside {SERVICE_RADIUS_MILES} mi, and $0 time &amp; card fees.
+                        Admin-checked VIP riders get $10 flat for up to {SENIOR_VETERAN_FLAT_MILES} miles, 50% mileage after {SENIOR_VETERAN_FLAT_MILES} miles, 50% off pickup/drop-off fees outside {PERIMETER_FEE_RADIUS_MILES} mi (${(OUT_OF_PERIMETER_FEE / 2).toFixed(2)}), and $0 time &amp; card fees.
                       </div>
                     </div>
                     <div className="flex justify-between text-slate-800 font-semibold">

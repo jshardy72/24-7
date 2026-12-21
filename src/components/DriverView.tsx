@@ -79,6 +79,10 @@ import { LiveMap } from './LiveMap';
 import { AdminChatPanel } from './AdminChatPanel';
 import { DailySafetyChecklistModal } from './DailySafetyChecklistModal';
 import { DriverWeeklyEarningsChart } from './DriverWeeklyEarningsChart';
+import {
+  AnimatedRideCardList,
+  AnimatedRideCardPresence,
+} from './AnimatedRideCardList';
 import { usePhoneOrientation } from '../hooks/usePhoneOrientation';
 import { triggerDriverForegroundAlert } from '../hooks/useDriverPhoneForeground';
 import { useFirebase } from '../contexts/FirebaseContext';
@@ -1802,12 +1806,48 @@ export const DriverView: React.FC<DriverViewProps> = ({
           }
         >
           {/* Active Ride Control Card */}
-          {activeRide ? (
-            <div
-              className={`rounded-2xl border-2 border-blue-700 bg-white space-y-4 ${
-                phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-5'
-              }`}
-            >
+          <AnimatedRideCardPresence
+            item={activeRide}
+            getKey={(r) => r.id}
+            emptyState={
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center space-y-2">
+                <Car className="h-9 w-9 mx-auto text-blue-700" />
+                <h2 className="text-base font-extrabold text-slate-900">
+                  {driver.status === 'available'
+                    ? 'Online & Waiting for Next Dispatch'
+                    : driver.status === 'on_break'
+                      ? 'On Temporary Break'
+                      : 'Currently Offline'}
+                </h2>
+                <p className="text-xs text-slate-600 max-w-md mx-auto">
+                  Incoming ride offers appear automatically with audio alert. First driver to tap
+                  Accept wins the dispatch.
+                </p>
+                {todayRides[0] && todayRides[0].status === 'completed' && (
+                  <div className="pt-3 mt-3 border-t border-slate-200 text-left space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-slate-800">
+                        Last Completed Trip · {todayRides[0].riderName}
+                      </span>
+                      <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                        +${todayRides[0].driverShare.toFixed(2)} driver share
+                      </span>
+                    </div>
+                    <RideProgressIndicator
+                      ride={todayRides[0]}
+                      perspective="driver"
+                      compact
+                    />
+                  </div>
+                )}
+              </div>
+            }
+            renderItem={(activeRide) => (
+              <div
+                className={`rounded-2xl border-2 border-blue-700 bg-white space-y-4 ${
+                  phone.isPhone ? (phone.isLandscape ? 'p-3' : 'p-3.5') : 'p-5'
+                }`}
+              >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="text-xs font-bold uppercase text-blue-700">
@@ -2616,94 +2656,67 @@ export const DriverView: React.FC<DriverViewProps> = ({
                   )}
                 </div>
               )}
-            </div>
-          ) : (
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center space-y-2">
-              <Car className="h-9 w-9 mx-auto text-blue-700" />
-              <h2 className="text-base font-extrabold text-slate-900">
-                {driver.status === 'available'
-                  ? 'Online & Waiting for Next Dispatch'
-                  : driver.status === 'on_break'
-                    ? 'On Temporary Break'
-                    : 'Currently Offline'}
-              </h2>
-              <p className="text-xs text-slate-600 max-w-md mx-auto">
-                Incoming ride offers appear automatically with audio alert. First driver to tap
-                Accept wins the dispatch.
-              </p>
-              {todayRides[0] && todayRides[0].status === 'completed' && (
-                <div className="pt-3 mt-3 border-t border-slate-200 text-left space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-slate-800">
-                      Last Completed Trip · {todayRides[0].riderName}
-                    </span>
-                    <span className="font-mono font-bold text-emerald-700 tabular-nums">
-                      +${todayRides[0].driverShare.toFixed(2)} driver share
-                    </span>
-                  </div>
-                  <RideProgressIndicator
-                    ride={todayRides[0]}
-                    perspective="driver"
-                    compact
-                  />
-                </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
+          />
 
           {/* Queued Ride Slot (Max 1 Queued Ride — Scheduled Rides Always #1 Priority) */}
-          {queuedRide && (
-            <div
-              className={`rounded-2xl border-2 p-4 space-y-3 ${
-                queuedRide.isScheduled
-                  ? 'border-amber-400 bg-amber-50/90'
-                  : 'border-blue-200 bg-blue-50/70'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`text-xs font-extrabold uppercase ${
-                        queuedRide.isScheduled ? 'text-amber-950' : 'text-blue-800'
-                      }`}
-                    >
-                      {queuedRide.isScheduled
-                        ? '#1 PRIORITY SCHEDULED RIDE — QUEUED NEXT'
-                        : 'Next Queued Ride (1 of 1 Queue Slot Filled)'}
-                    </span>
-                    {queuedRide.isScheduled && queuedRide.scheduledFor && (
-                      <span className="rounded-md bg-red-600 px-2 py-0.5 text-[10px] font-extrabold text-white">
-                        Pickup {new Date(queuedRide.scheduledFor).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+          <AnimatedRideCardPresence
+            item={queuedRide}
+            getKey={(q) => q.id}
+            renderItem={(qRide) => (
+              <div
+                className={`rounded-2xl border-2 p-4 space-y-3 ${
+                  qRide.isScheduled
+                    ? 'border-amber-400 bg-amber-50/90'
+                    : 'border-blue-200 bg-blue-50/70'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`text-xs font-extrabold uppercase ${
+                          qRide.isScheduled ? 'text-amber-950' : 'text-blue-800'
+                        }`}
+                      >
+                        {qRide.isScheduled
+                          ? '#1 PRIORITY SCHEDULED RIDE — QUEUED NEXT'
+                          : 'Next Queued Ride (1 of 1 Queue Slot Filled)'}
                       </span>
-                    )}
-                    {queuedRide.scheduledRedispatch15mRiderAckAt && (
-                      <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
-                        Rider Confirmed: I am on my way
+                      {qRide.isScheduled && qRide.scheduledFor && (
+                        <span className="rounded-md bg-red-600 px-2 py-0.5 text-[10px] font-extrabold text-white">
+                          Pickup {new Date(qRide.scheduledFor).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                        </span>
+                      )}
+                      {qRide.scheduledRedispatch15mRiderAckAt && (
+                        <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                          Rider Confirmed: I am on my way
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-sm font-bold text-slate-900">
+                      {qRide.riderName} · {qRide.pickupAddress} → {qRide.dropoffAddress}
+                    </div>
+                  </div>
+                  <div className="font-mono text-sm font-extrabold text-blue-900 tabular-nums text-right">
+                    {qRide.paymentMethod === 'cash' ? (
+                      <span className="text-amber-900">
+                        Collect Cash: ${qRide.totalFare.toFixed(2)}
                       </span>
+                    ) : (
+                      <span>Card: ${qRide.totalFare.toFixed(2)} ($0 Cash)</span>
                     )}
                   </div>
-                  <div className="text-sm font-bold text-slate-900">
-                    {queuedRide.riderName} · {queuedRide.pickupAddress} → {queuedRide.dropoffAddress}
-                  </div>
                 </div>
-                <div className="font-mono text-sm font-extrabold text-blue-900 tabular-nums text-right">
-                  {queuedRide.paymentMethod === 'cash' ? (
-                    <span className="text-amber-900">
-                      Collect Cash: ${queuedRide.totalFare.toFixed(2)}
-                    </span>
-                  ) : (
-                    <span>Card: ${queuedRide.totalFare.toFixed(2)} ($0 Cash)</span>
-                  )}
-                </div>
+                <RideProgressIndicator
+                  ride={qRide}
+                  perspective="driver"
+                  compact
+                />
               </div>
-              <RideProgressIndicator
-                ride={queuedRide}
-                perspective="driver"
-                compact
-              />
-            </div>
-          )}
+            )}
+          />
 
           {/* Compact Today's Earnings Snapshot on Main Screen */}
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
@@ -3442,18 +3455,22 @@ export const DriverView: React.FC<DriverViewProps> = ({
             </div>
 
             <div className="p-4 sm:p-5 space-y-3 overflow-y-auto">
-              {scheduledRides.length === 0 ? (
-                <div className="rounded-xl border border-slate-200 bg-slate-50 px-5 py-10 text-center space-y-1.5">
-                  <Calendar className="h-8 w-8 mx-auto text-slate-400" />
-                  <div className="text-sm font-bold text-slate-800">
-                    No upcoming scheduled rides right now
+              <AnimatedRideCardList
+                items={scheduledRides}
+                getKey={(sr) => sr.id}
+                itemSpacing="md"
+                emptyState={
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-5 py-10 text-center space-y-1.5">
+                    <Calendar className="h-8 w-8 mx-auto text-slate-400" />
+                    <div className="text-sm font-bold text-slate-800">
+                      No upcoming scheduled rides right now
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      New scheduled rides and first-priority offers will appear here automatically.
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-500">
-                    New scheduled rides and first-priority offers will appear here automatically.
-                  </p>
-                </div>
-              ) : (
-                scheduledRides.map((sr) => {
+                }
+                renderItem={(sr) => {
                   const minsUntil = sr.scheduledFor
                     ? Math.round((new Date(sr.scheduledFor).getTime() - nowMs) / 60000)
                     : 60;
@@ -3468,7 +3485,6 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
                   return (
                     <div
-                      key={sr.id}
                       className={`rounded-xl bg-white border p-3.5 text-xs space-y-2 ${
                         in15mRedispatch
                           ? 'border-red-400 ring-1 ring-red-200'
@@ -3650,69 +3666,79 @@ export const DriverView: React.FC<DriverViewProps> = ({
                       )}
                     </div>
                   );
-                })
-              )}
+                }}
+              />
 
-              {earlierTodayUncompletedScheduledRides.length > 0 && (
-                <div className="pt-2 border-t border-slate-200 space-y-2.5">
-                  <div className="text-[11px] font-extrabold uppercase tracking-wide text-red-700">
-                    Earlier Today — Uncompleted ({earlierTodayUncompletedScheduledRides.length}) · Tap to Re-Dispatch &amp; Start Now
-                  </div>
-                  {earlierTodayUncompletedScheduledRides.map((sr) => (
-                    <div
-                      key={sr.id}
-                      className="rounded-xl border border-red-300 bg-red-50/50 p-3.5 text-xs space-y-2"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="space-y-1">
-                          <div className="font-extrabold text-slate-900 text-sm">
-                            {sr.riderName}
-                            {sr.riderPhone ? ` · ${sr.riderPhone}` : ''} ·{' '}
-                            <span className="font-mono text-amber-800 tabular-nums">
-                              ${sr.totalFare.toFixed(2)} ({sr.paymentMethod.toUpperCase()})
-                            </span>
-                          </div>
-                          <div className="text-[11px] font-bold text-red-800">
-                            Original Time:{' '}
-                            {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'Earlier Today'}
-                          </div>
-                          <div className="text-slate-700">
-                            <span className="font-semibold">Pickup:</span> {sr.pickupAddress} →{' '}
-                            <span className="font-semibold">Dropoff:</span> {sr.dropoffAddress}
+              <AnimatedRideCardPresence
+                item={
+                  earlierTodayUncompletedScheduledRides.length > 0
+                    ? earlierTodayUncompletedScheduledRides
+                    : null
+                }
+                getKey={() => 'earlier-today-uncompleted-section'}
+                renderItem={(missedList) => (
+                  <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wide text-red-700">
+                      Earlier Today — Uncompleted ({missedList.length}) · Tap to Re-Dispatch &amp; Start Now
+                    </div>
+                    <AnimatedRideCardList
+                      items={missedList}
+                      getKey={(sr) => sr.id}
+                      itemSpacing="sm"
+                      renderItem={(sr) => (
+                        <div className="rounded-xl border border-red-300 bg-red-50/50 p-3.5 text-xs space-y-2">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="space-y-1">
+                              <div className="font-extrabold text-slate-900 text-sm">
+                                {sr.riderName}
+                                {sr.riderPhone ? ` · ${sr.riderPhone}` : ''} ·{' '}
+                                <span className="font-mono text-amber-800 tabular-nums">
+                                  ${sr.totalFare.toFixed(2)} ({sr.paymentMethod.toUpperCase()})
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-bold text-red-800">
+                                Original Time:{' '}
+                                {sr.scheduledFor ? new Date(sr.scheduledFor).toLocaleString() : 'Earlier Today'}
+                              </div>
+                              <div className="text-slate-700">
+                                <span className="font-semibold">Pickup:</span> {sr.pickupAddress} →{' '}
+                                <span className="font-semibold">Dropoff:</span> {sr.dropoffAddress}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const { ok, data } = await callApi(
+                                  `/api/rides/${sr.id}/redispatch-accept`,
+                                  'POST',
+                                  { driverId: driver.userId },
+                                  `Re-dispatched & accepted ${sr.riderName}'s ride!`
+                                );
+                                if (ok) {
+                                  setShowScheduledModal(false);
+                                  setDriverSection('dispatch');
+                                  if (data?.status === 'accepted') {
+                                    launchFreeGoogleMapsDirections({
+                                      originLat: driverPhoneGps?.lat ?? driver.lat,
+                                      originLng: driverPhoneGps?.lng ?? driver.lng,
+                                      destinationAddress: sr.pickupAddress,
+                                      lat: sr.pickupLat,
+                                      lng: sr.pickupLng,
+                                    });
+                                  }
+                                }
+                              }}
+                              className="min-h-[40px] rounded-xl bg-red-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-red-700 whitespace-nowrap cursor-pointer"
+                            >
+                              Re-Dispatch &amp; Accept Now
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const { ok, data } = await callApi(
-                              `/api/rides/${sr.id}/redispatch-accept`,
-                              'POST',
-                              { driverId: driver.userId },
-                              `Re-dispatched & accepted ${sr.riderName}'s ride!`
-                            );
-                            if (ok) {
-                              setShowScheduledModal(false);
-                              setDriverSection('dispatch');
-                              if (data?.status === 'accepted') {
-                                launchFreeGoogleMapsDirections({
-                                  originLat: driverPhoneGps?.lat ?? driver.lat,
-                                  originLng: driverPhoneGps?.lng ?? driver.lng,
-                                  destinationAddress: sr.pickupAddress,
-                                  lat: sr.pickupLat,
-                                  lng: sr.pickupLng,
-                                });
-                              }
-                            }
-                          }}
-                          className="min-h-[40px] rounded-xl bg-red-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-red-700 whitespace-nowrap cursor-pointer"
-                        >
-                          Re-Dispatch &amp; Accept Now
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+                      )}
+                    />
+                  </div>
+                )}
+              />
             </div>
           </div>
         </div>
