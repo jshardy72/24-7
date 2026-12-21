@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { APIProvider } from '@vis.gl/react-google-maps';
 import {
   Car,
   CheckCircle2,
@@ -12,6 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import type { AppStateSnapshot, UserRole } from './shared/types';
+
+const GOOGLE_MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 import {
   canDriverReceiveRide,
   getRideStatusLifecycleRank,
@@ -160,6 +163,15 @@ export default function App() {
   const [qrOpen, setQrOpen] = useState(false);
   const [qrDefaultTab, setQrDefaultTab] = useState<QRShareTab>('website');
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    };
+  }, []);
   const {
     user: firebaseUser,
     authReady: firebaseAuthReady,
@@ -406,25 +418,43 @@ export default function App() {
     );
   }, [workspace, state, riderAuth]);
 
-  const keepDriverOrAdminAwake = Boolean(
-    (driverAuth && !driverAuth.mustChangePassword) ||
-      (adminAuth && !adminAuth.mustChangePassword)
+  const isDriverAppOpen = Boolean(
+    workspace === 'driver' || (driverAuth && !driverAuth.mustChangePassword)
   );
-  useStayAwake(keepDriverOrAdminAwake || hasActiveRiderTrip, { isPhone: phone.isPhone });
+  const isDriverOnline = useMemo(() => {
+    if (!driverAuth || driverAuth.mustChangePassword || !state) return false;
+    const drv = state.drivers.find((d) => d.userId === driverAuth.driverId);
+    return Boolean(drv && (drv.status === 'available' || drv.status === 'on_ride'));
+  }, [driverAuth, state]);
 
-  // Always-on live window sync safety net for ALL open windows (Drivers, Riders, and Admins)
-  // in addition to instant WebSocket push so mobile cellular drops or idle proxies NEVER leave any open app window stale.
+  const keepDriverOrAdminAwake = Boolean(
+    isDriverAppOpen || (adminAuth && !adminAuth.mustChangePassword)
+  );
+  useStayAwake(keepDriverOrAdminAwake || hasActiveRiderTrip, {
+    isPhone: phone.isPhone,
+    alwaysKeepAwake: isDriverAppOpen || isDriverOnline,
+  });
+
+  // Always-on 3-second LIVE GPS Radar & window sync for Riders, Admins, and Online Drivers
+  // Refreshes every 3 seconds so Riders and Admins track live driver locations at all times
+  // and online drivers stay active to receive incoming rides immediately.
   useEffect(() => {
     const syncIfVisible = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' || isDriverOnline) {
         void fetchState();
       }
     };
+    const pollIntervalMs = 3000;
     const poll = window.setInterval(() => {
-      if (document.visibilityState === 'visible' || hasActiveRiderTrip || keepDriverOrAdminAwake) {
+      if (
+        document.visibilityState === 'visible' ||
+        hasActiveRiderTrip ||
+        keepDriverOrAdminAwake ||
+        isDriverOnline
+      ) {
         void fetchState();
       }
-    }, 5000);
+    }, pollIntervalMs);
     document.addEventListener('visibilitychange', syncIfVisible);
     window.addEventListener('online', syncIfVisible);
     window.addEventListener('focus', syncIfVisible);
@@ -436,14 +466,10 @@ export default function App() {
       window.removeEventListener('focus', syncIfVisible);
       window.removeEventListener('pageshow', syncIfVisible);
     };
-  }, [hasActiveRiderTrip, keepDriverOrAdminAwake, fetchState]);
+  }, [hasActiveRiderTrip, keepDriverOrAdminAwake, isDriverAppOpen, isDriverOnline, fetchState]);
 
-  // When a driver is logged in on a detected phone, keep the app fullscreen/foreground-ready
-  // and enable high-priority tap-to-focus ride notifications
-  const keepDriverPhoneOnTop = Boolean(
-    driverAuth && !driverAuth.mustChangePassword && phone.isPhone
-  );
-  useDriverPhoneForeground(keepDriverPhoneOnTop);
+  // Keep Driver App on top / fullscreen-ready once open (no exceptions)
+  useDriverPhoneForeground(isDriverAppOpen);
 
   const activeDriverAdminTokens = useMemo(() => {
     const tokens: string[] = [];
@@ -1518,8 +1544,24 @@ export default function App() {
     }
   };
 
-  return (
+  const appContent = (
     <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900">
+      {gmpQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
       {/* TOP BAR CONTRACT: 3 clean single-line zones */}
       <header className="sticky top-0 z-40 border-b border-slate-200 bg-white">
         <div
@@ -1872,6 +1914,7 @@ export default function App() {
         )}
         {workspace === 'home' ? (
           <PublicLandingSimulator
+            drivers={state?.drivers || []}
             onOpenRiderSignUp={() => {
               setRiderAuthInitialTab('signup');
               setRiderGuestMode(false);
@@ -2249,4 +2292,19 @@ export default function App() {
       <OfflineIndicator />
     </div>
   );
+
+  if (GOOGLE_MAPS_API_KEY) {
+    return (
+      <APIProvider
+        apiKey={GOOGLE_MAPS_API_KEY}
+        language="en"
+        region="US"
+        libraries={['marker', 'maps']}
+      >
+        {appContent}
+      </APIProvider>
+    );
+  }
+
+  return appContent;
 }

@@ -3432,22 +3432,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             />
           )}
 
-          {/* Real-Time Mansfield Fleet & Rider Location Map */}
+          {/* Real-Time Google Maps Live GPS Radar (All Drivers & Active Rides) */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-extrabold text-slate-900">
-                Real-Time Driver &amp; Rider Locations (Mansfield 20-Mile Operations Map)
-              </h2>
-              <span className="text-xs text-slate-500">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900">
+                  Live Google Maps GPS Radar — Drivers &amp; Active Rides
+                </h2>
+                <p className="text-[11px] font-medium text-slate-500">
+                  Auto-refreshes every 3 seconds with live GPS coordinates for all online drivers.
+                </p>
+              </div>
+              <span className="text-xs text-slate-600 font-semibold">
                 {activeRides.length} active ride(s) · {state.drivers.filter((d) => d.status === 'available').length}{' '}
-                available driver(s)
+                available · {state.drivers.filter((d) => d.status === 'on_ride').length} in ride
               </span>
             </div>
             <LiveMap
               drivers={state.drivers}
               activeRides={activeRides}
               showAllRides
-              heightClass="h-[380px]"
+              showRadarPing
+              heightClass="h-[400px]"
             />
           </div>
 

@@ -219,13 +219,30 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
   }, [authToken, onRefresh]);
 
-  // Silent background dispatch refresh & keep-alive every 20s while Driver is online
+  // Always-on dispatch refresh & phone keep-alive every 8s while Driver is online
+  // plus immediate refresh whenever the phone screen wakes, regains focus, or reconnects
   useEffect(() => {
     if (driver.status !== 'available' && driver.status !== 'on_ride') return;
+    void handleSilentKeepAlive();
     const interval = window.setInterval(() => {
       void handleSilentKeepAlive();
-    }, 20_000);
-    return () => window.clearInterval(interval);
+    }, 8_000);
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void handleSilentKeepAlive();
+      }
+    };
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    window.addEventListener('pageshow', onWake);
+    window.addEventListener('online', onWake);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('pageshow', onWake);
+      window.removeEventListener('online', onWake);
+    };
   }, [driver.status, handleSilentKeepAlive]);
   const [arrivalCancelTab, setArrivalCancelTab] = useState<
     'no_show' | 'rider_requested_after_arrival' | 'no_child_seat'
@@ -264,11 +281,17 @@ export const DriverView: React.FC<DriverViewProps> = ({
   };
 
   const hasActiveOrQueuedRideRef = useRef(false);
+  const isDriverOnlineStatusRef = useRef(
+    driver.status === 'available' || driver.status === 'on_ride'
+  );
+  isDriverOnlineStatusRef.current =
+    driver.status === 'available' || driver.status === 'on_ride';
 
   const pushDriverGpsToServer = useCallback(
     async (lat: number, lng: number, force = false) => {
       const now = Date.now();
-      const minIntervalMs = hasActiveOrQueuedRideRef.current ? 3000 : 8000;
+      const isLiveDuty = hasActiveOrQueuedRideRef.current || isDriverOnlineStatusRef.current;
+      const minIntervalMs = isLiveDuty ? 3000 : 8000;
       if (!force && now - lastUploadedAtRef.current < minIntervalMs) return;
       lastUploadedAtRef.current = now;
       try {
@@ -297,7 +320,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
     }
   }, [pushDriverGpsToServer]);
 
-  // Always-On Silent Background GPS Tracking (never disableable or displayed to drivers; visible only to admins and accepted riders)
+  // Always-On Silent Background GPS Tracking (streams every 3 seconds while online for live Rider & Admin radar)
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       return;
@@ -320,23 +343,24 @@ export const DriverView: React.FC<DriverViewProps> = ({
       watchId = navigator.geolocation.watchPosition(
         (pos) => handleCoords(pos, false),
         () => {},
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+        { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 }
       );
     } catch {
       // Fallback to interval poll below
     }
 
-    // Adaptive silent background heartbeat: 5s while on an active/queued ride so riders see smooth live GPS & ETA, 15s idle
+    // Live 3-second GPS heartbeat whenever online (available or on active ride) so Riders & Admins see live radar movement
     let heartbeatTimer: number | null = null;
     const scheduleNextHeartbeat = () => {
-      const delayMs = hasActiveOrQueuedRideRef.current ? 5000 : 15000;
+      const isLiveDuty = hasActiveOrQueuedRideRef.current || isDriverOnlineStatusRef.current;
+      const delayMs = isLiveDuty ? 3000 : 12000;
       heartbeatTimer = window.setTimeout(() => {
         navigator.geolocation.getCurrentPosition(
           (pos) => handleCoords(pos, true),
           () => {},
           {
             enableHighAccuracy: true,
-            maximumAge: hasActiveOrQueuedRideRef.current ? 3000 : 10000,
+            maximumAge: isLiveDuty ? 2500 : 10000,
             timeout: 10000,
           }
         );
@@ -471,12 +495,29 @@ export const DriverView: React.FC<DriverViewProps> = ({
 
   const todayRides = useMemo(
     () =>
-      state.rides.filter(
-        (r) =>
-          r.driverId === driver.userId &&
-          r.businessDate === state.businessDate &&
-          ['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)
-      ),
+      state.rides.filter((r) => {
+        if (r.driverId !== driver.userId) return false;
+        if (!['completed', 'cancelled_driver', 'cancelled_rider'].includes(r.status)) return false;
+        // Future scheduled rides NEVER count toward today's rides or cash totals until actually completed
+        if (r.isScheduled && r.scheduledFor) {
+          const schedMs = Date.parse(r.scheduledFor);
+          if (Number.isFinite(schedMs)) {
+            const schedBDate = getBusinessDateString(new Date(schedMs));
+            if (schedBDate !== state.businessDate) {
+              // Only allow a scheduled ride from another date if it was genuinely completed today (within 18h of scheduledFor)
+              const compMs = r.completedAt ? Date.parse(r.completedAt) : NaN;
+              const genuinelyCompletedToday =
+                r.status === 'completed' &&
+                Number.isFinite(compMs) &&
+                getBusinessDateString(new Date(compMs)) === state.businessDate &&
+                compMs >= schedMs &&
+                compMs - schedMs <= 18 * 60 * 60 * 1000;
+              if (!genuinelyCompletedToday) return false;
+            }
+          }
+        }
+        return r.businessDate === state.businessDate;
+      }),
     [state.rides, driver.userId, state.businessDate]
   );
 
@@ -602,7 +643,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
   const effectiveSettlementBalance =
     Math.round((netDailyBalance + totalPendingManualPayout - totalPendingCashOwed) * 100) / 100;
 
-  // Today's Gross Credit vs Cash 70/30 Collection Breakdown (with tips)
+  // Today's Gross Credit vs Cash 70/30 Collection Breakdown (strictly completed rides only — future/open cash rides NEVER count until completed)
   const todayCollectionSummary = useMemo(() => {
     const completedToday = todayRides.filter((r) => r.status === 'completed');
     let grossCreditFares = 0;
@@ -612,6 +653,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
     let totalDriverShare = 0;
     let totalCompanyShare = 0;
     for (const r of completedToday) {
+      if (r.status !== 'completed') continue;
       const fareExclTip = Math.max(0, r.totalFare - r.tipAmount);
       if (r.paymentMethod === 'card') {
         grossCreditFares += fareExclTip;

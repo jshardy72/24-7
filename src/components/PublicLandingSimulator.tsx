@@ -17,7 +17,7 @@ import {
   User,
   UserPlus,
 } from 'lucide-react';
-import type { PaymentMethod } from '../shared/types';
+import type { DriverProfile, PaymentMethod } from '../shared/types';
 import {
   AIRPORT_PRESETS,
   DOWNTOWN_MANSFIELD,
@@ -25,6 +25,7 @@ import {
   OUT_OF_PERIMETER_FEE,
   OUT_ZONE_MILEAGE_RATE,
   PERIMETER_FEE_RADIUS_MILES,
+  SENIOR_VETERAN_FLAT_MILES,
   SERVICE_RADIUS_MILES,
   TIME_RATE_PER_MIN,
   calculateRideQuote,
@@ -46,6 +47,7 @@ interface SimPoint {
 }
 
 interface PublicLandingSimulatorProps {
+  drivers?: DriverProfile[];
   onOpenRiderSignUp: () => void;
   onOpenRiderApp: () => void;
   onOpenDriverApp: () => void;
@@ -54,6 +56,7 @@ interface PublicLandingSimulatorProps {
 }
 
 export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
+  drivers = [],
   onOpenRiderSignUp,
   onOpenRiderApp,
   onOpenDriverApp,
@@ -785,7 +788,7 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
             </div>
           </div>
 
-          {/* ROUTE MAP PREVIEW */}
+          {/* LIVE GOOGLE MAPS GPS RADAR PREVIEW */}
           <div className="pt-2">
             <LiveMap
               pickupPoint={pickupPoint}
@@ -795,7 +798,8 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                   ? { lat: deviceGpsSuggestion.lat, lng: deviceGpsSuggestion.lng }
                   : null
               }
-              drivers={[]}
+              drivers={drivers}
+              showRadarPing
             />
           </div>
         </div>
@@ -875,7 +879,7 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                 {quote.isSeniorOrVeteranFare ? (
                   <>
                     <div className="flex justify-between text-slate-700">
-                      <span>VIP Senior / Veteran Flat Rate (First {SERVICE_RADIUS_MILES} Miles Included)</span>
+                      <span>VIP Senior / Veteran Flat Rate (First {SENIOR_VETERAN_FLAT_MILES} Miles Included)</span>
                       <span className="font-mono font-bold text-slate-900">
                         ${(quote.flatFirst30Fee ?? 10).toFixed(2)}
                       </span>
@@ -883,7 +887,7 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                     {(quote.extraMilesOver30 ?? 0) > 0 && (
                       <div className="flex justify-between text-slate-700">
                         <span>
-                          Additional Miles Over {SERVICE_RADIUS_MILES} ({(quote.extraMilesOver30 ?? 0).toFixed(1)} mi @ 50%
+                          Additional Miles Over {SENIOR_VETERAN_FLAT_MILES} ({(quote.extraMilesOver30 ?? 0).toFixed(1)} mi @ 50%
                           mileage rate)
                         </span>
                         <span className="font-mono font-bold text-slate-900">
@@ -907,8 +911,8 @@ export const PublicLandingSimulator: React.FC<PublicLandingSimulatorProps> = ({
                     </div>
                     <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-950">
                       Applies ONLY to VIP Senior &amp; Veteran riders with the VIP checkmark enabled
-                      by an Admin: $10 flat for up to {SERVICE_RADIUS_MILES} miles, 50% mileage after{' '}
-                      {SERVICE_RADIUS_MILES} miles, 50% off pickup/drop-off fees outside{' '}
+                      by an Admin: $10 flat for up to {SENIOR_VETERAN_FLAT_MILES} miles, 50% mileage after{' '}
+                      {SENIOR_VETERAN_FLAT_MILES} miles, 50% off pickup/drop-off fees outside{' '}
                       {PERIMETER_FEE_RADIUS_MILES} miles (${(OUT_OF_PERIMETER_FEE / 2).toFixed(2)} over {PERIMETER_FEE_RADIUS_MILES} mi), and
                       $0 time &amp; card fees.
                     </div>

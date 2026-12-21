@@ -14,9 +14,6 @@ export const PERIMETER_FEE_RADIUS_MILES = 25;
 export const OUT_OF_PERIMETER_FEE = 25.00;
 export const SERVICE_RADIUS_MILES = 30;
 export const LONG_DISTANCE_PERIMETER_MAX_MILES = 45;
-export const EXTENDED_PERIMETER_MIN_MILES = 45.01;
-export const LONG_DISTANCE_PERIMETER_FEE = OUT_OF_PERIMETER_FEE;
-export const EXTENDED_PERIMETER_FEE = OUT_OF_PERIMETER_FEE;
 
 // Section 2.0: Ride Rates and Other Charges
 export const DISTANCE_RATE_PER_MILE = 1.25; // Default in-zone mileage rate (<= 30 mi from Downtown Mansfield)
@@ -48,15 +45,7 @@ export const RIDER_CANCEL_FEE_OVER_45_MI = 35.00;
 export const AFTER_ARRIVAL_CANCEL_RATE = 0.90; // 90% of estimated fare (mileage + time * $0.60)
 export const NO_SHOW_FEE_RATE = 0.75; // 75% of estimated fare (mileage + time * $0.60)
 export const MID_RIDE_CANCEL_RATE = 0.50; // 50% of ride fare (70% Driver / 30% Company)
-export const MID_RIDE_CANCEL_FEE = 50.00; // Legacy flat constant kept for compatibility
 export const NO_CHILD_SEAT_ARRIVAL_FEE = 50.00; // $50.00 flat (70% Driver / 30% Company)
-
-// Legacy constant aliases kept so existing references compile cleanly
-export const DRIVER_IN_RANGE_CANCEL_FEE = RIDER_CANCEL_FEE_WITHIN_30_MI;
-export const DRIVER_OUT_RANGE_CANCEL_BASE = MID_RIDE_CANCEL_FEE;
-export const DRIVER_OUT_RANGE_VIP_CANCEL_FEE = 25.00;
-export const RIDER_EARLY_CANCEL_FEE = 0.00;
-export const RIDER_LATE_CANCEL_FEE = RIDER_CANCEL_FEE_WITHIN_30_MI;
 
 // Section 5.0 & 6.0: Official Rider Notices
 export const DRIVER_CASH_LIMIT_NOTICE =
@@ -1037,7 +1026,7 @@ export function calculateRideQuote(input: FareQuoteInput): FareQuoteResult {
  *     * > 45 mi => $35.00
  * - Rider cancels after driver arrives (or asks driver to cancel after arrival) => 90% of estimated fare ($1.25/mi ≤30 mi, $1.50/mi >30 mi + $0.60/min)
  * - No-Show => 75% of estimated fare ($1.25/mi ≤30 mi, $1.50/mi >30 mi + $0.60/min)
- * - Mid-ride cancellation (cancels during active ride to avoid paying) => $50.00
+ * - Mid-ride cancellation (cancels during active ride to avoid paying) => 50% of ride fare
  * - Attempted entry without required car seat => $50.00
  * All of the above split 70% Driver / 30% Company using split7030 (half-cent rounds UP for Driver; Company gets exact remainder).
  */

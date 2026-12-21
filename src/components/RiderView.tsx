@@ -3404,7 +3404,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     <strong> $10</strong> (within 30 mi), <strong>$20</strong> (30–45 mi), or{' '}
                     <strong>$35</strong> (&gt;45 mi). Cancelling after driver arrival charges{' '}
                     <strong>90%</strong> of the estimated fare; <strong>NO SHOW</strong> charges{' '}
-                    <strong>75%</strong>; cancelling mid-ride charges <strong>$50.00</strong>.
+                    <strong>75%</strong>; cancelling mid-ride charges{' '}
+                    <strong>50% of the ride fare</strong>.
                     Unpaid fees immediately block both your account and pickup address.
                   </p>
                 </div>
@@ -4843,7 +4844,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </form>
         </div>
 
-        {/* RIGHT COLUMN (5 cols): Live Map (Driver location shared ONLY once ride is accepted) + Online Drivers List */}
+        {/* RIGHT COLUMN (5 cols): Live Google Maps GPS Radar (All Online Drivers & Closest Driver at All Times) + Online Drivers List */}
         <div
           className={
             phone.isPhone && phone.isLandscape
@@ -4852,8 +4853,56 @@ export const RiderView: React.FC<RiderViewProps> = ({
           }
         >
           {(() => {
-            const visibleDriversForRider = state.drivers.filter((d) => d.locationVisible === true);
-            const hasAcceptedDriverLocation = visibleDriversForRider.length > 0;
+            const visibleDriversForRider = state.drivers.filter(
+              (d) =>
+                d.locationVisible === true &&
+                d.isApproved &&
+                (d.status === 'available' ||
+                  d.status === 'on_ride' ||
+                  Boolean(activeRide && activeRide.driverId === d.userId))
+            );
+            const riderAnchorCoords = activeRide
+              ? { lat: activeRide.pickupLat, lng: activeRide.pickupLng }
+              : hasPickup
+                ? pickupCoords
+                : deviceGpsSuggestion
+                  ? { lat: deviceGpsSuggestion.lat, lng: deviceGpsSuggestion.lng }
+                  : pickupCoords;
+
+            // Sort online drivers by live distance to rider (Available drivers closest first, then In Ride)
+            const sortedOnlineDrivers = [...onlineDrivers].sort((a, b) => {
+              if (a.status === 'available' && b.status !== 'available') return -1;
+              if (a.status !== 'available' && b.status === 'available') return 1;
+              const distA = estimateLegMetrics(
+                a.lat,
+                a.lng,
+                riderAnchorCoords.lat,
+                riderAnchorCoords.lng
+              ).miles;
+              const distB = estimateLegMetrics(
+                b.lat,
+                b.lng,
+                riderAnchorCoords.lat,
+                riderAnchorCoords.lng
+              ).miles;
+              return distA - distB;
+            });
+
+            const closestOnlineDriver = sortedOnlineDrivers[0] || null;
+            const closestOnlineLeg =
+              closestOnlineDriver && closestOnlineDriver.locationVisible === true
+                ? estimateLegMetrics(
+                    closestOnlineDriver.lat,
+                    closestOnlineDriver.lng,
+                    riderAnchorCoords.lat,
+                    riderAnchorCoords.lng
+                  )
+                : null;
+            const closestOnlineEta =
+              closestOnlineDriver && closestOnlineLeg
+                ? closestOnlineLeg.minutes + (closestOnlineDriver.status === 'on_ride' ? 10 : 0)
+                : null;
+
             return (
               <div
                 className={`rounded-2xl border border-slate-200 bg-white space-y-3 ${
@@ -4861,21 +4910,46 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-extrabold text-slate-900">
-                    {hasAcceptedDriverLocation
-                      ? 'Live Ride & Driver Location Map'
-                      : 'Mansfield Route & Pickup Map'}
-                  </h3>
-                  <span className="text-xs text-slate-500">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      {activeRideLiveMetrics
+                        ? 'Live Google Maps Driver Radar'
+                        : 'Live Google Maps GPS Radar'}
+                    </h3>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      Live driver locations · Auto-refreshes every 3 seconds
+                    </p>
+                  </div>
+                  <span className="text-xs font-semibold text-emerald-700">
                     {onlineDrivers.length} driver{onlineDrivers.length === 1 ? '' : 's'} online
                   </span>
                 </div>
 
-                {!hasAcceptedDriverLocation && (
-                  <p className="text-[11px] font-medium text-slate-600">
-                    Your driver&apos;s live location will appear here once a driver accepts your ride. Default maps:{' '}
-                    <strong>{riderDefaultMapName} (Free · {riderOsName})</strong>.
-                  </p>
+                {!activeRideLiveMetrics && closestOnlineDriver && closestOnlineLeg && closestOnlineEta !== null && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                        <span className="truncate">
+                          Closest Driver: {closestOnlineDriver.name}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-medium text-emerald-800 truncate">
+                        {closestOnlineDriver.vehicleColor} {closestOnlineDriver.vehicleMake}{' '}
+                        {closestOnlineDriver.vehicleModel} ·{' '}
+                        <span className="font-mono font-bold tabular-nums">
+                          {closestOnlineLeg.miles.toFixed(1)} mi (~{closestOnlineEta} min)
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDriverId(closestOnlineDriver.userId)}
+                      className="rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-800 cursor-pointer shrink-0"
+                    >
+                      {selectedDriverId === closestOnlineDriver.userId ? 'Selected' : 'Select Closest'}
+                    </button>
+                  </div>
                 )}
 
                 <LiveMap
@@ -4902,13 +4976,17 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         ? { ...dropoffCoords, address: dropoffAddress }
                         : null
                   }
-                  originPoint={null}
+                  originPoint={
+                    !activeRide && deviceGpsSuggestion
+                      ? { lat: deviceGpsSuggestion.lat, lng: deviceGpsSuggestion.lng }
+                      : null
+                  }
                   activeDriverRoute={activeRideLiveMetrics?.routeOverlay || null}
                   selectedDriverId={selectedDriverId || selectedDriverObj?.userId || null}
                   onSelectDriver={(id) => setSelectedDriverId(id)}
                   navApp={riderOsNavApp}
                   heightClass={
-                    phone.isPhone ? (phone.isLandscape ? 'h-[210px]' : 'h-[230px]') : 'h-[300px]'
+                    phone.isPhone ? (phone.isLandscape ? 'h-[225px]' : 'h-[260px]') : 'h-[340px]'
                   }
                   showRadarPing
                   nearbyAvailableDrivers={onlineDrivers
@@ -4921,16 +4999,16 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   isSearchingForDriver={activeRide?.status === 'requested'}
                 />
 
-                {/* Online Drivers Selectable Directory (Driver location hidden until ride is accepted) */}
+                {/* Online Drivers Selectable Directory (Sorted by Closest Live Distance) */}
                 <div className="space-y-2 pt-1">
                   <div className="text-xs font-bold text-slate-700">
-                    Online Drivers — Tap to Request Specific Driver
+                    Online Drivers (Closest First) — Tap to Request Specific Driver
                   </div>
-                  {onlineDrivers.length === 0 ? (
+                  {sortedOnlineDrivers.length === 0 ? (
                     <p className="text-xs text-slate-500 py-2">No drivers currently online.</p>
                   ) : (
                     <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-                      {onlineDrivers.map((d) => {
+                      {sortedOnlineDrivers.map((d, idx) => {
                         const canSeeDriverLoc = d.locationVisible === true;
                         const isMyActiveDriver =
                           Boolean(activeRide && activeRide.driverId === d.userId && activeRideLiveMetrics);
@@ -4940,7 +5018,12 @@ export const RiderView: React.FC<RiderViewProps> = ({
                               minutes: activeRideLiveMetrics.etaMinutes,
                             }
                           : canSeeDriverLoc
-                            ? estimateLegMetrics(d.lat, d.lng, pickupCoords.lat, pickupCoords.lng)
+                            ? estimateLegMetrics(
+                                d.lat,
+                                d.lng,
+                                riderAnchorCoords.lat,
+                                riderAnchorCoords.lng
+                              )
                             : null;
                         const etaMin = isMyActiveDriver && activeRideLiveMetrics
                           ? activeRideLiveMetrics.etaMinutes
@@ -4948,6 +5031,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                             ? leg.minutes + (d.status === 'on_ride' ? 10 : 0)
                             : null;
                         const isPicked = selectedDriverId === d.userId;
+                        const isClosestDriverRow = idx === 0;
                         const isPref = !isGuestMode && currentRider?.preferredDriverId === d.userId;
 
                         return (
@@ -4962,6 +5046,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
                               <div className="flex items-center gap-1.5 font-bold text-slate-900">
                                 <Car className="h-3.5 w-3.5 text-blue-700 shrink-0" />
                                 <span className="truncate">{d.name}</span>
+                                {isClosestDriverRow && (
+                                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-800 shrink-0">
+                                    Closest
+                                  </span>
+                                )}
                                 {isPref && (
                                   <span className="text-[10px] font-bold text-blue-700">
                                     · Preferred

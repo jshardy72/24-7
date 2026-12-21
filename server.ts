@@ -1540,21 +1540,34 @@ function getEffectiveRideBusinessDate(r: {
   completedAt?: unknown;
   createdAt?: unknown;
 }): string {
-  const candidates: string[] = [];
-  if (Boolean(r.isScheduled) && typeof r.scheduledFor === 'string' && r.scheduledFor.trim()) {
-    const schedMs = Date.parse(r.scheduledFor.trim());
-    if (Number.isFinite(schedMs)) {
-      candidates.push(getBusinessDateString(new Date(schedMs)));
+  const schedMs =
+    Boolean(r.isScheduled) && typeof r.scheduledFor === 'string' && r.scheduledFor.trim()
+      ? Date.parse(r.scheduledFor.trim())
+      : NaN;
+  const compMs =
+    typeof r.completedAt === 'string' && r.completedAt.trim()
+      ? Date.parse(r.completedAt.trim())
+      : NaN;
+
+  // For scheduled rides, their authoritative business date is their scheduled pickup date.
+  // Only allow completedAt to roll the date forward if the ride actually finished within 18 hours
+  // of scheduledFor (e.g., an 11:45 PM ride finishing at 12:15 AM) — NEVER let a later cloud-sync
+  // backfill timestamp drag a past-day scheduled ride into today's cash totals!
+  if (Number.isFinite(schedMs)) {
+    const schedDate = getBusinessDateString(new Date(schedMs));
+    if (
+      Number.isFinite(compMs) &&
+      compMs >= schedMs &&
+      compMs - schedMs <= 18 * 60 * 60 * 1000
+    ) {
+      const compDate = getBusinessDateString(new Date(compMs));
+      return compDate > schedDate ? compDate : schedDate;
     }
+    return schedDate;
   }
-  if (typeof r.completedAt === 'string' && r.completedAt.trim()) {
-    const compMs = Date.parse(r.completedAt.trim());
-    if (Number.isFinite(compMs)) {
-      candidates.push(getBusinessDateString(new Date(compMs)));
-    }
-  }
-  if (candidates.length > 0) {
-    return candidates.sort().at(-1)!;
+
+  if (Number.isFinite(compMs)) {
+    return getBusinessDateString(new Date(compMs));
   }
   if (typeof r.businessDate === 'string' && r.businessDate.trim()) {
     return r.businessDate.trim();
@@ -1742,6 +1755,27 @@ function restoreRiderProfilesFromDiskMirror(): number {
     .all() as Array<Record<string, unknown>>;
   let alignedCount = 0;
   for (const sr of scheduledRows) {
+    // Non-destructive repair (ZERO PURGE): if a past terminal scheduled ride had completedAt
+    // backfilled >18h after its scheduledFor during a cloud sync, restore completedAt to scheduledFor
+    // so historical cash rides are never dragged into today's Cash Collected totals.
+    if (
+      isRideTerminalStatus(sr.status) &&
+      typeof sr.scheduledFor === 'string' &&
+      sr.scheduledFor.trim() &&
+      typeof sr.completedAt === 'string' &&
+      sr.completedAt.trim()
+    ) {
+      const schedMs = Date.parse(sr.scheduledFor.trim());
+      const compMs = Date.parse(sr.completedAt.trim());
+      if (Number.isFinite(schedMs) && Number.isFinite(compMs) && compMs - schedMs > 18 * 60 * 60 * 1000) {
+        db.prepare('UPDATE rides SET completedAt = ? WHERE id = ?').run(
+          sr.scheduledFor.trim(),
+          String(sr.id)
+        );
+        sr.completedAt = sr.scheduledFor.trim();
+        alignedCount += 1;
+      }
+    }
     const effDate = getEffectiveRideBusinessDate(sr);
     if (String(sr.businessDate || '') !== effDate) {
       db.prepare('UPDATE rides SET businessDate = ? WHERE id = ?').run(effDate, String(sr.id));
@@ -3960,8 +3994,12 @@ function buildStateSnapshot(
     const userRec = rawUsersById.get(String(d.userId));
     const driverIdStr = String(d.userId);
     const checklistCompletedAt = todayChecklistByDriver.get(driverIdStr) || null;
+    const isOnlineApprovedDriver =
+      Boolean(d.isApproved) && (d.status === 'available' || d.status === 'on_ride');
     const canSeeLocation =
-      isAdminView || (viewerRole === 'rider' && acceptedDriverIdsForRider.has(driverIdStr));
+      isAdminView ||
+      (viewerRole === 'rider' &&
+        (isOnlineApprovedDriver || acceptedDriverIdsForRider.has(driverIdStr)));
     return {
       userId: driverIdStr,
       name: String(d.name),
@@ -14790,9 +14828,15 @@ async function createServer() {
     }
 
     const archivedCount = transactions.filter((t) => t.isArchivedAfter90Days).length;
+    // Future / uncompleted cash rides NEVER count toward daily collected volume until status === 'completed'.
     const grossVolume = round2(
       transactions
-        .filter((t) => t.type === 'ride_payment')
+        .filter((t) => {
+          if (t.type !== 'ride_payment') return false;
+          if (t.paymentMethod === 'cash' && t.status !== 'completed') return false;
+          if (t.status.startsWith('cancelled_') && t.amount <= 0) return false;
+          return true;
+        })
         .reduce((sum, t) => sum + t.amount, 0)
     );
     const totalRefunded = round2(
@@ -17967,7 +18011,7 @@ async function createServer() {
 
       const existing = db
         .prepare(
-          'SELECT id, status, scheduledAccepted, driverId, driverName, completedAt FROM rides WHERE id = ?'
+          'SELECT id, status, scheduledAccepted, driverId, driverName, scheduledFor, createdAt, completedAt FROM rides WHERE id = ?'
         )
         .get(rideId) as
         | {
@@ -17976,6 +18020,8 @@ async function createServer() {
             scheduledAccepted?: number;
             driverId?: string | null;
             driverName?: string | null;
+            scheduledFor?: string | null;
+            createdAt?: string | null;
             completedAt?: string | null;
           }
         | undefined;
@@ -17999,6 +18045,14 @@ async function createServer() {
           typeof rec.scheduledAcceptedAt === 'string' && rec.scheduledAcceptedAt.trim()
             ? rec.scheduledAcceptedAt.trim().slice(0, 40)
             : null;
+        const incomingCompletedAt =
+          typeof rec.completedAt === 'string' && rec.completedAt.trim()
+            ? rec.completedAt.trim().slice(0, 40)
+            : null;
+        const incomingScheduledFor =
+          typeof rec.scheduledFor === 'string' && rec.scheduledFor.trim()
+            ? rec.scheduledFor.trim().slice(0, 40)
+            : null;
 
         const shouldAdvanceStatus = incomingRank > existingRank;
         const shouldAdvanceAcceptance =
@@ -18009,8 +18063,14 @@ async function createServer() {
         if (shouldAdvanceStatus || shouldAdvanceAcceptance) {
           const nextStatus = shouldAdvanceStatus ? incomingStatus : existing.status;
           const isNextTerminal = isRideStatusTerminal(nextStatus);
+          const historicalTerminalFallback =
+            incomingCompletedAt ||
+            existing.scheduledFor ||
+            incomingScheduledFor ||
+            existing.createdAt ||
+            now;
           const nextCompletedAt = isNextTerminal
-            ? existing.completedAt || now
+            ? existing.completedAt || historicalTerminalFallback
             : existing.completedAt || null;
           db.prepare(
             `UPDATE rides
@@ -18832,7 +18892,7 @@ async function createServer() {
       }
 
       const existing = db
-        .prepare('SELECT id, status, driverId, scheduledAccepted, isScheduled, updatedAt FROM rides WHERE id = ?')
+        .prepare('SELECT id, status, driverId, scheduledAccepted, isScheduled, scheduledFor, createdAt, updatedAt FROM rides WHERE id = ?')
         .get(rideId) as
         | {
             id: string;
@@ -18840,6 +18900,8 @@ async function createServer() {
             driverId?: string | null;
             scheduledAccepted?: number;
             isScheduled?: number;
+            scheduledFor?: string | null;
+            createdAt?: string | null;
             updatedAt?: string | null;
           }
         | undefined;
@@ -18860,8 +18922,25 @@ async function createServer() {
           !existing.driverId && Boolean(incomingDriverId);
         if (shouldAdvanceStatus || shouldBackfillDriver) {
           const nextStatus = shouldAdvanceStatus ? incomingStatus : existing.status;
+          const incomingCompletedAt =
+            typeof rec.completedAt === 'string' && rec.completedAt.trim()
+              ? rec.completedAt.trim().slice(0, 40)
+              : null;
+          const incomingScheduledFor =
+            typeof rec.scheduledFor === 'string' && rec.scheduledFor.trim()
+              ? rec.scheduledFor.trim().slice(0, 40)
+              : null;
+          const incomingBookedAt =
+            typeof rec.bookedAt === 'string' && rec.bookedAt.trim()
+              ? rec.bookedAt.trim().slice(0, 40)
+              : null;
           const nextCompletedAt = isRideStatusTerminal(nextStatus)
-            ? (typeof rec.completedAt === 'string' && rec.completedAt.trim() ? rec.completedAt.trim().slice(0, 40) : now)
+            ? incomingCompletedAt ||
+              existing.scheduledFor ||
+              incomingScheduledFor ||
+              incomingBookedAt ||
+              existing.createdAt ||
+              now
             : null;
           const shouldAcceptSched =
             Boolean(existing.isScheduled) && Boolean(incomingDriverId) && !Boolean(existing.scheduledAccepted) ? 1 : 0;

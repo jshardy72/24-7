@@ -105,9 +105,9 @@ export function triggerDriverForegroundAlert(opts: ForegroundAlertOptions): void
  *    (such as Google Maps) and bring the Driver App straight back to the foreground on tap.
  * 3. Re-focuses and re-applies fullscreen when the driver returns to the app.
  */
-export function useDriverPhoneForeground(activeOnPhone: boolean) {
+export function useDriverPhoneForeground(active: boolean) {
   useEffect(() => {
-    if (!activeOnPhone || typeof window === 'undefined' || typeof document === 'undefined') {
+    if (!active || typeof window === 'undefined' || typeof document === 'undefined') {
       return;
     }
 
@@ -155,9 +155,14 @@ export function useDriverPhoneForeground(activeOnPhone: boolean) {
       }
     };
 
-    const handleDriverPhoneGesture = () => {
+    const handleDriverGesture = () => {
       tryEnterFullscreen();
       tryRequestNotifications();
+      try {
+        window.focus();
+      } catch {
+        // ignore
+      }
     };
 
     const handleVisibilityOrFocus = () => {
@@ -170,19 +175,37 @@ export function useDriverPhoneForeground(activeOnPhone: boolean) {
       }
     };
 
+    const handleBlur = () => {
+      if (document.visibilityState === 'visible') {
+        window.setTimeout(() => {
+          if (document.visibilityState === 'visible') {
+            try {
+              window.focus();
+            } catch {
+              // ignore
+            }
+          }
+        }, 120);
+      }
+    };
+
     // Listen for driver interaction to satisfy mobile browser gesture requirements for Fullscreen & Notifications
-    window.addEventListener('pointerdown', handleDriverPhoneGesture, { passive: true });
-    window.addEventListener('touchstart', handleDriverPhoneGesture, { passive: true });
+    window.addEventListener('pointerdown', handleDriverGesture, { passive: true });
+    window.addEventListener('touchstart', handleDriverGesture, { passive: true });
+    window.addEventListener('click', handleDriverGesture, { passive: true });
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('focus', handleVisibilityOrFocus);
     window.addEventListener('pageshow', handleVisibilityOrFocus);
+    window.addEventListener('blur', handleBlur);
 
     return () => {
-      window.removeEventListener('pointerdown', handleDriverPhoneGesture);
-      window.removeEventListener('touchstart', handleDriverPhoneGesture);
+      window.removeEventListener('pointerdown', handleDriverGesture);
+      window.removeEventListener('touchstart', handleDriverGesture);
+      window.removeEventListener('click', handleDriverGesture);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       window.removeEventListener('pageshow', handleVisibilityOrFocus);
+      window.removeEventListener('blur', handleBlur);
     };
-  }, [activeOnPhone]);
+  }, [active]);
 }
