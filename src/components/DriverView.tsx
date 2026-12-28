@@ -92,7 +92,10 @@ import {
   TERMINAL_RIDES_UPDATED_EVENT,
   type LocalTerminalRideEntry,
 } from '../utils/terminalRidesStore';
-import { isRideStatusTerminal } from '../shared/pricing';
+import {
+  isPrematureFutureScheduledCompletion,
+  isRideStatusTerminal,
+} from '../shared/pricing';
 
 export interface InMotionCancelAlert {
   rideId: string;
@@ -249,6 +252,7 @@ export const DriverView: React.FC<DriverViewProps> = ({
   >('no_show');
   const [noSeatChildCount, setNoSeatChildCount] = useState<number>(1);
   const [attemptedEntryConfirmed, setAttemptedEntryConfirmed] = useState<boolean>(false);
+  const [confirmNoCarSeatCancel, setConfirmNoCarSeatCancel] = useState<boolean>(false);
   const [incidentRideId, setIncidentRideId] = useState<string | null>(null);
   const [incidentType, setIncidentType] = useState<'cleanup' | 'vehicle_damage'>('cleanup');
   const [incidentNotes, setIncidentNotes] = useState<string>('');
@@ -452,14 +456,29 @@ export const DriverView: React.FC<DriverViewProps> = ({
   }, []);
 
   const cloudTerminalScheduledRideIds = useMemo(() => {
-    const ids = new Set<string>(Object.keys(localTerminalRides));
-    for (const sr of cloudScheduledRides) {
-      if (sr.rideId && isRideStatusTerminal(sr.status)) {
-        ids.add(sr.rideId);
+    const ids = new Set<string>();
+    const serverRideById = new Map(state.rides.map((r) => [r.id, r]));
+    for (const [rideId, entry] of Object.entries(localTerminalRides)) {
+      const serverRide = serverRideById.get(rideId);
+      if (serverRide && isPrematureFutureScheduledCompletion(serverRide, entry.status)) {
+        continue;
       }
+      ids.add(rideId);
+    }
+    for (const sr of cloudScheduledRides) {
+      if (!sr.rideId || !isRideStatusTerminal(sr.status)) continue;
+      if (
+        isPrematureFutureScheduledCompletion(
+          { isScheduled: true, scheduledFor: sr.scheduledFor },
+          sr.status
+        )
+      ) {
+        continue;
+      }
+      ids.add(sr.rideId);
     }
     return ids;
-  }, [cloudScheduledRides, localTerminalRides]);
+  }, [cloudScheduledRides, localTerminalRides, state.rides]);
 
   const activeRide: RideRecord | null = useMemo(
     () =>
@@ -486,6 +505,10 @@ export const DriverView: React.FC<DriverViewProps> = ({
   );
 
   const hasActiveOrQueuedRide = Boolean(activeRide || queuedRide);
+  useEffect(() => {
+    setConfirmNoCarSeatCancel(false);
+    setAttemptedEntryConfirmed(false);
+  }, [activeRide?.id]);
   useEffect(() => {
     hasActiveOrQueuedRideRef.current = hasActiveOrQueuedRide;
     if (hasActiveOrQueuedRide) {
@@ -2350,7 +2373,79 @@ export const DriverView: React.FC<DriverViewProps> = ({
                     </button>
                   </div>
                 )}
+
+                {/* Always-Visible No Car Seat Cancel ($50.00 Charge) Button on Every Active Ride */}
+                <button
+                  type="button"
+                  onClick={() => setConfirmNoCarSeatCancel((prev) => !prev)}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-red-700 cursor-pointer"
+                >
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  No Car Seat — Cancel (${CAR_SEAT_FEE.toFixed(2)})
+                </button>
               </div>
+
+              {confirmNoCarSeatCancel && (() => {
+                const carSeatSplit = split7030(CAR_SEAT_FEE);
+                return (
+                  <div className="rounded-xl border-2 border-red-400 bg-red-50 p-3.5 space-y-2.5">
+                    <div className="flex items-start gap-2">
+                      <ShieldAlert className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-extrabold text-red-950">
+                          Confirm No Car Seat Cancellation — ${CAR_SEAT_FEE.toFixed(2)} Charge
+                        </div>
+                        <p className="text-[11px] font-medium text-red-900 leading-relaxed">
+                          Cancels this ride immediately and applies a{' '}
+                          <strong>${CAR_SEAT_FEE.toFixed(2)} No Car Seat fee</strong> (70% Driver
+                          ${carSeatSplit.driverShare.toFixed(2)} / 30% Company $
+                          {carSeatSplit.companyShare.toFixed(2)}). Any unpaid fee immediately blocks
+                          the rider and pickup address until paid or cleared by a Supervisor.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const { ok, data } = await callApi(
+                            `/api/rides/${activeRide.id}/cancel-driver`,
+                            'POST',
+                            {
+                              reason: 'no_child_seat',
+                              childrenWithoutSeat: noSeatChildCount,
+                              attemptedEntryWithoutSeat: true,
+                            }
+                          );
+                          if (ok) {
+                            setConfirmNoCarSeatCancel(false);
+                            setAttemptedEntryConfirmed(false);
+                            setNoSeatChildCount(1);
+                            showToast(
+                              `Cancelled (No Car Seat): $${Number(data?.cancelFee ?? CAR_SEAT_FEE).toFixed(2)} charged (Driver $${Number(data?.driverShare ?? carSeatSplit.driverShare).toFixed(2)} / Co. $${Number(data?.companyShare ?? carSeatSplit.companyShare).toFixed(2)}).${
+                                data?.unpaidBlocked
+                                  ? ' Rider & pickup address immediately BLOCKED until paid or Supervisor override.'
+                                  : ''
+                              }`
+                            );
+                          }
+                        }}
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-red-700 cursor-pointer"
+                      >
+                        <ShieldAlert className="h-4 w-4" />
+                        Confirm Cancel &amp; Charge ${CAR_SEAT_FEE.toFixed(2)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmNoCarSeatCancel(false)}
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Keep Ride
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Driver Arrival Cancellation Protocol: No Show (75%), Rider Asked to Cancel After Arrival (90%), & No Car Seat ($50) */}
               {activeRide.status === 'arrived' && (() => {

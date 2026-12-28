@@ -57,6 +57,7 @@ import {
   getScheduledDispatchOpenAt,
   isDriverRegularQueueEligible,
   isDriverVipQueueEligible,
+  isPrematureFutureScheduledCompletion,
   isRideStatusTerminal,
   isScheduledRidePastExpired,
   isScheduledRideReadyForDispatch,
@@ -693,7 +694,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       if (cleanedTombstoneCloudIdsRef.current.has(`scheduled:${rec.rideId}`)) return false;
       const localRide = serverScheduledById.get(rec.rideId);
       if (!localRide) return true;
-      if (getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)) {
+      const prematureFutureComplete = isPrematureFutureScheduledCompletion(
+        { isScheduled: true, scheduledFor: localRide.scheduledFor || rec.scheduledFor },
+        rec.status
+      );
+      if (
+        !prematureFutureComplete &&
+        getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)
+      ) {
         return true;
       }
       if (
@@ -708,14 +716,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     const cloudScheduledById = new Map(cloudScheduledRides.map((c) => [c.rideId, c]));
     const scheduledRidesNeedBackupCheck = serverScheduledRides.some((sr) => {
       const existingCloud = cloudScheduledById.get(sr.id);
+      const cloudPrematureFutureComplete = Boolean(
+        existingCloud &&
+          isPrematureFutureScheduledCompletion(
+            { isScheduled: true, scheduledFor: sr.scheduledFor || existingCloud.scheduledFor },
+            existingCloud.status
+          )
+      );
       if (
         existingCloud &&
+        !cloudPrematureFutureComplete &&
         getRideStatusLifecycleRank(existingCloud.status) > getRideStatusLifecycleRank(sr.status)
       ) {
         return false;
       }
       const localKey = `${sr.status}|${sr.driverId || ''}|${sr.driverName || ''}|${Boolean(sr.scheduledAccepted)}|${sr.scheduledFor || ''}|${sr.pickupAddress}|${sr.dropoffAddress}|${Number(sr.totalFare || 0)}|${Number(sr.driverShare || 0)}|${Number(sr.companyShare || 0)}`;
-      return !existingCloud || backedUpScheduledFingerprintRef.current.get(sr.id) !== localKey;
+      return (
+        !existingCloud ||
+        cloudPrematureFutureComplete ||
+        backedUpScheduledFingerprintRef.current.get(sr.id) !== localKey
+      );
     });
 
     // Full Ride & Square Ledger Cloud Sync checks
@@ -741,7 +761,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       if (isPurgedCloudRide(rec.riderName, rec.riderId, rec.rideId)) return false;
       const localRide = serverRideById.get(rec.rideId);
       if (!localRide) return true;
-      if (getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)) {
+      const prematureFutureComplete = isPrematureFutureScheduledCompletion(
+        {
+          isScheduled: Boolean(localRide.isScheduled || rec.isScheduled),
+          scheduledFor: localRide.scheduledFor || rec.scheduledFor,
+        },
+        rec.status
+      );
+      if (
+        !prematureFutureComplete &&
+        getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)
+      ) {
         return true;
       }
       return false;
@@ -749,8 +779,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     const rideLedgerNeedsBackupCheck = state.rides.some((r) => {
       if (isPurgedCloudRide(r.riderName, r.riderId, r.id)) return false;
       const existingCloud = cloudRideLedgerById.get(r.id);
+      const cloudPrematureFutureComplete = Boolean(
+        existingCloud &&
+          isPrematureFutureScheduledCompletion(
+            {
+              isScheduled: Boolean(r.isScheduled || existingCloud.isScheduled),
+              scheduledFor: r.scheduledFor || existingCloud.scheduledFor,
+            },
+            existingCloud.status
+          )
+      );
       if (
         existingCloud &&
+        !cloudPrematureFutureComplete &&
         getRideStatusLifecycleRank(existingCloud.status) > getRideStatusLifecycleRank(r.status)
       ) {
         return false;
@@ -2229,14 +2270,29 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   }, [state]);
 
   const cloudTerminalScheduledRideIds = useMemo(() => {
-    const ids = new Set<string>(Object.keys(localTerminalRides));
-    for (const sr of cloudScheduledRides) {
-      if (sr.rideId && isRideStatusTerminal(sr.status)) {
-        ids.add(sr.rideId);
+    const ids = new Set<string>();
+    const serverRideById = new Map(state.rides.map((r) => [r.id, r]));
+    for (const [rideId, entry] of Object.entries(localTerminalRides)) {
+      const serverRide = serverRideById.get(rideId);
+      if (serverRide && isPrematureFutureScheduledCompletion(serverRide, entry.status)) {
+        continue;
       }
+      ids.add(rideId);
+    }
+    for (const sr of cloudScheduledRides) {
+      if (!sr.rideId || !isRideStatusTerminal(sr.status)) continue;
+      if (
+        isPrematureFutureScheduledCompletion(
+          { isScheduled: true, scheduledFor: sr.scheduledFor },
+          sr.status
+        )
+      ) {
+        continue;
+      }
+      ids.add(sr.rideId);
     }
     return ids;
-  }, [cloudScheduledRides, localTerminalRides]);
+  }, [cloudScheduledRides, localTerminalRides, state.rides]);
 
   const activeRides = useMemo(() => {
     const nowMs = Date.now();

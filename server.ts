@@ -56,6 +56,7 @@ import {
   isScheduledRidePastExpired,
   isRideStatusTerminal,
   getRideStatusLifecycleRank,
+  isPrematureFutureScheduledCompletion,
 } from './src/shared/pricing';
 import {
   ADMIN_ONLY_PROTOCOL_TITLE,
@@ -1751,10 +1752,40 @@ function restoreRiderProfilesFromDiskMirror(): number {
   const restoredFromDisk = restoreMissingScheduledRidesFromDiskMirror();
   const todayBDate = getBusinessDateString();
   const scheduledRows = db
-    .prepare('SELECT id, isScheduled, scheduledFor, businessDate, status, completedAt, createdAt FROM rides WHERE isScheduled = 1')
+    .prepare(
+      'SELECT id, isScheduled, scheduledFor, businessDate, status, acceptedAt, arrivedAt, startedAt, completedAt, createdAt FROM rides WHERE isScheduled = 1'
+    )
     .all() as Array<Record<string, unknown>>;
   let alignedCount = 0;
   for (const sr of scheduledRows) {
+    // Non-destructive repair (ZERO PURGE): if a FUTURE scheduled ride (>2h before pickup) was
+    // accidentally marked 'completed' by a stale localStorage/cloud reconcile without ever being
+    // arrived/started, immediately restore it to 'requested' while preserving driver assignment.
+    if (
+      isPrematureFutureScheduledCompletion(
+        {
+          isScheduled: true,
+          scheduledFor: typeof sr.scheduledFor === 'string' ? sr.scheduledFor : null,
+        },
+        typeof sr.status === 'string' ? sr.status : null
+      ) &&
+      !sr.startedAt &&
+      !sr.arrivedAt
+    ) {
+      db.prepare(
+        `UPDATE rides
+         SET status = 'requested',
+             completedAt = NULL,
+             scheduledActiveDispatchedAt = NULL,
+             scheduledRedispatch15mDriverAckAt = NULL,
+             updatedAt = ?
+         WHERE id = ?`
+      ).run(new Date().toISOString(), String(sr.id));
+      sr.status = 'requested';
+      sr.completedAt = null;
+      alignedCount += 1;
+    }
+
     // Non-destructive repair (ZERO PURGE): if a past terminal scheduled ride had completedAt
     // backfilled >18h after its scheduledFor during a cloud sync, restore completedAt to scheduledFor
     // so historical cash rides are never dragged into today's Cash Collected totals.
@@ -10946,7 +10977,7 @@ async function createServer() {
 
       const existing = db
         .prepare(
-          'SELECT id, status, driverId, requestedDriverId, completedAt FROM rides WHERE id = ?'
+          'SELECT id, status, driverId, requestedDriverId, completedAt, isScheduled, scheduledFor, arrivedAt, startedAt FROM rides WHERE id = ?'
         )
         .get(rideId) as
         | {
@@ -10955,10 +10986,23 @@ async function createServer() {
             driverId?: string | null;
             requestedDriverId?: string | null;
             completedAt?: string | null;
+            isScheduled?: number | null;
+            scheduledFor?: string | null;
+            arrivedAt?: string | null;
+            startedAt?: string | null;
           }
         | undefined;
       if (!existing) continue;
       if (isRideStatusTerminal(existing.status)) continue;
+
+      // NEVER auto-reconcile a future scheduled ride (>2h before pickup) into 'completed'
+      if (
+        isPrematureFutureScheduledCompletion(existing, targetStatus) &&
+        !existing.startedAt &&
+        !existing.arrivedAt
+      ) {
+        continue;
+      }
 
       const canReconcile =
         isAdminDriver ||
@@ -18053,8 +18097,12 @@ async function createServer() {
           typeof rec.scheduledFor === 'string' && rec.scheduledFor.trim()
             ? rec.scheduledFor.trim().slice(0, 40)
             : null;
+        const prematureFutureCompleted = isPrematureFutureScheduledCompletion(
+          { isScheduled: true, scheduledFor: existing.scheduledFor || incomingScheduledFor },
+          incomingStatus
+        );
 
-        const shouldAdvanceStatus = incomingRank > existingRank;
+        const shouldAdvanceStatus = !prematureFutureCompleted && incomingRank > existingRank;
         const shouldAdvanceAcceptance =
           !isRideStatusTerminal(existing.status) &&
           incomingAccepted === 1 &&
@@ -18158,10 +18206,16 @@ async function createServer() {
         15,
         Math.min(180, Number(rec.scheduledDispatchLeadMinutes) || SCHEDULED_DISPATCH_LEAD_MINUTES)
       );
-      const status =
+      const rawStatus =
         typeof rec.status === 'string' && allowedStatuses.has(rec.status)
           ? rec.status
           : 'requested';
+      const status = isPrematureFutureScheduledCompletion(
+        { isScheduled: true, scheduledFor },
+        rawStatus
+      )
+        ? 'requested'
+        : rawStatus;
       // Restore ALL legitimate scheduled rides (upcoming AND past history) cleanly without skipping.
       // Past-window scheduled rides are already safely filtered from flashing dispatch alarms via isScheduledRidePastExpired.
       const paymentMethod = rec.paymentMethod === 'cash' ? 'cash' : 'card';
@@ -18916,7 +18970,19 @@ async function createServer() {
           typeof rec.driverName === 'string' && rec.driverName.trim()
             ? rec.driverName.trim().slice(0, 120)
             : null;
+        const incomingScheduledForCheck =
+          typeof rec.scheduledFor === 'string' && rec.scheduledFor.trim()
+            ? rec.scheduledFor.trim().slice(0, 40)
+            : null;
+        const prematureFutureCompleted = isPrematureFutureScheduledCompletion(
+          {
+            isScheduled: Boolean(existing.isScheduled || rec.isScheduled),
+            scheduledFor: existing.scheduledFor || incomingScheduledForCheck,
+          },
+          incomingStatus
+        );
         const shouldAdvanceStatus =
+          !prematureFutureCompleted &&
           getRideStatusLifecycleRank(incomingStatus) > getRideStatusLifecycleRank(existing.status);
         const shouldBackfillDriver =
           !existing.driverId && Boolean(incomingDriverId);
@@ -18999,8 +19065,14 @@ async function createServer() {
         typeof rec.dropoffAddress === 'string' && rec.dropoffAddress.trim()
           ? rec.dropoffAddress.trim().slice(0, 240)
           : 'Mansfield Dropoff';
-      const status =
+      const rawStatus =
         typeof rec.status === 'string' && allowedStatuses.has(rec.status) ? rec.status : 'requested';
+      const status = isPrematureFutureScheduledCompletion(
+        { isScheduled, scheduledFor },
+        rawStatus
+      )
+        ? 'requested'
+        : rawStatus;
       const paymentMethod = rec.paymentMethod === 'cash' ? 'cash' : 'card';
       const squarePaymentId =
         typeof rec.squarePaymentId === 'string' && rec.squarePaymentId.trim()
@@ -19027,12 +19099,11 @@ async function createServer() {
         typeof rec.bookedAt === 'string' && rec.bookedAt.trim()
           ? rec.bookedAt.trim().slice(0, 40)
           : now;
-      const completedAt =
-        typeof rec.completedAt === 'string' && rec.completedAt.trim()
+      const completedAt = isRideStatusTerminal(status)
+        ? typeof rec.completedAt === 'string' && rec.completedAt.trim()
           ? rec.completedAt.trim().slice(0, 40)
-          : isRideStatusTerminal(status)
-            ? bookedAt
-            : null;
+          : bookedAt
+        : null;
       const businessDate =
         typeof rec.businessDate === 'string' && rec.businessDate.trim()
           ? rec.businessDate.trim().slice(0, 20)

@@ -171,6 +171,19 @@ export function AnimatedRideCardList<T>({
         placed.add(key);
       }
 
+      if (
+        prev.length === result.length &&
+        prev.every(
+          (entry, idx) =>
+            entry.key === result[idx].key &&
+            entry.item === result[idx].item &&
+            entry.phase === result[idx].phase &&
+            entry.initial === result[idx].initial
+        )
+      ) {
+        return prev;
+      }
+
       return result;
     });
   }, [items]);

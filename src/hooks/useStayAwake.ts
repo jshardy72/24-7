@@ -1,24 +1,22 @@
 import { useEffect } from 'react';
 
 export interface StayAwakeOptions {
-  /** True when running on a detected mobile phone (tighter watchdog + silent no-sleep fallback). */
+  /** True when running on a detected mobile phone (enables gentle no-sleep fallback if Wake Lock API is unsupported). */
   isPhone?: boolean;
-  /** True when Driver App is open or driver is online (enforces keep-awake on all devices). */
+  /** True when Driver App is open or driver is online (enforces native keep-awake on all devices). */
   alwaysKeepAwake?: boolean;
 }
 
 /**
  * Keeps the device screen awake while active (e.g. when a Driver or Admin is logged in).
  * - Primary: Native Screen Wake Lock API (iOS Safari 16.4+, Chrome/Android, Edge, installed PWAs),
- *   automatically re-acquired on visibility restore, focus, pageshow, wake-lock release, and touch.
- * - Fallback: Lightweight muted playsInline canvas-video loop that engages ONLY if the
- *   browser does not support Screen Wake Lock or temporarily denies it, preventing auto-lock without
- *   interfering with CarPlay, Bluetooth audio, calls, or dispatch alarms.
+ *   automatically re-acquired on visibility restore, pageshow, online, and a calm watchdog.
+ * - Fallback: Lightweight muted playsInline canvas-video loop used ONLY on mobile phones whose
+ *   browser genuinely does not support the native Screen Wake Lock API (never spammed on taps/clicks).
  */
 export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
   const isPhone = Boolean(options?.isPhone);
   const alwaysKeepAwake = Boolean(options?.alwaysKeepAwake);
-  const forceFallbackEligible = isPhone || alwaysKeepAwake;
 
   useEffect(() => {
     if (!active || typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -29,16 +27,20 @@ export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
     const supportsNativeWakeLock = Boolean(
       wakeLockApi && typeof wakeLockApi.request === 'function'
     );
+    // Only consider the hidden video fallback on actual mobile phones that lack native Wake Lock support
+    const allowPhoneVideoFallback = isPhone && !supportsNativeWakeLock;
 
     let disposed = false;
     let sentinel: WakeLockSentinel | null = null;
+    let acquireInFlight = false;
+    let lastAcquireAttemptMs = 0;
 
-    // Fallback keep-awake video state (zero audio, phone-only when native wakeLock is unavailable)
+    // Fallback keep-awake video state (zero audio, phone-only when native wakeLock is unsupported)
     let fallbackVideo: HTMLVideoElement | null = null;
-    let fallbackCanvas: HTMLCanvasElement | null = null;
     let fallbackStream: MediaStream | null = null;
     let fallbackDrawTimer: number | null = null;
     let fallbackRunning = false;
+    let fallbackFailedPermanently = false;
 
     const stopFallbackVideo = () => {
       fallbackRunning = false;
@@ -64,11 +66,16 @@ export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
         }
         fallbackStream = null;
       }
-      fallbackCanvas = null;
     };
 
     const startFallbackVideo = () => {
-      if (!forceFallbackEligible || disposed || fallbackRunning || document.visibilityState !== 'visible') {
+      if (
+        !allowPhoneVideoFallback ||
+        fallbackFailedPermanently ||
+        disposed ||
+        fallbackRunning ||
+        document.visibilityState !== 'visible'
+      ) {
         return;
       }
       try {
@@ -80,6 +87,7 @@ export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
           canvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
         ).captureStream;
         if (!ctx || typeof capture !== 'function') {
+          fallbackFailedPermanently = true;
           return;
         }
 
@@ -112,33 +120,40 @@ export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
         video.srcObject = stream;
         document.body?.appendChild(video);
 
-        fallbackCanvas = canvas;
         fallbackStream = stream;
         fallbackVideo = video;
         fallbackRunning = true;
 
-        fallbackDrawTimer = window.setInterval(drawFrame, 4_000);
+        fallbackDrawTimer = window.setInterval(drawFrame, 8_000);
 
         const playPromise = video.play();
         if (playPromise && typeof playPromise.catch === 'function') {
           playPromise.catch(() => {
-            // Will retry on next user touch gesture
+            fallbackFailedPermanently = true;
             stopFallbackVideo();
           });
         }
       } catch {
+        fallbackFailedPermanently = true;
         stopFallbackVideo();
       }
     };
 
-    const acquire = async () => {
-      if (disposed || document.visibilityState !== 'visible') return;
+    const acquire = async (force = false) => {
+      if (disposed || document.visibilityState !== 'visible' || acquireInFlight) return;
+      if (sentinel && !sentinel.released) {
+        if (fallbackRunning) stopFallbackVideo();
+        return;
+      }
+
+      const nowMs = Date.now();
+      if (!force && nowMs - lastAcquireAttemptMs < 10_000) {
+        return;
+      }
+      lastAcquireAttemptMs = nowMs;
 
       if (supportsNativeWakeLock && wakeLockApi) {
-        if (sentinel && !sentinel.released) {
-          if (fallbackRunning) stopFallbackVideo();
-          return;
-        }
+        acquireInFlight = true;
         try {
           const lock = await wakeLockApi.request('screen');
           if (disposed) {
@@ -154,47 +169,47 @@ export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
             if (!disposed && document.visibilityState === 'visible') {
               window.setTimeout(() => {
                 if (!disposed && document.visibilityState === 'visible') {
-                  void acquire();
+                  void acquire(true);
                 }
-              }, 350);
+              }, 800);
             }
           });
-          return;
         } catch {
-          // Native wake lock may require user gesture or be restricted on this browser -> use fallback
-          if (forceFallbackEligible) {
-            startFallbackVideo();
-          }
-          return;
+          // Native wake lock may be temporarily restricted until visibility/gesture — calm watchdog will retry
+        } finally {
+          acquireInFlight = false;
         }
+        return;
       }
 
-      if (forceFallbackEligible) {
+      if (allowPhoneVideoFallback) {
         startFallbackVideo();
       }
     };
 
     const handleResume = () => {
       if (document.visibilityState === 'visible') {
-        void acquire();
+        void acquire(true);
       }
     };
 
-    void acquire();
+    const handleGestureOnceIfUnlocked = () => {
+      if ((!sentinel || sentinel.released) && !fallbackRunning) {
+        void acquire(false);
+      }
+    };
+
+    void acquire(true);
 
     document.addEventListener('visibilitychange', handleResume);
-    window.addEventListener('focus', handleResume);
     window.addEventListener('pageshow', handleResume);
     window.addEventListener('online', handleResume);
-    window.addEventListener('touchstart', handleResume, { passive: true });
-    window.addEventListener('pointerdown', handleResume, { passive: true });
-    window.addEventListener('click', handleResume, { passive: true });
-    window.addEventListener('keydown', handleResume, { passive: true });
+    window.addEventListener('click', handleGestureOnceIfUnlocked, { passive: true });
 
-    const watchdogMs = forceFallbackEligible ? 8_000 : 30_000;
+    const watchdogMs = isPhone || alwaysKeepAwake ? 20_000 : 30_000;
     const watchdog = window.setInterval(() => {
       if (document.visibilityState === 'visible' && (!sentinel || sentinel.released)) {
-        void acquire();
+        void acquire(false);
       }
     }, watchdogMs);
 
@@ -202,18 +217,14 @@ export function useStayAwake(active: boolean, options?: StayAwakeOptions) {
       disposed = true;
       window.clearInterval(watchdog);
       document.removeEventListener('visibilitychange', handleResume);
-      window.removeEventListener('focus', handleResume);
       window.removeEventListener('pageshow', handleResume);
       window.removeEventListener('online', handleResume);
-      window.removeEventListener('touchstart', handleResume);
-      window.removeEventListener('pointerdown', handleResume);
-      window.removeEventListener('click', handleResume);
-      window.removeEventListener('keydown', handleResume);
+      window.removeEventListener('click', handleGestureOnceIfUnlocked);
       if (sentinel && !sentinel.released) {
         void sentinel.release().catch(() => {});
       }
       sentinel = null;
       stopFallbackVideo();
     };
-  }, [active, forceFallbackEligible]);
+  }, [active, isPhone, alwaysKeepAwake]);
 }

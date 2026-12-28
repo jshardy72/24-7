@@ -18,6 +18,7 @@ const GOOGLE_MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').tri
 import {
   canDriverReceiveRide,
   getRideStatusLifecycleRank,
+  isPrematureFutureScheduledCompletion,
   isRideStatusTerminal,
   isScheduledRideIn15MinRedispatchWindow,
   isScheduledRidePastExpired,
@@ -61,6 +62,7 @@ import {
 import {
   readLocalTerminalRides,
   recordLocalTerminalRidesBatch,
+  removeLocalTerminalRidesBatch,
   TERMINAL_RIDES_UPDATED_EVENT,
   type LocalTerminalRideEntry,
 } from './utils/terminalRidesStore';
@@ -204,19 +206,42 @@ export default function App() {
 
   // Permanently remember every completed/cancelled ride seen on server or Cloud Firestore in localStorage
   // so a cold-started server or login race can NEVER re-dispatch an already-completed ride.
+  // Also self-heal any stale 'completed' entry for a FUTURE scheduled ride (>2h before pickup).
   useEffect(() => {
     const batch: Array<{ rideId: string; status: string; terminalAt?: string | null }> = [];
+    const staleFutureIdsToRemove: string[] = [];
+    const currentLocal = readLocalTerminalRides();
+
     if (state?.rides) {
       for (const r of state.rides) {
-        if (isRideStatusTerminal(r.status)) {
+        if (
+          isRideStatusTerminal(r.status) &&
+          !isPrematureFutureScheduledCompletion(r, r.status)
+        ) {
           batch.push({ rideId: r.id, status: r.status, terminalAt: r.completedAt || null });
+        } else if (
+          !isRideStatusTerminal(r.status) &&
+          currentLocal[r.id] &&
+          isPrematureFutureScheduledCompletion(r, currentLocal[r.id].status)
+        ) {
+          staleFutureIdsToRemove.push(r.id);
         }
       }
     }
     for (const sr of cloudScheduledRides) {
-      if (sr.rideId && isRideStatusTerminal(sr.status)) {
+      if (
+        sr.rideId &&
+        isRideStatusTerminal(sr.status) &&
+        !isPrematureFutureScheduledCompletion(
+          { isScheduled: true, scheduledFor: sr.scheduledFor },
+          sr.status
+        )
+      ) {
         batch.push({ rideId: sr.rideId, status: sr.status });
       }
+    }
+    if (staleFutureIdsToRemove.length > 0) {
+      removeLocalTerminalRidesBatch(staleFutureIdsToRemove);
     }
     if (batch.length > 0) {
       recordLocalTerminalRidesBatch(batch);
@@ -224,14 +249,29 @@ export default function App() {
   }, [state?.rides, cloudScheduledRides]);
 
   const cloudTerminalScheduledRideIds = useMemo(() => {
-    const ids = new Set<string>(Object.keys(localTerminalRides));
-    for (const sr of cloudScheduledRides) {
-      if (sr.rideId && isRideStatusTerminal(sr.status)) {
-        ids.add(sr.rideId);
+    const ids = new Set<string>();
+    const serverRideById = new Map((state?.rides || []).map((r) => [r.id, r]));
+    for (const [rideId, entry] of Object.entries(localTerminalRides)) {
+      const serverRide = serverRideById.get(rideId);
+      if (serverRide && isPrematureFutureScheduledCompletion(serverRide, entry.status)) {
+        continue;
       }
+      ids.add(rideId);
+    }
+    for (const sr of cloudScheduledRides) {
+      if (!sr.rideId || !isRideStatusTerminal(sr.status)) continue;
+      if (
+        isPrematureFutureScheduledCompletion(
+          { isScheduled: true, scheduledFor: sr.scheduledFor },
+          sr.status
+        )
+      ) {
+        continue;
+      }
+      ids.add(sr.rideId);
     }
     return ids;
-  }, [cloudScheduledRides, localTerminalRides]);
+  }, [cloudScheduledRides, localTerminalRides, state?.rides]);
 
   const syncedTerminalToCloudRef = useRef<Set<string>>(new Set());
   const syncedTerminalFromCloudRef = useRef<Set<string>>(new Set());
@@ -988,15 +1028,23 @@ export default function App() {
       const scheduledToMirror = state.rides.filter((r) => {
         if (!r.isScheduled || isExplicitlyPurgedRide(r.riderName, r.riderId, r.id)) return false;
         const existingCloud = cloudSchedById.get(r.id);
+        const cloudPrematureFutureComplete = Boolean(
+          existingCloud &&
+            isPrematureFutureScheduledCompletion(
+              { isScheduled: true, scheduledFor: r.scheduledFor || existingCloud.scheduledFor },
+              existingCloud.status
+            )
+        );
         if (
           existingCloud &&
+          !cloudPrematureFutureComplete &&
           getRideStatusLifecycleRank(existingCloud.status) > getRideStatusLifecycleRank(r.status)
         ) {
           return false;
         }
         const fp = `${r.id}|${r.status}|${r.driverId || ''}|${Boolean(r.scheduledAccepted)}|${r.scheduledFor || ''}|${Number(r.totalFare || 0)}|${Number(r.tipAmount || 0)}`;
         if (syncedTerminalToCloudRef.current.has(fp)) return false;
-        if (!existingCloud) return true;
+        if (!existingCloud || cloudPrematureFutureComplete) return true;
         return (
           existingCloud.status !== r.status ||
           (existingCloud.driverId || '') !== (r.driverId || '') ||
@@ -1069,15 +1117,26 @@ export default function App() {
       const ledgerToMirror = state.rides.filter((r) => {
         if (isExplicitlyPurgedRide(r.riderName, r.riderId, r.id)) return false;
         const existingCloud = cloudLedgerById.get(r.id);
+        const cloudPrematureFutureComplete = Boolean(
+          existingCloud &&
+            isPrematureFutureScheduledCompletion(
+              {
+                isScheduled: Boolean(r.isScheduled || existingCloud.isScheduled),
+                scheduledFor: r.scheduledFor || existingCloud.scheduledFor,
+              },
+              existingCloud.status
+            )
+        );
         if (
           existingCloud &&
+          !cloudPrematureFutureComplete &&
           getRideStatusLifecycleRank(existingCloud.status) > getRideStatusLifecycleRank(r.status)
         ) {
           return false;
         }
         const fp = `${r.status}|${r.driverId || ''}|${r.scheduledFor || ''}|${Number(r.totalFare || 0)}|${Number(r.tipAmount || 0)}|${Number(r.refundAmount || 0)}|${r.squarePaymentId || ''}|${r.completedAt || ''}`;
         if (syncedLedgerToCloudRef.current.get(r.id) === fp) return false;
-        if (!existingCloud) return true;
+        if (!existingCloud || cloudPrematureFutureComplete) return true;
         return (
           existingCloud.status !== r.status ||
           (existingCloud.driverId || '') !== (r.driverId || '') ||
@@ -1167,9 +1226,14 @@ export default function App() {
             return false;
           }
           const localRide = localRideById.get(rec.rideId);
+          const prematureFutureComplete = isPrematureFutureScheduledCompletion(
+            { isScheduled: true, scheduledFor: localRide?.scheduledFor || rec.scheduledFor },
+            rec.status
+          );
           const needsRestore =
             !localRide ||
-            getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status) ||
+            (!prematureFutureComplete &&
+              getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)) ||
             (!isRideStatusTerminal(localRide.status) &&
               Boolean(rec.scheduledAccepted) &&
               !Boolean(localRide.scheduledAccepted));
@@ -1185,9 +1249,17 @@ export default function App() {
             return false;
           }
           const localRide = localRideById.get(rec.rideId);
+          const prematureFutureComplete = isPrematureFutureScheduledCompletion(
+            {
+              isScheduled: Boolean(localRide?.isScheduled || rec.isScheduled),
+              scheduledFor: localRide?.scheduledFor || rec.scheduledFor,
+            },
+            rec.status
+          );
           const needsRestore =
             !localRide ||
-            getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status) ||
+            (!prematureFutureComplete &&
+              getRideStatusLifecycleRank(rec.status) > getRideStatusLifecycleRank(localRide.status)) ||
             (!localRide.driverId && Boolean(rec.driverId));
           if (!needsRestore) return false;
           const attemptKey = `ledger:${rec.rideId}|${rec.status}|${rec.driverId || ''}|${localRide ? localRide.status : 'missing'}`;
@@ -1352,6 +1424,8 @@ export default function App() {
       const cloudStatus = cloudTerminalById.get(r.id);
       const targetStatus = localEntry?.status || cloudStatus;
       if (!targetStatus) continue;
+      // NEVER reconcile a future scheduled ride (>2h before pickup) into 'completed'
+      if (isPrematureFutureScheduledCompletion(r, targetStatus)) continue;
       const key = `${r.id}|${targetStatus}`;
       if (reconciledDriverTerminalRef.current.has(key)) continue;
       reconciledDriverTerminalRef.current.add(key);

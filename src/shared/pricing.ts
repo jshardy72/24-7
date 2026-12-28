@@ -1210,6 +1210,28 @@ export function getRideStatusLifecycleRank(status?: string | null): number {
   return RIDE_STATUS_LIFECYCLE_RANK[s] ?? 1;
 }
 
+/**
+ * Returns true when a scheduled ride's pickup time is still >2 hours in the future
+ * and a stale cache/cloud sync record claims it is already `completed`.
+ * Future scheduled rides can still be explicitly cancelled (`cancelled_rider`/`cancelled_driver`),
+ * but can NEVER be auto-completed before their scheduled pickup window arrives.
+ */
+export function isPrematureFutureScheduledCompletion(
+  ride: {
+    isScheduled?: boolean | number | null;
+    scheduledFor?: string | null;
+  },
+  candidateStatus?: string | null,
+  nowMs = Date.now()
+): boolean {
+  if (String(candidateStatus || '') !== 'completed') return false;
+  if (!ride.scheduledFor) return false;
+  if (ride.isScheduled === false || ride.isScheduled === 0) return false;
+  const schedMs = Date.parse(ride.scheduledFor);
+  if (!Number.isFinite(schedMs)) return false;
+  return schedMs - nowMs > 2 * 60 * 60 * 1000;
+}
+
 export function isScheduledRidePastExpired(
   ride: {
     isScheduled?: boolean | number | null;
